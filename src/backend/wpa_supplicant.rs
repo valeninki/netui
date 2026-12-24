@@ -533,3 +533,30 @@ fn dbus_error(error: zbus::Error) -> BackendError {
 fn scan_in_progress(error: &BackendError) -> bool {
     matches!(error, BackendError::Operation(message) if message.contains("InProgress"))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::merge_network;
+    use crate::backend::{WifiNetwork, WifiSecurity};
+
+    #[test]
+    fn s1_open_and_secured_networks_with_one_name_become_one_secured_row() {
+        let network = |security: WifiSecurity| WifiNetwork {
+            ssid: "Cafe".into(),
+            signal_strength: 80,
+            security,
+            secure: security.is_secure(),
+            connected: false,
+            is_known: false,
+        };
+        let mut networks = BTreeMap::new();
+
+        merge_network(&mut networks, network(WifiSecurity::Open));
+        merge_network(&mut networks, network(WifiSecurity::Rsn));
+
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks["Cafe"].security, WifiSecurity::Rsn);
+    }
+}

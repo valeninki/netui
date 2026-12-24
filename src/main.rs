@@ -1,5 +1,7 @@
 mod app;
 mod backend;
+#[cfg(test)]
+mod behavior_tests;
 
 use std::{error::Error, io, net::IpAddr, time::Duration};
 

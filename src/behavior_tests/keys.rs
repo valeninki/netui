@@ -1,0 +1,519 @@
+//! Key presses through `handle_terminal_event`.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::{Harness, connected, ethernet, known, loopback, open, secured};
+use crate::{
+    app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
+    backend::{DnsOverTlsMode, Ipv4Method, WifiSecurity},
+};
+
+fn prompt_for(ssid: &str) -> InputMode {
+    InputMode::Input { ssid: ssid.into() }
+}
+
+fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
+    Some((
+        harness.app.edit_target()?.clone(),
+        harness.app.edit_field()?,
+    ))
+}
+
+fn wifi_target(ssid: &str) -> ConfigTarget {
+    ConfigTarget::Wifi { ssid: ssid.into() }
+}
+
+fn ethernet_target(name: &str) -> ConfigTarget {
+    ConfigTarget::Ethernet {
+        interface: name.into(),
+    }
+}
+
+#[test]
+fn q_and_escape_quit_from_the_normal_view() {
+    for code in [KeyCode::Char('q'), KeyCode::Esc] {
+        let mut harness = Harness::new();
+        harness.press(code);
+        assert!(harness.app.should_quit(), "{code:?}");
+    }
+}
+
+#[test]
+fn control_c_quits_from_every_mode() {
+    for character in ['c', 'C'] {
+        let control_c = Event::Key(KeyEvent::new(
+            KeyCode::Char(character),
+            KeyModifiers::CONTROL,
+        ));
+
+        let mut normal = Harness::new();
+        normal.event(control_c.clone());
+        assert!(normal.app.should_quit());
+
+        let mut prompt = Harness::with_networks(vec![secured("home", 80)]);
+        prompt.press(KeyCode::Enter);
+        prompt.event(control_c.clone());
+        assert!(prompt.app.should_quit());
+
+        let mut editor = Harness::with_networks(vec![secured("home", 80)]);
+        editor.press(KeyCode::Char('e'));
+        editor.event(control_c);
+        assert!(editor.app.should_quit());
+    }
+}
+
+#[test]
+fn only_key_presses_are_handled() {
+    let mut harness = Harness::new();
+
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        harness.event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            kind,
+        )));
+    }
+    harness.event(Event::Resize(10, 10));
+
+    assert!(!harness.app.should_quit());
+}
+
+#[test]
+fn tab_switches_panes_and_navigation_follows_the_active_pane() {
+    let mut harness = Harness::with_networks(vec![secured("a", 90), secured("b", 80)]);
+    harness.interfaces(vec![loopback(), ethernet("eth0")]);
+
+    assert_eq!(harness.app.active_pane(), ActivePane::Wifi);
+    harness.press(KeyCode::Char('j'));
+    assert_eq!(harness.selected_wifi_row(), Some(1));
+    assert_eq!(harness.selected_interface_row(), Some(0));
+
+    harness.press(KeyCode::Tab);
+    assert_eq!(harness.app.active_pane(), ActivePane::Interfaces);
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.selected_interface_row(), Some(1));
+    assert_eq!(harness.selected_wifi_row(), Some(1));
+    harness.press(KeyCode::Char('k'));
+    assert_eq!(harness.selected_interface_row(), Some(0));
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.selected_interface_row(), Some(1));
+
+    harness.press(KeyCode::Tab);
+    assert_eq!(harness.app.active_pane(), ActivePane::Wifi);
+}
+
+#[test]
+fn six_toggles_ipv6_display() {
+    let mut harness = Harness::new();
+
+    harness.press(KeyCode::Char('6'));
+    assert!(harness.app.show_ipv6());
+    assert_eq!(harness.app.status_message(), "IPv6 display: enabled");
+
+    harness.press(KeyCode::Char('6'));
+    assert!(!harness.app.show_ipv6());
+}
+
+#[test]
+fn enter_on_an_unknown_secured_network_asks_for_a_password() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &prompt_for("home"));
+    assert_eq!(harness.app.status_message(), "Enter password for home");
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn password_prompt_treats_command_keys_as_text() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Enter);
+
+    harness.type_text("qjkde6 E");
+    harness.press(KeyCode::Tab);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Backspace);
+
+    assert_eq!(harness.app.input_buffer(), "qjkde6 ");
+    assert_eq!(harness.app.active_pane(), ActivePane::Wifi);
+    assert!(!harness.app.should_quit());
+    assert!(!harness.app.show_ipv6());
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn escape_cancels_the_password_prompt_without_quitting() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Enter);
+    harness.type_text("secret");
+
+    harness.press(KeyCode::Esc);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.input_buffer(), "");
+    assert_eq!(harness.app.status_message(), "Connection canceled");
+    assert!(!harness.app.should_quit());
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn enter_in_the_password_prompt_starts_one_connection() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Enter);
+    harness.type_text("secret");
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.input_buffer(), "");
+    assert_eq!(harness.app.status_message(), "Connecting to home...");
+    assert!(harness.app.is_busy());
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn an_empty_password_is_submitted_as_is() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Enter);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.status_message(), "Connecting to home...");
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn enter_on_an_open_network_connects_at_once() {
+    let mut harness = Harness::with_networks(vec![open("cafe", 80)]);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Connecting to cafe...");
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn b10_a_known_network_is_never_asked_for_a_new_password() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+
+    harness.press(KeyCode::Enter);
+    harness.apply(BackendEvent::ActionCompleted(Err("wrong password".into())));
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Connecting to home...");
+}
+
+#[test]
+fn b11_an_unknown_enterprise_network_asks_for_a_password() {
+    let mut enterprise = secured("campus", 80);
+    enterprise.security = WifiSecurity::WpaEnterprise;
+    let mut harness = Harness::with_networks(vec![enterprise]);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &prompt_for("campus"));
+}
+
+#[test]
+fn r3_enter_on_the_connected_network_disconnects_without_confirmation() {
+    let mut harness = Harness::with_networks(vec![connected("home", 80)]);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Disconnecting from home...");
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn b1_d_forgets_the_selected_network_without_confirmation() {
+    for code in [KeyCode::Char('d'), KeyCode::Char('D')] {
+        let mut harness = Harness::with_networks(vec![known("home", 80)]);
+
+        harness.press(code);
+
+        assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+        assert_eq!(harness.app.status_message(), "Forgetting network home...");
+        assert_eq!(harness.spawned(), 1);
+    }
+}
+
+#[test]
+fn b1_d_in_the_interfaces_pane_forgets_the_wifi_selection() {
+    let mut harness = Harness::with_networks(vec![known("home", 90), known("work", 80)]);
+    harness.interfaces(vec![loopback()]);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Tab);
+    assert_eq!(harness.app.active_pane(), ActivePane::Interfaces);
+
+    harness.press(KeyCode::Char('d'));
+
+    assert_eq!(harness.app.status_message(), "Forgetting network work...");
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn d_on_an_ethernet_row_forgets_nothing() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.interfaces(vec![ethernet("eth0")]);
+
+    harness.press(KeyCode::Char('d'));
+
+    assert_eq!(
+        harness.app.status_message(),
+        "Ethernet interfaces do not have Wi-Fi profiles to forget"
+    );
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn actions_with_nothing_listed_only_report_it() {
+    let mut harness = Harness::new();
+
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        harness.app.status_message(),
+        "No network connection selected"
+    );
+    harness.press(KeyCode::Char('d'));
+    assert_eq!(harness.app.status_message(), "No Wi-Fi network selected");
+    harness.press(KeyCode::Char('e'));
+    assert_eq!(
+        harness.app.status_message(),
+        "Select an Ethernet or Wi-Fi connection first"
+    );
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn enter_on_an_ethernet_row_points_to_the_editor() {
+    let mut harness = Harness::new();
+    harness.interfaces(vec![ethernet("eth0")]);
+    // The Wi-Fi pane only gets a selection once a Wi-Fi update or a key press sets it.
+    harness.press(KeyCode::Down);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(
+        harness.app.status_message(),
+        "Use e to configure the selected Ethernet interface"
+    );
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn enter_in_the_interfaces_pane_reports_that_link_control_is_missing() {
+    let mut harness = Harness::new();
+    harness.interfaces(vec![ethernet("eth0"), loopback()]);
+    harness.press(KeyCode::Tab);
+
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        harness.app.status_message(),
+        "Wired link control is not available"
+    );
+
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.status_message(), "No wired interface selected");
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn e_opens_the_editor_for_the_selected_row() {
+    for code in [KeyCode::Char('e'), KeyCode::Char('E')] {
+        let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+        harness.press(code);
+        assert_eq!(
+            editing(&harness),
+            Some((wifi_target("home"), ConfigField::Method))
+        );
+        assert_eq!(harness.app.status_message(), "Configure profile for home");
+    }
+
+    let mut wifi_pane = Harness::with_networks(vec![secured("home", 80)]);
+    wifi_pane.interfaces(vec![ethernet("eth0")]);
+    wifi_pane.press(KeyCode::Char('e'));
+    assert_eq!(
+        editing(&wifi_pane),
+        Some((ethernet_target("eth0"), ConfigField::Method))
+    );
+
+    let mut interface_pane = Harness::new();
+    interface_pane.interfaces(vec![loopback(), ethernet("eth0")]);
+    interface_pane.press(KeyCode::Tab);
+    interface_pane.press(KeyCode::Char('e'));
+    assert_eq!(interface_pane.app.input_mode(), &InputMode::Normal);
+    assert_eq!(
+        interface_pane.app.status_message(),
+        "Select an Ethernet or Wi-Fi connection first"
+    );
+    interface_pane.press(KeyCode::Down);
+    interface_pane.press(KeyCode::Char('e'));
+    assert_eq!(
+        editing(&interface_pane),
+        Some((ethernet_target("eth0"), ConfigField::Method))
+    );
+}
+
+#[test]
+fn editor_keys_move_between_fields_and_toggle_choices() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+
+    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Char(' ')] {
+        let before = harness.app.edit_config().ipv4_method;
+        harness.press(code);
+        assert_ne!(harness.app.edit_config().ipv4_method, before, "{code:?}");
+    }
+    assert_eq!(harness.app.edit_config().ipv4_method, Ipv4Method::Static);
+
+    harness.press(KeyCode::Tab);
+    assert_eq!(harness.app.edit_field(), Some(ConfigField::IpAddress));
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.edit_field(), Some(ConfigField::Gateway));
+    harness.press(KeyCode::BackTab);
+    assert_eq!(harness.app.edit_field(), Some(ConfigField::IpAddress));
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.edit_field(), Some(ConfigField::Method));
+
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.edit_field(), Some(ConfigField::DnsOverTls));
+    harness.press(KeyCode::Right);
+    assert_eq!(harness.app.edit_config().dns_over_tls, DnsOverTlsMode::Off);
+    harness.press(KeyCode::Char(' '));
+    assert_eq!(
+        harness.app.edit_config().dns_over_tls,
+        DnsOverTlsMode::Strict
+    );
+    harness.press(KeyCode::Left);
+    assert_eq!(harness.app.edit_config().dns_over_tls, DnsOverTlsMode::Off);
+}
+
+#[test]
+fn editor_keys_type_into_text_fields_only() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+
+    harness.type_text("qde6");
+    assert_eq!(harness.app.edit_config().dns_servers, "");
+
+    harness.press(KeyCode::Down);
+    harness.type_text("1.1.1.1x");
+    harness.press(KeyCode::Backspace);
+    harness.press(KeyCode::Left);
+
+    assert_eq!(harness.app.edit_config().dns_servers, "1.1.1.1");
+    assert!(!harness.app.should_quit());
+    assert!(!harness.app.show_ipv6());
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn enter_saves_the_profile_and_escape_discards_edits() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text("1.1.1.1");
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Session profile updated");
+    assert_eq!(harness.app.wifi_config("home").dns_servers, "1.1.1.1");
+
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text(", 9.9.9.9");
+    harness.press(KeyCode::Esc);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Profile editing canceled");
+    assert!(!harness.app.should_quit());
+    assert_eq!(harness.app.wifi_config("home").dns_servers, "1.1.1.1");
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn an_invalid_profile_keeps_the_editor_open() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text("nope");
+
+    harness.press(KeyCode::Enter);
+
+    assert!(harness.app.is_editing_config());
+    assert!(harness.app.status_is_error());
+    assert_eq!(
+        harness.app.status_message(),
+        "Error: backend operation failed: DNS server \"nope\" must be valid IPv4"
+    );
+    assert_eq!(harness.app.wifi_config("home").dns_servers, "");
+}
+
+#[test]
+fn a_running_action_blocks_further_actions() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.spawned(), 1);
+
+    for code in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d')] {
+        harness.press(code);
+        assert_eq!(harness.app.status_message(), "Please wait...", "{code:?}");
+        assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    }
+    assert_eq!(harness.spawned(), 1);
+
+    harness.apply(BackendEvent::ActionCompleted(
+        Ok("Connected to home".into()),
+    ));
+    harness.press(KeyCode::Char('d'));
+    assert_eq!(harness.spawned(), 2);
+}
+
+#[test]
+fn b5_escape_during_an_action_quits_instead_of_canceling_it() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.press(KeyCode::Enter);
+
+    harness.press(KeyCode::Esc);
+
+    assert!(harness.app.should_quit());
+}
+
+#[test]
+fn b13_a_scan_blocks_actions_that_do_not_touch_the_radio() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    for code in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d')] {
+        harness.press(code);
+        assert_eq!(harness.app.status_message(), "Please wait...", "{code:?}");
+        assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    }
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn b13_a_scan_blocks_submitting_an_open_dialog() {
+    let mut prompt = Harness::with_networks(vec![secured("home", 80)]);
+    prompt.press(KeyCode::Enter);
+    prompt.type_text("secret");
+    prompt.apply(BackendEvent::WifiScanStateChanged(true));
+    prompt.press(KeyCode::Enter);
+    assert_eq!(prompt.app.input_mode(), &prompt_for("home"));
+    assert_eq!(prompt.app.input_buffer(), "secret");
+    assert_eq!(prompt.app.status_message(), "Please wait...");
+    assert_eq!(prompt.spawned(), 0);
+
+    let mut editor = Harness::with_networks(vec![secured("home", 80)]);
+    editor.press(KeyCode::Char('e'));
+    editor.apply(BackendEvent::WifiScanStateChanged(true));
+    editor.press(KeyCode::Enter);
+    assert!(editor.app.is_editing_config());
+    assert_eq!(editor.app.status_message(), "Please wait...");
+}

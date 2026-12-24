@@ -1,0 +1,171 @@
+//! Profile validation and session storage.
+
+use std::net::Ipv4Addr;
+
+use crossterm::event::KeyCode;
+
+use super::{Harness, ethernet, secured};
+use crate::backend::{DnsOverTlsMode, Ipv4Method, WifiConfig};
+
+fn static_config(ip_address: &str, gateway: &str) -> WifiConfig {
+    WifiConfig {
+        ipv4_method: Ipv4Method::Static,
+        ip_address: ip_address.into(),
+        gateway: gateway.into(),
+        ..WifiConfig::default()
+    }
+}
+
+fn validation_error(config: &WifiConfig) -> String {
+    config
+        .validate()
+        .expect_err("an invalid profile")
+        .to_string()
+}
+
+#[test]
+fn dhcp_ignores_the_static_fields() {
+    let config = WifiConfig {
+        ip_address: "not an address".into(),
+        gateway: "not a gateway".into(),
+        ..WifiConfig::default()
+    };
+
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn each_static_field_has_its_own_error() {
+    for (ip_address, gateway, expected) in [
+        (
+            "192.0.2.10",
+            "192.0.2.1",
+            "IP address must include a CIDR prefix, for example 192.0.2.10/24",
+        ),
+        ("x/24", "192.0.2.1", "IP address must be valid IPv4"),
+        (
+            "2001:db8::1/64",
+            "192.0.2.1",
+            "IP address must be valid IPv4",
+        ),
+        (
+            "192.0.2.10/33",
+            "192.0.2.1",
+            "CIDR prefix must be between 0 and 32",
+        ),
+        (
+            "192.0.2.10/",
+            "192.0.2.1",
+            "CIDR prefix must be between 0 and 32",
+        ),
+        ("192.0.2.10/24", "", "Gateway must be valid IPv4"),
+    ] {
+        assert_eq!(
+            validation_error(&static_config(ip_address, gateway)),
+            format!("backend operation failed: {expected}"),
+            "{ip_address:?} {gateway:?}"
+        );
+    }
+}
+
+#[test]
+fn prefixes_from_zero_to_thirty_two_are_accepted() {
+    for ip_address in ["192.0.2.10/0", "192.0.2.10/32"] {
+        assert!(
+            static_config(ip_address, "192.0.2.1").validate().is_ok(),
+            "{ip_address}"
+        );
+    }
+}
+
+#[test]
+fn dns_servers_are_a_comma_separated_ipv4_list() {
+    let with_dns = |dns_servers: &str| WifiConfig {
+        dns_servers: dns_servers.into(),
+        ..WifiConfig::default()
+    };
+
+    assert_eq!(
+        with_dns(" 1.1.1.1 ,, 9.9.9.9, ").dns_server_list().unwrap(),
+        [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]
+    );
+    assert!(with_dns("").dns_server_list().unwrap().is_empty());
+    for invalid in ["1.1.1.1 9.9.9.9", "2606:4700:4700::1111", "1.1.1.1;"] {
+        assert!(with_dns(invalid).validate().is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn dot_modes_map_to_the_resolved_values() {
+    assert_eq!(DnsOverTlsMode::Default.resolved_mode(), "");
+    assert_eq!(DnsOverTlsMode::Off.resolved_mode(), "no");
+    assert_eq!(DnsOverTlsMode::Strict.resolved_mode(), "yes");
+}
+
+#[test]
+fn saving_trims_the_text_fields() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Right);
+    harness.press(KeyCode::Down);
+    harness.type_text(" 192.0.2.10/24 ");
+    harness.press(KeyCode::Down);
+    harness.type_text(" 192.0.2.1 ");
+    harness.press(KeyCode::Down);
+    harness.type_text(" 1.1.1.1 ");
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(
+        harness.app.wifi_config("home"),
+        WifiConfig {
+            dns_servers: "1.1.1.1".into(),
+            ..static_config("192.0.2.10/24", "192.0.2.1")
+        }
+    );
+}
+
+#[test]
+fn switching_back_to_dhcp_keeps_the_typed_static_values() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Right);
+    harness.press(KeyCode::Down);
+    harness.type_text("junk");
+    harness.press(KeyCode::Up);
+    harness.press(KeyCode::Right);
+
+    harness.press(KeyCode::Enter);
+
+    let config = harness.app.wifi_config("home");
+    assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
+    assert_eq!(config.ip_address, "junk");
+}
+
+#[test]
+fn r1_an_ethernet_profile_is_accepted_and_kept_for_the_session() {
+    let mut harness = Harness::new();
+    harness.interfaces(vec![ethernet("eth0")]);
+    harness.press(KeyCode::Tab);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text("1.1.1.1");
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.status_message(), "Session profile updated");
+
+    harness.press(KeyCode::Char('e'));
+
+    assert_eq!(harness.app.edit_config().dns_servers, "1.1.1.1");
+}
+
+#[test]
+fn wifi_and_ethernet_profiles_with_one_name_stay_separate() {
+    let mut harness = Harness::with_networks(vec![secured("eth0", 80)]);
+    harness.interfaces(vec![ethernet("eth0")]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text("1.1.1.1");
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.wifi_config("eth0"), WifiConfig::default());
+}

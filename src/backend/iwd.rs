@@ -737,8 +737,88 @@ fn wifi_is_off_error(error: &BackendError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::wifi_is_off_error;
-    use crate::backend::BackendError;
+    use std::collections::BTreeMap;
+
+    use super::{merge_network, wifi_is_off_error};
+    use crate::backend::{BackendError, WifiNetwork, WifiSecurity};
+
+    fn network(ssid: &str, security: WifiSecurity, signal_strength: u8) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.into(),
+            signal_strength,
+            security,
+            secure: security.is_secure(),
+            connected: false,
+            is_known: false,
+        }
+    }
+
+    fn merged(found: impl IntoIterator<Item = WifiNetwork>) -> Vec<WifiNetwork> {
+        let mut networks = BTreeMap::new();
+        for network in found {
+            merge_network(&mut networks, network);
+        }
+        networks.into_values().collect()
+    }
+
+    #[test]
+    fn entries_with_one_name_keep_the_best_signal_and_any_flag() {
+        let weak = WifiNetwork {
+            connected: true,
+            ..network("home", WifiSecurity::WpaPersonal, 30)
+        };
+        let strong = WifiNetwork {
+            is_known: true,
+            ..network("home", WifiSecurity::WpaPersonal, 90)
+        };
+
+        for found in [[weak.clone(), strong.clone()], [strong, weak]] {
+            let [row]: [WifiNetwork; 1] = merged(found).try_into().expect("one row");
+            assert_eq!(row.signal_strength, 90);
+            assert!(row.connected);
+            assert!(row.is_known);
+        }
+    }
+
+    #[test]
+    fn different_names_stay_separate() {
+        let rows = merged([
+            network("Home", WifiSecurity::Open, 50),
+            network("home", WifiSecurity::Open, 50),
+        ]);
+
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn s1_open_and_secured_networks_with_one_name_become_one_secured_row() {
+        let open = network("Cafe", WifiSecurity::Open, 100);
+        let secured = network("Cafe", WifiSecurity::WpaPersonal, 60);
+
+        for found in [[open.clone(), secured.clone()], [secured, open]] {
+            let [row]: [WifiNetwork; 1] = merged(found).try_into().expect("one row");
+            assert_eq!(row.security, WifiSecurity::WpaPersonal);
+            assert!(row.secure);
+            assert_eq!(row.signal_strength, 100);
+        }
+    }
+
+    #[test]
+    fn s1_the_label_of_a_connected_open_network_depends_on_list_order() {
+        let open = WifiNetwork {
+            connected: true,
+            ..network("Cafe", WifiSecurity::Open, 100)
+        };
+        let secured = network("Cafe", WifiSecurity::WpaPersonal, 60);
+
+        let open_first = merged([open.clone(), secured.clone()]);
+        let open_last = merged([secured, open]);
+
+        // iwd lists the connected network first, so this is the realistic order.
+        assert!(open_first[0].connected);
+        assert_eq!(open_first[0].security, WifiSecurity::WpaPersonal);
+        assert_eq!(open_last[0].security, WifiSecurity::Open);
+    }
 
     #[test]
     fn recognizes_non_fatal_iwd_off_states() {
