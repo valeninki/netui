@@ -510,8 +510,9 @@ async fn set_dns_policy(
     };
     let result = match set_dns_over_tls(bus, changed, network, mode).await {
         Ok(interface) => Ok(format!("{outcome}, DoT {change} on {interface}")),
-        // It can still happen, if polkit is still asking.
-        Err(error) if error.is_timeout() => Err(format!("DoT not confirmed: {error}. {outcome}")),
+        Err(error) if error.is_unconfirmed() => {
+            Err(format!("DoT not confirmed: {error}. {outcome}"))
+        }
         Err(error) => Err(format!("DoT not {change}: {error}. {outcome}")),
     };
     let pending = dns_pending_message(outcome);

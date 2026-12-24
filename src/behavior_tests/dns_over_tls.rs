@@ -10,7 +10,7 @@ use super::{
     list_networks,
     mock_bus::{
         PrivateBus,
-        dns::{MockDns, Polkit, RunningDns, Setup},
+        dns::{IFINDEX, MockDns, Polkit, RunningDns, Setup},
         iwd::{MockIwd, RunningIwd, network, station},
     },
 };
@@ -119,8 +119,16 @@ impl Session {
     async fn until_settled(&mut self) {
         self.until_action_ends().await;
         if self.app.status_message().starts_with("DoT pending") {
-            self.apply_until(|event| matches!(event, BackendEvent::DnsOverTlsSet { .. }))
-                .await;
+            self.until_policy_ends().await;
+        }
+    }
+
+    async fn until_policy_ends(&mut self) {
+        self.apply_until(|event| matches!(event, BackendEvent::DnsOverTlsSet { .. }))
+            .await;
+        // What netui must never get wrong, whatever a test is about.
+        if self.app.status_message().contains("DoT set to strict") {
+            assert!(!self.dns.sends_plain_queries());
         }
     }
 
@@ -173,7 +181,12 @@ async fn a_managed_link_is_set_through_networkd() {
     // Refused by resolved, before it asks for authorization.
     assert_eq!(
         session.dns.calls(),
-        [r#"resolved "yes""#, r#"networkd "yes""#]
+        [
+            r#"resolved "yes""#,
+            r#"networkd "yes""#,
+            // Or resolved would go on with plain DNS.
+            "resolved reset"
+        ]
     );
     assert_eq!(session.dns.mode_in_use(), "yes");
     let applied = "Connected to home, DoT set to strict on wlan3";
@@ -274,9 +287,7 @@ async fn a_failure_is_shown_and_never_looks_like_success() {
 
         session.until_action_ends().await;
         assert_eq!(session.status(), ("DoT pending. Connected to home", false));
-        session
-            .apply_until(|event| matches!(event, BackendEvent::DnsOverTlsSet { .. }))
-            .await;
+        session.until_policy_ends().await;
 
         let shown = format!("{reason}. Connected to home");
         assert_eq!(session.status(), (shown.as_str(), true));
@@ -291,6 +302,199 @@ async fn a_failure_is_shown_and_never_looks_like_success() {
         assert!(!footer.contains("Connected"), "{footer}");
         assert_ne!(session.dns.mode_in_use(), "yes");
     }
+}
+
+/// The mode is in use, so only what else netui checks can keep it from saying "set".
+async fn assert_unconfirmed(setup: Setup, reason: &str) {
+    let mut session = Session::with_strict_home(setup).await;
+
+    session.connect("home").await;
+
+    assert_eq!(session.dns.mode_in_use(), "yes");
+    assert!(session.dns.sends_plain_queries(), "{reason}");
+    let shown = format!("DoT not confirmed: {reason}. Connected to home");
+    assert_eq!(session.status(), (shown.as_str(), true));
+    for entry in session.app.logs() {
+        assert!(!entry.contains("DoT set to"), "{entry}");
+    }
+    let footer = session.footer(80);
+    assert!(footer.contains("DoT not confirmed: "), "{footer}");
+}
+
+#[tokio::test]
+async fn strict_is_not_confirmed_if_resolved_may_go_on_with_plain_dns() {
+    let refusals = [
+        (Polkit::Denies, "authorization denied or polkit not running"),
+        (
+            Polkit::HasNoAgent,
+            "authorization needed, but no polkit agent is running",
+        ),
+        (Polkit::Waits, "timed out: systemd-resolved did not answer"),
+    ];
+
+    for (reset_polkit, reason) in refusals {
+        let setup = Setup {
+            reset_polkit,
+            ..Setup::default()
+        };
+        assert_unconfirmed(setup, &format!("queries may stay unencrypted, {reason}")).await;
+    }
+}
+
+#[tokio::test]
+async fn strict_is_not_confirmed_if_lookups_can_go_elsewhere() {
+    const GLOBAL: &str = "lookups can use global DNS servers, with the mode \"opportunistic\"";
+    let cases = [
+        (
+            Setup {
+                global_server: Some(0),
+                ..Setup::default()
+            },
+            GLOBAL,
+        ),
+        // With a link-local address, a global server has the index of a link.
+        (
+            Setup {
+                global_server: Some(IFINDEX),
+                ..Setup::default()
+            },
+            GLOBAL,
+        ),
+        (
+            Setup {
+                delegates: Some(1),
+                ..Setup::default()
+            },
+            GLOBAL,
+        ),
+        (
+            Setup {
+                other_link: Some("no"),
+                global_mode: "yes",
+                ..Setup::default()
+            },
+            "lookups can use the DNS servers of wlan4, with the mode \"no\"",
+        ),
+        (
+            Setup {
+                resolv_conf: "uplink",
+                ..Setup::default()
+            },
+            "programs may bypass systemd-resolved, because /etc/resolv.conf is not its own",
+        ),
+        (
+            Setup {
+                servers_after: None,
+                ..Setup::default()
+            },
+            "wlan3 has no DNS servers yet",
+        ),
+        (
+            Setup {
+                default_route: false,
+                ..Setup::default()
+            },
+            "ordinary lookups do not go to wlan3",
+        ),
+    ];
+
+    for (setup, reason) in cases {
+        // The same goes for a link that is set through resolved.
+        let unmanaged = Setup {
+            managed: false,
+            ..setup.clone()
+        };
+        assert_unconfirmed(setup, reason).await;
+        assert_unconfirmed(unmanaged, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn strict_is_confirmed_if_every_other_server_is_strict_too() {
+    let setups = [
+        Setup {
+            global_server: Some(0),
+            delegates: Some(1),
+            other_link: Some("yes"),
+            global_mode: "yes",
+            ..Setup::default()
+        },
+        // Before systemd 258.
+        Setup {
+            delegates: None,
+            ..Setup::default()
+        },
+        // DHCP takes a moment after joining.
+        Setup {
+            servers_after: Some(Duration::from_millis(500)),
+            ..Setup::default()
+        },
+    ];
+
+    for setup in setups {
+        let mut session = Session::with_strict_home(setup).await;
+        session.connect("home").await;
+        let applied = "Connected to home, DoT set to strict on wlan3";
+        assert_eq!(session.status(), (applied, false));
+    }
+}
+
+#[tokio::test]
+async fn a_reset_asks_for_tls_again_only_if_that_matters() {
+    let cases = [
+        // Off by default as well.
+        (
+            Setup {
+                global_mode: "no",
+                ..Setup::default()
+            },
+            false,
+        ),
+        // Nothing learned that resolved would have to forget.
+        (
+            Setup {
+                servers_after: None,
+                ..Setup::default()
+            },
+            false,
+        ),
+        (
+            Setup {
+                global_mode: "yes",
+                ..Setup::default()
+            },
+            true,
+        ),
+    ];
+
+    for (setup, matters) in cases {
+        let mut session = Session::start(setup).await;
+        session.connect("eduroam").await;
+        session.connect("cafe").await;
+
+        let reset = "Connected to cafe, DoT reset to default on wlan3";
+        assert_eq!(session.status(), (reset, false));
+        let calls = session.dns.calls();
+        assert_eq!(calls.iter().any(|call| call == "resolved reset"), matters);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_that_may_leave_dns_unencrypted_is_an_error() {
+    let mut session = Session::start(Setup {
+        global_mode: "yes",
+        reset_polkit: Polkit::Denies,
+        ..Setup::default()
+    })
+    .await;
+    session.connect("eduroam").await;
+
+    session.connect("cafe").await;
+
+    assert!(session.dns.sends_plain_queries());
+    let shown = "DoT not confirmed: queries may stay unencrypted, authorization denied or \
+                 polkit not running. Connected to cafe";
+    assert_eq!(session.status(), (shown, true));
 }
 
 #[tokio::test]
@@ -309,7 +513,8 @@ async fn a_mode_that_networkd_discards_is_set_again() {
         [
             r#"resolved "yes""#,
             r#"resolved "yes""#,
-            r#"networkd "yes""#
+            r#"networkd "yes""#,
+            "resolved reset"
         ]
     );
     assert_eq!(session.dns.mode_in_use(), "yes");
@@ -336,6 +541,8 @@ async fn the_mode_of_one_network_does_not_stay_for_the_next() {
             r#"networkd "no""#,
             r#"resolved """#,
             r#"networkd """#,
+            // The default allows TLS, and resolved has learned to do without.
+            "resolved reset",
         ]
     );
 }

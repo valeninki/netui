@@ -230,6 +230,9 @@ pub enum BackendError {
     NotAuthorized(&'static str),
     #[error("systemd-resolved uses the mode \"{in_use}\" instead")]
     OtherDnsOverTlsMode { in_use: String },
+    /// The mode was accepted, but nothing shows that queries follow it.
+    #[error("{0}")]
+    UnconfirmedDnsOverTls(String),
     #[error("canceled")]
     Canceled,
     #[error("{service} did not confirm that it stopped, so it may still connect")]
@@ -247,6 +250,19 @@ impl BackendError {
 
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_))
+    }
+
+    /// Whether a setting may be in effect or not. After a timeout it can still happen, if
+    /// polkit is still asking.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.is_timeout() || matches!(self, Self::UnconfirmedDnsOverTls(_))
+    }
+
+    fn into_unconfirmed(self) -> Self {
+        match self {
+            Self::UnconfirmedDnsOverTls(_) => self,
+            error => Self::UnconfirmedDnsOverTls(error.to_string()),
+        }
     }
 }
 

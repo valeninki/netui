@@ -6,6 +6,16 @@
 //! then nothing happens.
 //!
 //! The setting belongs to the link, not to the Wi-Fi network. It outlives the connection.
+//!
+//! The mode that resolved reports is not proof that queries are encrypted, for two reasons:
+//!
+//! - resolved remembers for each DNS server whether to use TLS. If the mode changes through
+//!   networkd, it goes on using plain DNS for the servers it knows, for minutes or hours.
+//!   `ResetServerFeatures` makes it forget that. If the mode is set through resolved, it does
+//!   so by itself.
+//! - The mode of a link covers only the DNS servers of that link, and lookups can go to others.
+//!
+//! See `src/resolve/resolved-dns-server.c` and `dns_scope_good_domain` in systemd.
 
 use std::{
     collections::HashSet,
@@ -14,11 +24,7 @@ use std::{
 };
 
 use tokio::fs;
-use zbus::{
-    Connection, proxy,
-    proxy::CacheProperties,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Connection, proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
 use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
@@ -31,8 +37,13 @@ use super::{
 const RESOLVED: &str = "systemd-resolved";
 const NETWORKD: &str = "systemd-networkd";
 const LINK_BUSY: &str = "org.freedesktop.resolve1.LinkBusy";
+const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
+const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
+
+/// The mode of a link that uses plain DNS only.
+const OFF: &str = "no";
 
 /// How often to look whether resolved has taken over the mode from networkd.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -48,6 +59,23 @@ trait ResolvedManager {
     fn set_link_dns_over_tls(&self, ifindex: i32, mode: &str) -> zbus::Result<()>;
     #[zbus(no_autostart)]
     fn get_link(&self, ifindex: i32) -> zbus::Result<OwnedObjectPath>;
+    /// Makes resolved try the best protocol again with every DNS server. Needs the polkit
+    /// action `org.freedesktop.resolve1.reset-server-features`.
+    #[zbus(no_autostart, allow_interactive_auth)]
+    fn reset_server_features(&self) -> zbus::Result<()>;
+    /// DNS servers for certain domains, from `dns-delegate.d`. New in systemd 258.
+    #[zbus(no_autostart)]
+    fn list_delegates(&self) -> zbus::Result<Vec<(String, OwnedObjectPath)>>;
+
+    /// The DNS servers of `resolved.conf` and of every link, but not those of delegates.
+    #[zbus(property, name = "DNS")]
+    fn dns(&self) -> zbus::Result<Vec<(i32, i32, Vec<u8>)>>;
+    /// The global mode. It covers the servers that do not belong to a link.
+    #[zbus(property, name = "DNSOverTLS")]
+    fn dns_over_tls(&self) -> zbus::Result<String>;
+    /// Where `/etc/resolv.conf` leads.
+    #[zbus(property)]
+    fn resolv_conf_mode(&self) -> zbus::Result<String>;
 }
 
 #[proxy(
@@ -57,7 +85,12 @@ trait ResolvedManager {
 trait ResolvedLink {
     /// The mode in use: that of the link, or else the global one.
     #[zbus(property, name = "DNSOverTLS")]
-    fn dns_over_tls(&self) -> zbus::Result<OwnedValue>;
+    fn dns_over_tls(&self) -> zbus::Result<String>;
+    #[zbus(property, name = "DNS")]
+    fn dns(&self) -> zbus::Result<Vec<(i32, Vec<u8>)>>;
+    /// Whether lookups that no other link claims go to this one.
+    #[zbus(property)]
+    fn default_route(&self) -> zbus::Result<bool>;
 }
 
 /// The adapters whose mode netui has changed and not reset since.
@@ -83,8 +116,12 @@ impl ChangedAdapters {
 }
 
 /// Sets `mode` on the adapter that `network` belongs to, and returns the adapter's kernel
-/// name. `Ok` means that resolved uses the mode, or for a reset, that it was accepted: there
-/// is no telling which mode should be in use after that.
+/// name.
+///
+/// `Ok` for [`DnsOverTlsMode::Strict`] means that every lookup resolved sends to a DNS server
+/// is encrypted. If the mode was accepted, but netui cannot tell that much, the error is
+/// [`BackendError::is_unconfirmed`]. For `Off`, `Ok` means that resolved uses the mode, and for
+/// a reset, that it was accepted: there is no telling which mode should be in use after that.
 pub async fn set_dns_over_tls(
     bus: &Bus,
     changed: &ChangedAdapters,
@@ -99,10 +136,12 @@ pub async fn set_dns_over_tls(
         timeouts: bus.timeouts,
     };
 
+    let previous = link.mode_in_use().await?;
+
     // Before the call, because this task can be ended while polkit is still asking, and the
     // answer then still counts.
     let is_first_change = changed.adapters().insert(adapter.clone());
-    let manager = match link.set(mode).await {
+    let mut manager = match link.set(mode).await {
         Ok(manager) => manager,
         Err(error) => {
             if is_first_change && !error.is_timeout() {
@@ -113,6 +152,10 @@ pub async fn set_dns_over_tls(
     };
     if mode == DnsOverTlsMode::Default {
         changed.adapters().remove(adapter);
+        if manager == LinkManager::Networkd && previous == OFF {
+            let reprobed = link.reprobe_unless_still_off().await;
+            reprobed.map_err(BackendError::into_unconfirmed)?;
+        }
         return Ok(interface);
     }
 
@@ -120,14 +163,23 @@ pub async fn set_dns_over_tls(
     if in_use != mode.resolved_mode() && manager == LinkManager::Nobody {
         // networkd can take over a link only once it is connected, if its `.network` file
         // matches the SSID. It then discards what resolved was told.
-        let manager = link.set(mode).await?;
+        manager = link.set(mode).await?;
         in_use = link.settled_mode(mode, manager).await?;
     }
-    if in_use == mode.resolved_mode() {
-        Ok(interface)
-    } else {
-        Err(BackendError::OtherDnsOverTlsMode { in_use })
+    if in_use != mode.resolved_mode() {
+        return Err(BackendError::OtherDnsOverTlsMode { in_use });
     }
+
+    if mode == DnsOverTlsMode::Strict {
+        let encrypted = async {
+            if manager == LinkManager::Networkd {
+                link.reprobe_servers().await?;
+            }
+            link.require_encrypted_lookups(bus, &interface).await
+        };
+        encrypted.await.map_err(BackendError::into_unconfirmed)?;
+    }
+    Ok(interface)
 }
 
 async fn ifindex(bus: &Bus, interface: &str) -> Result<i32, BackendError> {
@@ -140,6 +192,23 @@ async fn ifindex(bus: &Bus, interface: &str) -> Result<i32, BackendError> {
         .trim()
         .parse()
         .map_err(|error| failed(&error))
+}
+
+/// The links that exist now, with their index and name.
+async fn existing_links(bus: &Bus) -> Result<Vec<(i32, String)>, BackendError> {
+    let failed = |error: std::io::Error| {
+        BackendError::UnconfirmedDnsOverTls(format!("cannot list the links: {error}"))
+    };
+    let mut entries = fs::read_dir(bus.links()).await.map_err(failed)?;
+    let mut links = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(failed)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Not everything there is a link, and a link can vanish at any time.
+        if let Ok(ifindex) = ifindex(bus, &name).await {
+            links.push((ifindex, name));
+        }
+    }
+    Ok(links)
 }
 
 /// Who manages a link, as far as resolved knows.
@@ -214,25 +283,184 @@ impl DnsLink {
     }
 
     async fn mode_in_use(&self) -> Result<String, BackendError> {
-        let failed = |error| dbus_service_error(RESOLVED, error);
-        let path = self.resolved().await?.get_link(self.ifindex).await;
+        let mode = self.own_link().await?.dns_over_tls().await;
+        mode.map_err(unreadable)
+    }
+
+    /// Makes resolved try TLS again with the DNS servers it already knows. Only useful once it
+    /// has the new mode.
+    async fn reprobe_servers(&self) -> Result<(), BackendError> {
+        let resolved = self.resolved().await?;
+        let call = async {
+            let answer = resolved.reset_server_features().await;
+            answer.map_err(|error| refusal(RESOLVED, error))
+        };
+        within(RESOLVED, self.timeouts.authorize, call)
+            .await
+            .map_err(|error| {
+                BackendError::UnconfirmedDnsOverTls(format!(
+                    "queries may stay unencrypted, {error}"
+                ))
+            })
+    }
+
+    /// Goes with a reset of a link that was off. The mode it goes back to can want TLS, and
+    /// resolved would not use it with the DNS servers it knows.
+    async fn reprobe_unless_still_off(&self) -> Result<(), BackendError> {
+        let global_mode = self.resolved().await?.dns_over_tls().await;
+        // If that is off too, the link most likely stays off.
+        let patience = if global_mode.map_err(unreadable)? == OFF {
+            self.timeouts.settle
+        } else {
+            self.timeouts.call
+        };
+        let started = Instant::now();
+        while self.mode_in_use().await? == OFF {
+            if started.elapsed() >= patience {
+                return Ok(());
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        // After disconnecting there are none left. resolved starts afresh with new ones.
+        let servers = self.own_link().await?.dns().await;
+        if servers.map_err(unreadable)?.is_empty() {
+            return Ok(());
+        }
+        self.reprobe_servers().await
+    }
+
+    /// Fails unless every DNS server that resolved could ask is asked over TLS only.
+    ///
+    /// Which one it asks depends on the name, and it can be several at once. So a server with a
+    /// weaker mode counts, even if it is only used for some names.
+    async fn require_encrypted_lookups(
+        &self,
+        bus: &Bus,
+        interface: &str,
+    ) -> Result<(), BackendError> {
+        self.wait_until_used(interface).await?;
+        within(RESOLVED, self.timeouts.call, self.find_weaker_servers(bus)).await
+    }
+
+    /// Waits until ordinary lookups go to this link. Right after joining a network, it has no
+    /// address and no DNS servers yet.
+    async fn wait_until_used(&self, interface: &str) -> Result<(), BackendError> {
+        let started = Instant::now();
+        loop {
+            let link = self.own_link().await?;
+            let has_servers = !link.dns().await.map_err(unreadable)?.is_empty();
+            if has_servers && link.default_route().await.map_err(unreadable)? {
+                return Ok(());
+            }
+            if started.elapsed() >= self.timeouts.call {
+                return Err(BackendError::UnconfirmedDnsOverTls(if has_servers {
+                    format!("ordinary lookups do not go to {interface}")
+                } else {
+                    format!("{interface} has no DNS servers yet")
+                }));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn find_weaker_servers(&self, bus: &Bus) -> Result<(), BackendError> {
+        let resolved = self.resolved().await?;
+        let mode = resolved.resolv_conf_mode().await.map_err(unreadable)?;
+        if !["stub", "static", "missing"].contains(&mode.as_str()) {
+            return Err(BackendError::UnconfirmedDnsOverTls(format!(
+                "programs may bypass {RESOLVED}, because /etc/resolv.conf is not its own"
+            )));
+        }
+
+        let require_strict = |whose: &str, mode: String| {
+            if mode == DnsOverTlsMode::Strict.resolved_mode() {
+                return Ok(());
+            }
+            Err(BackendError::UnconfirmedDnsOverTls(format!(
+                "lookups can use {whose}, with the mode {mode:?}"
+            )))
+        };
+        let mut on_links = 0;
+        for (ifindex, name) in existing_links(bus).await? {
+            // resolved does not know a link that is just appearing or vanishing.
+            let Some(link) = self.link(ifindex).await? else {
+                continue;
+            };
+            let servers = link.dns().await.map_err(unreadable)?.len();
+            if servers > 0 {
+                let mode = link.dns_over_tls().await.map_err(unreadable)?;
+                require_strict(&format!("the DNS servers of {name}"), mode)?;
+            }
+            on_links += servers;
+        }
+
+        // The index in this list does not tell global servers apart, because those with a
+        // link-local or loopback address have one too.
+        let is_any_global = resolved.dns().await.map_err(unreadable)?.len() != on_links;
+        if is_any_global || self.has_delegates(&resolved).await? {
+            let mode = resolved.dns_over_tls().await.map_err(unreadable)?;
+            require_strict("global DNS servers", mode)?;
+        }
+        Ok(())
+    }
+
+    async fn has_delegates(
+        &self,
+        resolved: &ResolvedManagerProxy<'_>,
+    ) -> Result<bool, BackendError> {
+        match resolved.list_delegates().await {
+            Ok(delegates) => Ok(!delegates.is_empty()),
+            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == UNKNOWN_METHOD => Ok(false),
+            Err(error) => Err(unreadable(error)),
+        }
+    }
+
+    // Neither proxy caches properties: not all changes are announced, and reading the cache has
+    // no time limit.
+
+    async fn own_link(&self) -> Result<ResolvedLinkProxy<'_>, BackendError> {
+        self.link(self.ifindex)
+            .await?
+            .ok_or_else(|| BackendError::Unavailable(format!("{RESOLVED} does not know the link")))
+    }
+
+    /// `None` if resolved does not know the link.
+    async fn link(&self, ifindex: i32) -> Result<Option<ResolvedLinkProxy<'_>>, BackendError> {
+        let resolved = self.resolved().await?;
+        let path = within(RESOLVED, self.timeouts.call, async {
+            match resolved.get_link(ifindex).await {
+                Ok(path) => Ok(Some(path)),
+                Err(zbus::Error::MethodError(name, ..)) if name.as_str() == NO_SUCH_LINK => {
+                    Ok(None)
+                }
+                Err(error) => Err(unreadable(error)),
+            }
+        });
+        let Some(path) = path.await? else {
+            return Ok(None);
+        };
         let link = ResolvedLinkProxy::builder(&self.connection)
-            .path(path.map_err(failed)?)
-            .map_err(failed)?
-            // Changes are not announced, and reading the cache has no time limit.
+            .path(path)
+            .map_err(unreadable)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
-            .map_err(failed)?;
-        let mode = link.dns_over_tls().await.map_err(failed)?;
-        String::try_from(mode).map_err(|error| failed(error.into()))
+            .map_err(unreadable)?;
+        Ok(Some(link))
     }
 
     async fn resolved(&self) -> Result<ResolvedManagerProxy<'_>, BackendError> {
-        ResolvedManagerProxy::new(&self.connection)
+        ResolvedManagerProxy::builder(&self.connection)
+            .cache_properties(CacheProperties::No)
+            .build()
             .await
-            .map_err(|error| dbus_service_error(RESOLVED, error))
+            .map_err(unreadable)
     }
+}
+
+fn unreadable(error: zbus::Error) -> BackendError {
+    dbus_service_error(RESOLVED, error)
 }
 
 fn refusal(service: &'static str, error: zbus::Error) -> BackendError {
