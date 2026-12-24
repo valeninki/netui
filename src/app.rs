@@ -27,8 +27,10 @@ pub enum BackendEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
+    /// Asking for the passphrase of the network that was selected, whatever the list shows
+    /// by the time it is typed.
     Input {
-        ssid: String,
+        network: WifiNetwork,
     },
     Edit {
         target: ConfigTarget,
@@ -57,10 +59,15 @@ impl ConfigField {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConfigTarget {
-    Ethernet { interface: String },
-    Wifi { ssid: String },
+    Ethernet {
+        interface: String,
+    },
+    Wifi {
+        ssid: String,
+        security: WifiSecurity,
+    },
 }
 
 impl ConfigTarget {
@@ -68,15 +75,20 @@ impl ConfigTarget {
     pub fn display_name(&self) -> &str {
         match self {
             Self::Ethernet { interface } => interface,
-            Self::Wifi { ssid } => ssid,
+            Self::Wifi { ssid, .. } => ssid,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedNetworkAction {
-    Connect { ssid: String, password: String },
-    Disconnect { ssid: String },
+    Connect {
+        network: WifiNetwork,
+        password: String,
+    },
+    Disconnect {
+        network: WifiNetwork,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +112,7 @@ pub struct App {
     input_mode: InputMode,
     input_buffer: String,
     edit_config: WifiConfig,
-    session_profiles: HashMap<String, WifiConfig>,
+    session_profiles: HashMap<ConfigTarget, WifiConfig>,
     should_quit: bool,
     status_message: String,
     last_error: Option<String>,
@@ -325,22 +337,20 @@ impl App {
 
         if network.connected {
             self.status_message = format!("Disconnecting from {}...", network.ssid);
-            return Some(SelectedNetworkAction::Disconnect { ssid: network.ssid });
+            return Some(SelectedNetworkAction::Disconnect { network });
         }
 
-        if network.is_known || !network.secure || matches!(network.security, WifiSecurity::Open) {
+        if network.is_known() || !network.secure || matches!(network.security, WifiSecurity::Open) {
             self.status_message = format!("Connecting to {}...", network.ssid);
             return Some(SelectedNetworkAction::Connect {
-                ssid: network.ssid,
+                network,
                 password: String::new(),
             });
         }
 
-        self.input_mode = InputMode::Input {
-            ssid: network.ssid.clone(),
-        };
         self.input_buffer.clear();
         self.status_message = format!("Enter password for {}", network.ssid);
+        self.input_mode = InputMode::Input { network };
         None
     }
 
@@ -386,18 +396,18 @@ impl App {
         }
     }
 
-    pub fn submit_password(&mut self) -> Option<(String, String)> {
-        let InputMode::Input { ssid } = &self.input_mode else {
+    pub fn submit_password(&mut self) -> Option<(WifiNetwork, String)> {
+        let InputMode::Input { network } = &self.input_mode else {
             return None;
         };
-        let ssid = ssid.clone();
+        let network = network.clone();
         let password = std::mem::take(&mut self.input_buffer);
 
         self.last_error = None;
-        self.status_message = format!("Connecting to {ssid}...");
+        self.status_message = format!("Connecting to {}...", network.ssid);
         self.input_mode = InputMode::Normal;
 
-        Some((ssid, password))
+        Some((network, password))
     }
 
     pub fn cancel_password_input(&mut self) {
@@ -408,7 +418,7 @@ impl App {
         }
     }
 
-    pub fn forget_selected_network(&mut self) -> Option<String> {
+    pub fn forget_selected_network(&mut self) -> Option<WifiNetwork> {
         self.last_error = None;
         let Some(index) = self.wifi_list_state.selected() else {
             self.status_message = "No Wi-Fi network selected".into();
@@ -419,14 +429,13 @@ impl App {
             self.status_message = "Ethernet interfaces do not have Wi-Fi profiles to forget".into();
             return None;
         }
-        let Some(network) = self.wifi_networks.get(index - wired_count) else {
+        let Some(network) = self.wifi_networks.get(index - wired_count).cloned() else {
             self.status_message = "No Wi-Fi network selected".into();
             return None;
         };
 
-        let ssid = network.ssid.clone();
-        self.status_message = format!("Forgetting network {ssid}...");
-        Some(ssid)
+        self.status_message = format!("Forgetting network {}...", network.ssid);
+        Some(network)
     }
 
     pub fn begin_config_edit(&mut self) -> Option<ConfigTarget> {
@@ -450,11 +459,8 @@ impl App {
         Some(target)
     }
 
-    pub fn wifi_config(&self, ssid: &str) -> WifiConfig {
-        self.session_profiles
-            .get(&ConfigTarget::Wifi { ssid: ssid.into() }.session_key())
-            .cloned()
-            .unwrap_or_else(|| self.default_wifi_config(ssid))
+    pub fn wifi_config(&self, network: &WifiNetwork) -> WifiConfig {
+        self.session_profile(&ConfigTarget::wifi(network))
     }
 
     pub fn is_editing_config(&self) -> bool {
@@ -530,7 +536,7 @@ impl App {
             return false;
         }
 
-        self.session_profiles.insert(target.session_key(), config);
+        self.session_profiles.insert(target, config);
         self.last_error = None;
         self.status_message = "Session profile updated".into();
         self.input_mode = InputMode::Normal;
@@ -680,9 +686,7 @@ impl App {
                 } else {
                     self.wifi_networks
                         .get(index - wired_count)
-                        .map(|network| ConfigTarget::Wifi {
-                            ssid: network.ssid.clone(),
-                        })
+                        .map(ConfigTarget::wifi)
                 }
             }
             ActivePane::Interfaces => {
@@ -696,10 +700,10 @@ impl App {
 
     fn session_profile(&self, target: &ConfigTarget) -> WifiConfig {
         self.session_profiles
-            .get(&target.session_key())
+            .get(target)
             .cloned()
             .unwrap_or_else(|| match target {
-                ConfigTarget::Wifi { ssid } => self.default_wifi_config(ssid),
+                ConfigTarget::Wifi { ssid, .. } => self.default_wifi_config(ssid),
                 ConfigTarget::Ethernet { .. } => WifiConfig::default(),
             })
     }
@@ -726,10 +730,10 @@ impl App {
 }
 
 impl ConfigTarget {
-    fn session_key(&self) -> String {
-        match self {
-            Self::Ethernet { interface } => format!("ethernet:{interface}"),
-            Self::Wifi { ssid } => format!("wifi:{ssid}"),
+    fn wifi(network: &WifiNetwork) -> Self {
+        Self::Wifi {
+            ssid: network.ssid.clone(),
+            security: network.security,
         }
     }
 }
@@ -758,7 +762,10 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 #[cfg(test)]
 mod tests {
     use super::{App, BackendEvent, ConfigField, ConfigTarget};
-    use crate::backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiNetwork, WifiSecurity};
+    use crate::{
+        backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiSecurity},
+        behavior_tests::{known, open},
+    };
 
     #[test]
     fn accepts_dhcp_and_static_profile_configurations() {
@@ -801,19 +808,13 @@ mod tests {
     #[test]
     fn unknown_wifi_profiles_open_with_dhcp_defaults() {
         let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![WifiNetwork {
-            ssid: "guest".into(),
-            signal_strength: 80,
-            security: WifiSecurity::Open,
-            secure: false,
-            connected: false,
-            is_known: false,
-        }]));
+        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![open("guest", 80)]));
 
         assert_eq!(
             app.begin_config_edit(),
             Some(ConfigTarget::Wifi {
-                ssid: "guest".into()
+                ssid: "guest".into(),
+                security: WifiSecurity::Open,
             })
         );
         assert_eq!(app.edit_config().ipv4_method, Ipv4Method::Dhcp);
@@ -824,14 +825,7 @@ mod tests {
     #[test]
     fn profile_edits_are_stored_in_the_session() {
         let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![WifiNetwork {
-            ssid: "saved".into(),
-            signal_strength: 80,
-            security: WifiSecurity::Rsn,
-            secure: true,
-            connected: false,
-            is_known: true,
-        }]));
+        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![known("saved", 80)]));
 
         app.begin_config_edit();
         app.toggle_edit_method();
@@ -845,13 +839,16 @@ mod tests {
         }
         assert!(app.submit_config());
         assert_eq!(app.status_message(), "Session profile updated");
-        assert_eq!(app.wifi_config("saved").ipv4_method, Ipv4Method::Static);
+        assert_eq!(
+            app.wifi_config(&known("saved", 80)).ipv4_method,
+            Ipv4Method::Static
+        );
     }
 
     #[test]
     fn eduroam_defaults_to_dhcp_with_dot_disabled() {
         let app = App::new();
-        let config = app.wifi_config("EDUROAM");
+        let config = app.wifi_config(&known("EDUROAM", 80));
 
         assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
         assert_eq!(config.dns_over_tls, DnsOverTlsMode::Off);
@@ -860,14 +857,7 @@ mod tests {
     #[test]
     fn wifi_turning_off_preserves_wired_connections_without_an_error() {
         let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![WifiNetwork {
-            ssid: "guest".into(),
-            signal_strength: 80,
-            security: WifiSecurity::Open,
-            secure: false,
-            connected: false,
-            is_known: false,
-        }]));
+        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![open("guest", 80)]));
 
         app.apply_backend_event(BackendEvent::WifiTurnedOff);
 

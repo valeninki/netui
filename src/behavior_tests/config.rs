@@ -117,7 +117,7 @@ fn saving_trims_the_text_fields() {
     harness.press(KeyCode::Enter);
 
     assert_eq!(
-        harness.app.wifi_config("home"),
+        harness.app.wifi_config(&secured("home", 80)),
         WifiConfig {
             dns_servers: "1.1.1.1".into(),
             ..static_config("192.0.2.10/24", "192.0.2.1")
@@ -137,7 +137,7 @@ fn switching_back_to_dhcp_keeps_the_typed_static_values() {
 
     harness.press(KeyCode::Enter);
 
-    let config = harness.app.wifi_config("home");
+    let config = harness.app.wifi_config(&secured("home", 80));
     assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
     assert_eq!(config.ip_address, "junk");
 }
@@ -167,5 +167,8 @@ fn wifi_and_ethernet_profiles_with_one_name_stay_separate() {
     harness.type_text("1.1.1.1");
     harness.press(KeyCode::Enter);
 
-    assert_eq!(harness.app.wifi_config("eth0"), WifiConfig::default());
+    assert_eq!(
+        harness.app.wifi_config(&secured("eth0", 80)),
+        WifiConfig::default()
+    );
 }

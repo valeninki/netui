@@ -8,11 +8,11 @@ use std::{error::Error, io, net::IpAddr, time::Duration};
 
 use app::{ActivePane, App, ConfigField, InputMode, SelectedNetworkAction};
 use backend::{
-    DnsOverTlsMode, OperationalState, WifiSecurity, detect_wifi_backend,
-    disconnect_current_network as backend_disconnect_current_network, forget_network,
-    initiate_connection,
+    DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, detect_wifi_backend,
+    disconnect_network, forget_network, initiate_connection,
     networkd::NetworkdDbus,
-    resolved::{DnsPolicyUpdate, active_wifi_interface, set_link_dns_over_tls},
+    resolved::{DnsPolicyUpdate, set_link_dns_over_tls},
+    wifi_interface_name,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -252,38 +252,39 @@ fn toggle_selected_item(app: &mut App) {
 
 fn toggle_selected_network(app: &mut App) {
     match app.toggle_selected_network() {
-        Some(SelectedNetworkAction::Connect { ssid, password }) => {
-            start_connection(app, ssid, password);
+        Some(SelectedNetworkAction::Connect { network, password }) => {
+            start_connection(app, network, password);
         }
-        Some(SelectedNetworkAction::Disconnect { ssid }) => start_disconnection(app, ssid),
+        Some(SelectedNetworkAction::Disconnect { network }) => start_disconnection(app, network),
         None => {}
     }
 }
 
 fn submit_connection(app: &mut App) {
-    let Some((ssid, password)) = app.submit_password() else {
+    let Some((network, password)) = app.submit_password() else {
         return;
     };
 
-    start_connection(app, ssid, password);
+    start_connection(app, network, password);
 }
 
-fn start_connection(app: &mut App, ssid: String, password: String) {
+fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
     if !app.begin_backend_action() {
         return;
     }
     let sender = app.backend_event_sender();
-    let config = app.wifi_config(&ssid);
+    let config = app.wifi_config(&network);
 
     tokio::spawn(async move {
-        let event = match initiate_connection(ssid.clone(), password).await {
+        let event = match initiate_connection(&network, password).await {
             Ok(()) => {
+                let status = format!("Connected to {}", network.ssid);
                 tokio::spawn(apply_dns_policy_for_connection(
                     sender.clone(),
-                    ssid.clone(),
+                    network,
                     config,
                 ));
-                app::BackendEvent::ActionCompleted(Ok(format!("Connected to {ssid}")))
+                app::BackendEvent::ActionCompleted(Ok(status))
             }
             Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
         };
@@ -291,37 +292,20 @@ fn start_connection(app: &mut App, ssid: String, password: String) {
     });
 }
 
-fn start_disconnection(app: &mut App, ssid: String) {
+fn start_disconnection(app: &mut App, network: WifiNetwork) {
     if !app.begin_backend_action() {
         return;
     }
     let sender = app.backend_event_sender();
 
     tokio::spawn(async move {
-        let restore_dns = ssid.eq_ignore_ascii_case("eduroam");
-        let (disconnect_result, interface_result) =
-            tokio::join!(backend_disconnect_current_network(), async {
-                if restore_dns {
-                    Some(active_wifi_interface().await)
-                } else {
-                    None
-                }
-            });
-        let event = match disconnect_result {
+        let event = match disconnect_network(&network).await {
             Ok(()) => {
-                if let Some(interface_result) = interface_result {
-                    match interface_result {
-                        Ok(interface) => {
-                            tokio::spawn(restore_dns_policy(sender.clone(), interface));
-                        }
-                        Err(error) => {
-                            let _ = sender
-                                .send(app::BackendEvent::Log(dns_error_message(error)))
-                                .await;
-                        }
-                    }
+                let status = format!("Disconnected from {}", network.ssid);
+                if network.ssid.eq_ignore_ascii_case("eduroam") {
+                    tokio::spawn(restore_dns_policy(sender.clone(), network));
                 }
-                app::BackendEvent::ActionCompleted(Ok(format!("Disconnected from {ssid}")))
+                app::BackendEvent::ActionCompleted(Ok(status))
             }
             Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
         };
@@ -331,23 +315,16 @@ fn start_disconnection(app: &mut App, ssid: String) {
 
 async fn apply_dns_policy_for_connection(
     sender: tokio::sync::mpsc::Sender<app::BackendEvent>,
-    ssid: String,
+    network: WifiNetwork,
     config: backend::WifiConfig,
 ) {
     let policy = config.dns_over_tls;
-    let result = async {
-        let interface = active_wifi_interface().await?;
-        let update = set_link_dns_over_tls(&interface, policy).await?;
-        Ok::<_, backend::BackendError>((interface, update))
-    }
-    .await;
-
-    let message = match result {
+    let message = match set_dns_policy(&network, policy).await {
         Ok((_, DnsPolicyUpdate::SkippedUnavailable)) => {
             "[DNS] systemd-resolved unavailable; skipped DoT policy".into()
         }
         Ok((_, DnsPolicyUpdate::Applied))
-            if policy == DnsOverTlsMode::Off && ssid.eq_ignore_ascii_case("eduroam") =>
+            if policy == DnsOverTlsMode::Off && network.ssid.eq_ignore_ascii_case("eduroam") =>
         {
             "[DNS] Disabled DoT for eduroam".into()
         }
@@ -360,13 +337,25 @@ async fn apply_dns_policy_for_connection(
     let _ = sender.send(app::BackendEvent::Log(message)).await;
 }
 
+/// Sets the policy on the adapter that `network` belongs to, and returns its name.
+async fn set_dns_policy(
+    network: &WifiNetwork,
+    policy: DnsOverTlsMode,
+) -> Result<(String, DnsPolicyUpdate), backend::BackendError> {
+    let interface = wifi_interface_name(network).await?;
+    let update = set_link_dns_over_tls(&interface, policy).await?;
+    Ok((interface, update))
+}
+
 async fn restore_dns_policy(
     sender: tokio::sync::mpsc::Sender<app::BackendEvent>,
-    interface: String,
+    network: WifiNetwork,
 ) {
-    let message = match set_link_dns_over_tls(&interface, DnsOverTlsMode::Default).await {
-        Ok(DnsPolicyUpdate::Applied) => format!("[DNS] Restored DoT for {interface}"),
-        Ok(DnsPolicyUpdate::SkippedUnavailable) => {
+    let message = match set_dns_policy(&network, DnsOverTlsMode::Default).await {
+        Ok((interface, DnsPolicyUpdate::Applied)) => {
+            format!("[DNS] Restored DoT for {interface}")
+        }
+        Ok((_, DnsPolicyUpdate::SkippedUnavailable)) => {
             "[DNS] systemd-resolved unavailable; skipped DoT restore".into()
         }
         Err(error) => dns_error_message(error),
@@ -384,7 +373,7 @@ fn dns_error_message(error: backend::BackendError) -> String {
 }
 
 fn forget_selected_network(app: &mut App) {
-    let Some(ssid) = app.forget_selected_network() else {
+    let Some(network) = app.forget_selected_network() else {
         return;
     };
     if !app.begin_backend_action() {
@@ -393,8 +382,11 @@ fn forget_selected_network(app: &mut App) {
     let sender = app.backend_event_sender();
 
     tokio::spawn(async move {
-        let event = match forget_network(ssid.clone()).await {
-            Ok(()) => app::BackendEvent::ActionCompleted(Ok(format!("Network {ssid} forgotten"))),
+        let event = match forget_network(&network).await {
+            Ok(()) => app::BackendEvent::ActionCompleted(Ok(format!(
+                "Network {} forgotten",
+                network.ssid
+            ))),
             Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
         };
         let _ = sender.send(event).await;
@@ -538,7 +530,7 @@ fn key_hint_width(bindings: &[KeyHint]) -> usize {
 }
 
 fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
-    let InputMode::Input { ssid } = app.input_mode() else {
+    let InputMode::Input { network } = app.input_mode() else {
         return;
     };
 
@@ -555,7 +547,7 @@ fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
     .block(
         Block::default()
             .title(Span::styled(
-                format!(" Password for {} ", sanitize(ssid)),
+                format!(" Password for {} ", sanitize(&network.ssid)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -988,8 +980,6 @@ fn wifi_security_label(security: WifiSecurity) -> &'static str {
     match security {
         WifiSecurity::Open => "open",
         WifiSecurity::Wep => "WEP",
-        WifiSecurity::Wpa => "WPA",
-        WifiSecurity::Rsn => "WPA2/3",
         WifiSecurity::WpaPersonal => "WPA-Personal",
         WifiSecurity::WpaEnterprise => "WPA-Enterprise",
         WifiSecurity::Unknown => "unknown",

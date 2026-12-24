@@ -5,11 +5,11 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::{Harness, connected, ethernet, known, loopback, open, secured};
 use crate::{
     app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
-    backend::{DnsOverTlsMode, Ipv4Method, WifiSecurity},
+    backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity},
 };
 
-fn prompt_for(ssid: &str) -> InputMode {
-    InputMode::Input { ssid: ssid.into() }
+fn prompt_for(network: WifiNetwork) -> InputMode {
+    InputMode::Input { network }
 }
 
 fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
@@ -20,7 +20,10 @@ fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
 }
 
 fn wifi_target(ssid: &str) -> ConfigTarget {
-    ConfigTarget::Wifi { ssid: ssid.into() }
+    ConfigTarget::Wifi {
+        ssid: ssid.into(),
+        security: WifiSecurity::WpaPersonal,
+    }
 }
 
 fn ethernet_target(name: &str) -> ConfigTarget {
@@ -120,7 +123,7 @@ fn enter_on_an_unknown_secured_network_asks_for_a_password() {
 
     harness.press(KeyCode::Enter);
 
-    assert_eq!(harness.app.input_mode(), &prompt_for("home"));
+    assert_eq!(harness.app.input_mode(), &prompt_for(secured("home", 80)));
     assert_eq!(harness.app.status_message(), "Enter password for home");
     assert_eq!(harness.spawned(), 0);
 }
@@ -210,11 +213,11 @@ fn b10_a_known_network_is_never_asked_for_a_new_password() {
 fn b11_an_unknown_enterprise_network_asks_for_a_password() {
     let mut enterprise = secured("campus", 80);
     enterprise.security = WifiSecurity::WpaEnterprise;
-    let mut harness = Harness::with_networks(vec![enterprise]);
+    let mut harness = Harness::with_networks(vec![enterprise.clone()]);
 
     harness.press(KeyCode::Enter);
 
-    assert_eq!(harness.app.input_mode(), &prompt_for("campus"));
+    assert_eq!(harness.app.input_mode(), &prompt_for(enterprise));
 }
 
 #[test]
@@ -423,7 +426,10 @@ fn enter_saves_the_profile_and_escape_discards_edits() {
 
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Session profile updated");
-    assert_eq!(harness.app.wifi_config("home").dns_servers, "1.1.1.1");
+    assert_eq!(
+        harness.app.wifi_config(&secured("home", 80)).dns_servers,
+        "1.1.1.1"
+    );
 
     harness.press(KeyCode::Char('e'));
     harness.press(KeyCode::Down);
@@ -433,7 +439,10 @@ fn enter_saves_the_profile_and_escape_discards_edits() {
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Profile editing canceled");
     assert!(!harness.app.should_quit());
-    assert_eq!(harness.app.wifi_config("home").dns_servers, "1.1.1.1");
+    assert_eq!(
+        harness.app.wifi_config(&secured("home", 80)).dns_servers,
+        "1.1.1.1"
+    );
     assert_eq!(harness.spawned(), 0);
 }
 
@@ -452,7 +461,10 @@ fn an_invalid_profile_keeps_the_editor_open() {
         harness.app.status_message(),
         "Error: backend operation failed: DNS server \"nope\" must be valid IPv4"
     );
-    assert_eq!(harness.app.wifi_config("home").dns_servers, "");
+    assert_eq!(
+        harness.app.wifi_config(&secured("home", 80)).dns_servers,
+        ""
+    );
 }
 
 #[test]
@@ -505,7 +517,7 @@ fn b13_a_scan_blocks_submitting_an_open_dialog() {
     prompt.type_text("secret");
     prompt.apply(BackendEvent::WifiScanStateChanged(true));
     prompt.press(KeyCode::Enter);
-    assert_eq!(prompt.app.input_mode(), &prompt_for("home"));
+    assert_eq!(prompt.app.input_mode(), &prompt_for(secured("home", 80)));
     assert_eq!(prompt.app.input_buffer(), "secret");
     assert_eq!(prompt.app.status_message(), "Please wait...");
     assert_eq!(prompt.spawned(), 0);

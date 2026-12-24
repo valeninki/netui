@@ -5,8 +5,8 @@
 //! layer (introspection, properties, unknown methods) follow ell 0.83
 //! `ell/dbus-service.c`, the library iwd is built on.
 //!
-//! Left out because netui never touches it: `ObjectManager`, BSS objects, and the
-//! `Adapter` and `Device` members.
+//! Left out because netui never touches it: `ObjectManager`, BSS objects, the `Adapter`
+//! members, and those of `Device` except `Name`.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -22,6 +22,7 @@ use zbus::{
 use super::{Failure, PrivateBus};
 
 const ROOT: &str = "/net/connman/iwd";
+const DEVICE: &str = "net.connman.iwd.Device";
 const STATION: &str = "net.connman.iwd.Station";
 const NETWORK: &str = "net.connman.iwd.Network";
 const KNOWN_NETWORK: &str = "net.connman.iwd.KnownNetwork";
@@ -179,7 +180,7 @@ impl State {
         } else if path == format!("{ROOT}/0") {
             vec!["net.connman.iwd.Adapter"]
         } else if self.stations.iter().any(|station| station.path() == path) {
-            vec!["net.connman.iwd.Device", STATION]
+            vec![DEVICE, STATION]
         } else if self.find_network(path).is_some() {
             vec![NETWORK]
         } else if self
@@ -233,6 +234,11 @@ impl State {
         };
 
         match interface {
+            DEVICE => {
+                if let Some(station) = self.stations.iter().find(|s| s.path() == path) {
+                    set("Name", format!("wlan{}", station.index).into());
+                }
+            }
             STATION => {
                 if let Some(station) = self.stations.iter().find(|s| s.path() == path) {
                     set("State", station.state.into());
@@ -350,6 +356,13 @@ impl RunningIwd {
         let state = self.mock.lock();
         let station = state.stations.iter().find(|s| s.index == index);
         station.expect("station").state
+    }
+
+    /// A network goes out of range. iwd removes its object and keeps a saved profile.
+    pub fn lose(&self, path: &str) {
+        let mut state = self.mock.lock();
+        let (station, network) = state.find_network(path).expect("network");
+        state.stations[station].networks.remove(network);
     }
 
     /// Change a station's state and announce it, as iwd does.

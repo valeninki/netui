@@ -2,7 +2,7 @@
 
 use crossterm::event::KeyCode;
 
-use super::{Harness, connected, ethernet, known, secured};
+use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
     app::{BackendEvent, SelectedNetworkAction},
     backend::{BackendError, Ipv4Method},
@@ -128,7 +128,7 @@ fn s3_a_dns_error_loses_its_detail() {
 #[test]
 fn s5_debug_output_of_a_connect_action_contains_the_password() {
     let action = SelectedNetworkAction::Connect {
-        ssid: "home".into(),
+        network: secured("home", 80),
         password: "hunter2".into(),
     };
 
@@ -136,13 +136,13 @@ fn s5_debug_output_of_a_connect_action_contains_the_password() {
 }
 
 #[test]
-fn the_selected_action_names_the_network_only_by_ssid() {
+fn the_selected_action_carries_the_chosen_network() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
 
     assert_eq!(
         harness.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
-            ssid: "home".into(),
+            network: known("home", 80),
             password: String::new(),
         })
     );
@@ -156,23 +156,25 @@ fn actions_carry_the_raw_ssid() {
     assert_eq!(
         saved.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
-            ssid: RAW.into(),
+            network: known(RAW, 80),
             password: String::new(),
         })
     );
-    assert_eq!(saved.app.forget_selected_network(), Some(RAW.into()));
+    assert_eq!(saved.app.forget_selected_network(), Some(known(RAW, 80)));
 
     let mut online = Harness::with_networks(vec![connected(RAW, 80)]);
     assert_eq!(
         online.app.toggle_selected_network(),
-        Some(SelectedNetworkAction::Disconnect { ssid: RAW.into() })
+        Some(SelectedNetworkAction::Disconnect {
+            network: connected(RAW, 80)
+        })
     );
 
     let mut unknown = Harness::with_networks(vec![secured(RAW, 80)]);
     assert_eq!(unknown.app.toggle_selected_network(), None);
     assert_eq!(
         unknown.app.submit_password(),
-        Some((RAW.into(), String::new()))
+        Some((secured(RAW, 80), String::new()))
     );
 }
 
@@ -188,11 +190,39 @@ fn profiles_of_names_that_look_the_same_stay_separate() {
     harness.press(KeyCode::Enter);
 
     assert_eq!(
-        harness.app.wifi_config("a\u{1}").ipv4_method,
+        harness.app.wifi_config(&known("a\u{1}", 80)).ipv4_method,
         Ipv4Method::Static
     );
     assert_eq!(
-        harness.app.wifi_config("a\u{2}").ipv4_method,
+        harness.app.wifi_config(&known("a\u{2}", 80)).ipv4_method,
         Ipv4Method::Dhcp
     );
+}
+
+#[test]
+fn a_password_goes_to_the_network_it_was_asked_for() {
+    let mut harness = Harness::with_networks(vec![open("Cafe", 60), secured("Cafe", 80)]);
+    harness.press(KeyCode::Enter);
+    harness.type_text("secret");
+
+    // The open one is now the stronger one, and takes the selected row.
+    harness.networks(vec![open("Cafe", 100), secured("Cafe", 80)]);
+
+    assert_eq!(
+        harness.app.submit_password(),
+        Some((secured("Cafe", 80), "secret".into()))
+    );
+}
+
+#[test]
+fn profiles_of_networks_with_one_name_stay_separate() {
+    let mut harness = Harness::with_networks(vec![open("Cafe", 60), secured("Cafe", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text("192.0.2.53");
+    harness.press(KeyCode::Enter);
+
+    let dns = |network| harness.app.wifi_config(&network).dns_servers;
+    assert_eq!(dns(secured("Cafe", 80)), "192.0.2.53");
+    assert_eq!(dns(open("Cafe", 60)), "");
 }

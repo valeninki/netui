@@ -4,29 +4,50 @@ pub mod resolved;
 pub mod wpa_supplicant;
 
 use async_trait::async_trait;
-use std::{fmt::Display, net::IpAddr};
+use std::{collections::BTreeMap, fmt::Display, net::IpAddr};
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinHandle};
-use zbus::{Connection, fdo::DBusProxy, names::BusName};
+use zbus::{Connection, fdo::DBusProxy, names::BusName, zvariant::OwnedObjectPath};
 
 use crate::app::BackendEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
+    /// For messages and display. Lossy if the name is not UTF-8.
     pub ssid: String,
     pub signal_strength: u8,
     pub security: WifiSecurity,
     pub secure: bool,
     pub connected: bool,
-    pub is_known: bool,
+    pub objects: NetworkObjects,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl WifiNetwork {
+    pub fn is_known(&self) -> bool {
+        self.objects.profile.is_some()
+    }
+}
+
+/// The D-Bus objects behind one row.
+///
+/// Actions use these and never look a network up by name, because any access point can
+/// broadcast any name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkObjects {
+    /// The adapter: an iwd station or a wpa_supplicant interface.
+    pub adapter: OwnedObjectPath,
+    /// The network as that adapter sees it: an iwd network or a wpa_supplicant BSS.
+    pub network: OwnedObjectPath,
+    /// The saved profile that belongs to this network, if there is one.
+    pub profile: Option<OwnedObjectPath>,
+}
+
+/// The security types iwd tells apart. Both backends use them, because together with the
+/// SSID they decide which access points are one network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WifiSecurity {
     Open,
     Wep,
-    Wpa,
-    Rsn,
     WpaPersonal,
     WpaEnterprise,
     Unknown,
@@ -126,6 +147,29 @@ impl WifiSecurity {
     }
 }
 
+/// The rows of the network list: one per SSID, as raw bytes, and security type.
+pub(crate) type NetworkRows = BTreeMap<(Vec<u8>, WifiSecurity), WifiNetwork>;
+
+/// Adds a network to the list. If its row exists, the better of the two is kept whole, so
+/// that a row only shows what is true of the objects its actions use.
+pub(crate) fn add_network(rows: &mut NetworkRows, ssid: Vec<u8>, network: WifiNetwork) {
+    let rank = |network: &WifiNetwork| {
+        (
+            network.connected,
+            network.is_known(),
+            network.signal_strength,
+        )
+    };
+
+    rows.entry((ssid, network.security))
+        .and_modify(|existing| {
+            if rank(&network) > rank(existing) {
+                *existing = network.clone();
+            }
+        })
+        .or_insert(network);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterface {
     pub name: String,
@@ -167,10 +211,15 @@ impl BackendError {
 pub trait WifiBackend: Send + Sync {
     async fn scan(&self) -> Result<(), BackendError>;
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError>;
-    async fn initiate_connection(&self, ssid: String, password: String)
-    -> Result<(), BackendError>;
-    async fn disconnect_current_network(&self) -> Result<(), BackendError>;
-    async fn forget_network(&self, ssid: String) -> Result<(), BackendError>;
+    async fn initiate_connection(
+        &self,
+        network: &WifiNetwork,
+        password: String,
+    ) -> Result<(), BackendError>;
+    async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
+    async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
+    /// The kernel name of the adapter that sees `network`.
+    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError>;
 }
 
 #[async_trait]
@@ -192,34 +241,35 @@ impl ActiveWifiBackend {
     }
 }
 
-pub async fn initiate_connection(ssid: String, password: String) -> Result<(), BackendError> {
-    let Some(backend) = detect_wifi_backend().await? else {
-        return Err(BackendError::Unavailable(
-            "neither iwd nor wpa_supplicant is running".into(),
-        ));
-    };
-
-    backend.initiate_connection(ssid, password).await
+pub async fn initiate_connection(
+    network: &WifiNetwork,
+    password: String,
+) -> Result<(), BackendError> {
+    running_wifi_backend()
+        .await?
+        .initiate_connection(network, password)
+        .await
 }
 
-pub async fn disconnect_current_network() -> Result<(), BackendError> {
-    let Some(backend) = detect_wifi_backend().await? else {
-        return Err(BackendError::Unavailable(
-            "neither iwd nor wpa_supplicant is running".into(),
-        ));
-    };
-
-    backend.disconnect_current_network().await
+pub async fn disconnect_network(network: &WifiNetwork) -> Result<(), BackendError> {
+    running_wifi_backend()
+        .await?
+        .disconnect_network(network)
+        .await
 }
 
-pub async fn forget_network(ssid: String) -> Result<(), BackendError> {
-    let Some(backend) = detect_wifi_backend().await? else {
-        return Err(BackendError::Unavailable(
-            "neither iwd nor wpa_supplicant is running".into(),
-        ));
-    };
+pub async fn forget_network(network: &WifiNetwork) -> Result<(), BackendError> {
+    running_wifi_backend().await?.forget_network(network).await
+}
 
-    backend.forget_network(ssid).await
+pub async fn wifi_interface_name(network: &WifiNetwork) -> Result<String, BackendError> {
+    running_wifi_backend().await?.interface_name(network).await
+}
+
+async fn running_wifi_backend() -> Result<ActiveWifiBackend, BackendError> {
+    detect_wifi_backend().await?.ok_or_else(|| {
+        BackendError::Unavailable("neither iwd nor wpa_supplicant is running".into())
+    })
 }
 
 #[async_trait]
@@ -240,26 +290,33 @@ impl WifiBackend for ActiveWifiBackend {
 
     async fn initiate_connection(
         &self,
-        ssid: String,
+        network: &WifiNetwork,
         password: String,
     ) -> Result<(), BackendError> {
         match self {
-            Self::Iwd(backend) => backend.initiate_connection(ssid, password).await,
-            Self::WpaSupplicant(backend) => backend.initiate_connection(ssid, password).await,
+            Self::Iwd(backend) => backend.initiate_connection(network, password).await,
+            Self::WpaSupplicant(backend) => backend.initiate_connection(network, password).await,
         }
     }
 
-    async fn disconnect_current_network(&self) -> Result<(), BackendError> {
+    async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
         match self {
-            Self::Iwd(backend) => backend.disconnect_current_network().await,
-            Self::WpaSupplicant(backend) => backend.disconnect_current_network().await,
+            Self::Iwd(backend) => backend.disconnect_network(network).await,
+            Self::WpaSupplicant(backend) => backend.disconnect_network(network).await,
         }
     }
 
-    async fn forget_network(&self, ssid: String) -> Result<(), BackendError> {
+    async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
         match self {
-            Self::Iwd(backend) => backend.forget_network(ssid).await,
-            Self::WpaSupplicant(backend) => backend.forget_network(ssid).await,
+            Self::Iwd(backend) => backend.forget_network(network).await,
+            Self::WpaSupplicant(backend) => backend.forget_network(network).await,
+        }
+    }
+
+    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
+        match self {
+            Self::Iwd(backend) => backend.interface_name(network).await,
+            Self::WpaSupplicant(backend) => backend.interface_name(network).await,
         }
     }
 }
@@ -349,7 +406,72 @@ fn generic_error(error: impl Display) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendError, dbus_service_error};
+    use super::{
+        BackendError, NetworkRows, WifiNetwork, WifiSecurity, add_network, dbus_service_error,
+    };
+    use crate::behavior_tests::{connected, known, open, secured};
+
+    fn rows(found: impl IntoIterator<Item = WifiNetwork>) -> Vec<WifiNetwork> {
+        let mut rows = NetworkRows::new();
+        for network in found {
+            add_network(&mut rows, network.ssid.clone().into_bytes(), network);
+        }
+        rows.into_values().collect()
+    }
+
+    /// The same network seen by a second adapter.
+    fn on_second_adapter(mut network: WifiNetwork) -> WifiNetwork {
+        network.objects.adapter = "/adapter/_2".try_into().expect("object path");
+        network
+    }
+
+    #[test]
+    fn one_network_on_two_adapters_is_the_row_of_the_better_one() {
+        let cases = [
+            // The connected one, so that Enter disconnects the adapter that is in use.
+            (connected("home", 30), on_second_adapter(known("home", 90))),
+            // The saved one, so that `d` finds the profile.
+            (known("home", 30), on_second_adapter(secured("home", 90))),
+            (secured("home", 90), on_second_adapter(secured("home", 30))),
+        ];
+
+        for (better, other) in cases {
+            for found in [
+                [better.clone(), other.clone()],
+                [other.clone(), better.clone()],
+            ] {
+                assert_eq!(rows(found), std::slice::from_ref(&better));
+            }
+        }
+    }
+
+    #[test]
+    fn different_names_stay_separate() {
+        assert_eq!(rows([open("Home", 50), open("home", 50)]).len(), 2);
+    }
+
+    #[test]
+    fn networks_with_one_name_stay_separate_if_their_security_differs() {
+        let enterprise = WifiNetwork {
+            security: WifiSecurity::WpaEnterprise,
+            ..secured("Cafe", 70)
+        };
+        let expected = [open("Cafe", 100), secured("Cafe", 60), enterprise];
+
+        assert_eq!(rows(expected.clone()), expected);
+        assert_eq!(rows(expected.iter().rev().cloned()), expected);
+    }
+
+    #[test]
+    fn names_that_only_look_the_same_as_text_stay_separate() {
+        let mut found = NetworkRows::new();
+        for ssid in [b"caf\xe8", b"caf\xe9"] {
+            let shown = String::from_utf8_lossy(ssid);
+            add_network(&mut found, ssid.to_vec(), secured(&shown, 50));
+        }
+
+        assert_eq!(found.len(), 2);
+    }
 
     #[test]
     fn maps_fdo_service_absence_to_a_clean_error() {

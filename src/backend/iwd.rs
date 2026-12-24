@@ -1,5 +1,4 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     time::{Duration, Instant},
 };
@@ -11,7 +10,9 @@ use zbus::{Connection, fdo::PropertiesProxy, interface, proxy, zvariant::OwnedOb
 
 use crate::app::BackendEvent;
 
-use super::{BackendError, WifiBackend, WifiNetwork, WifiSecurity};
+use super::{
+    BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
+};
 
 pub const IWD_SERVICE: &str = "net.connman.iwd";
 
@@ -40,6 +41,16 @@ trait IwdStation {
     fn scanning(&self) -> zbus::Result<bool>;
 }
 
+/// Every station is also a device, at the same path.
+#[proxy(
+    interface = "net.connman.iwd.Device",
+    default_service = "net.connman.iwd"
+)]
+trait IwdDevice {
+    #[zbus(property)]
+    fn name(&self) -> zbus::Result<String>;
+}
+
 #[proxy(
     interface = "net.connman.iwd.Network",
     default_service = "net.connman.iwd"
@@ -56,6 +67,7 @@ trait IwdNetwork {
     #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
 
+    /// Reading this fails if the network is not saved.
     #[zbus(property, name = "KnownNetwork")]
     fn known_network(&self) -> zbus::Result<OwnedObjectPath>;
 }
@@ -66,9 +78,6 @@ trait IwdNetwork {
 )]
 trait IwdKnownNetwork {
     fn forget(&self) -> zbus::Result<()>;
-
-    #[zbus(property)]
-    fn name(&self) -> zbus::Result<String>;
 }
 
 #[proxy(
@@ -385,63 +394,30 @@ impl IwdBackend {
             .map_err(dbus_error)
     }
 
-    async fn known_ssids(&self) -> Result<BTreeSet<String>, BackendError> {
-        let root = self.introspect(IWD_ROOT_PATH).await?;
-        let mut known_ssids = BTreeSet::new();
-
-        for node in child_nodes(&root) {
-            let path = format!("{IWD_ROOT_PATH}/{node}");
-            let Ok(xml) = self.introspect(&path).await else {
-                continue;
-            };
-            if !exposes_interface(&xml, "net.connman.iwd.KnownNetwork") {
-                continue;
-            }
-
-            let Ok(path) = OwnedObjectPath::try_from(path) else {
-                continue;
-            };
-            let Ok(network) = self.known_network_proxy(path).await else {
-                continue;
-            };
-            if let Ok(ssid) = network.name().await {
-                known_ssids.insert(ssid);
-            }
-        }
-
-        Ok(known_ssids)
-    }
-
-    async fn connect_network(&self, ssid: String, password: String) -> Result<(), BackendError> {
-        let mut target_network = None;
-
-        for station_path in self.station_paths().await? {
-            let station = self.station_proxy(&station_path).await?;
-            for (path, _) in station.get_ordered_networks().await.map_err(dbus_error)? {
-                let network = self.network_proxy(path.clone()).await?;
-                if network.name().await.map_err(dbus_error)? == ssid {
-                    target_network = Some(network);
-                    break;
-                }
-            }
-
-            if target_network.is_some() {
-                break;
-            }
-        }
-
-        let Some(network) = target_network else {
+    async fn connect_network(
+        &self,
+        target: &WifiNetwork,
+        password: String,
+    ) -> Result<(), BackendError> {
+        let station = self.station_proxy(&target.objects.adapter).await?;
+        let listed = station.get_ordered_networks().await.map_err(dbus_error)?;
+        if !listed
+            .iter()
+            .any(|(path, _)| *path == target.objects.network)
+        {
             return Err(BackendError::Unavailable(format!(
-                "Wi-Fi network {ssid:?} is no longer available"
+                "Wi-Fi network {:?} is no longer available",
+                target.ssid
             )));
-        };
+        }
 
-        if network.network_type().await.map_err(dbus_error)? == "8021x" {
+        if target.security == WifiSecurity::WpaEnterprise {
             return Err(BackendError::Unavailable(
                 "enterprise Wi-Fi authentication is not implemented".into(),
             ));
         }
 
+        let network = self.network_proxy(target.objects.network.clone()).await?;
         let agent_path = OwnedObjectPath::try_from(PASSWORD_AGENT_PATH).map_err(dbus_error)?;
         let agent_manager = self.agent_manager_proxy().await?;
         self.connection
@@ -475,63 +451,6 @@ impl IwdBackend {
         connect_result?;
         unregister_result?;
         remove_result
-    }
-
-    async fn disconnect_connected_network(&self) -> Result<(), BackendError> {
-        for station_path in self.station_paths().await? {
-            let station = self.station_proxy(&station_path).await?;
-            let state = station.state().await.map_err(dbus_error)?;
-            if matches!(state.as_str(), "connected" | "connecting") {
-                return station.disconnect().await.map_err(dbus_error);
-            }
-        }
-
-        Err(BackendError::Unavailable(
-            "iwd has no connected Wi-Fi network".into(),
-        ))
-    }
-
-    async fn forget_network_profile(&self, ssid: String) -> Result<(), BackendError> {
-        for station_path in self.station_paths().await? {
-            let station = self.station_proxy(&station_path).await?;
-            for (path, _) in station.get_ordered_networks().await.map_err(dbus_error)? {
-                let network = self.network_proxy(path).await?;
-                if network.name().await.map_err(dbus_error)? != ssid {
-                    continue;
-                }
-
-                let known_path = network.known_network().await.map_err(dbus_error)?;
-                if known_path.as_str() != "/" {
-                    return self
-                        .known_network_proxy(known_path)
-                        .await?
-                        .forget()
-                        .await
-                        .map_err(dbus_error);
-                }
-            }
-        }
-
-        let root = self.introspect(IWD_ROOT_PATH).await?;
-        for node in child_nodes(&root) {
-            let path = format!("{IWD_ROOT_PATH}/{node}");
-            let Ok(xml) = self.introspect(&path).await else {
-                continue;
-            };
-            if !exposes_interface(&xml, "net.connman.iwd.KnownNetwork") {
-                continue;
-            }
-
-            let path = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
-            let network = self.known_network_proxy(path).await?;
-            if network.name().await.map_err(dbus_error)? == ssid {
-                return network.forget().await.map_err(dbus_error);
-            }
-        }
-
-        Err(BackendError::Unavailable(format!(
-            "no saved profile exists for Wi-Fi network {ssid:?}"
-        )))
     }
 
     async fn wait_for_station_change(&self) -> Result<(), BackendError> {
@@ -599,18 +518,18 @@ impl WifiBackend for IwdBackend {
     }
 
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError> {
-        let mut networks = BTreeMap::new();
-        let known_ssids = self.known_ssids().await.unwrap_or_default();
+        let mut rows = NetworkRows::new();
 
         for station_path in self.station_paths().await? {
-            let Ok(station) = self.station_proxy(&station_path).await else {
+            let adapter = OwnedObjectPath::try_from(station_path).map_err(dbus_error)?;
+            let Ok(station) = self.station_proxy(&adapter).await else {
                 continue;
             };
             let Ok(ordered_networks) = station.get_ordered_networks().await else {
                 continue;
             };
             for (path, signal) in ordered_networks {
-                let Ok(network) = self.network_proxy(path).await else {
+                let Ok(network) = self.network_proxy(path.clone()).await else {
                     continue;
                 };
                 let Ok(ssid) = network.name().await else {
@@ -623,38 +542,88 @@ impl WifiBackend for IwdBackend {
                     continue;
                 };
                 let security = iwd_security(&network_type);
-                let is_known = known_ssids.contains(&ssid)
-                    || matches!(network.known_network().await, Ok(path) if path.as_str() != "/");
-                let wifi_network = WifiNetwork {
-                    ssid,
-                    signal_strength: iwd_signal_to_percentage(signal),
-                    security,
-                    secure: security.is_secure(),
-                    connected,
-                    is_known,
-                };
 
-                merge_network(&mut networks, wifi_network);
+                add_network(
+                    &mut rows,
+                    ssid.clone().into_bytes(),
+                    WifiNetwork {
+                        ssid,
+                        signal_strength: iwd_signal_to_percentage(signal),
+                        security,
+                        secure: security.is_secure(),
+                        connected,
+                        objects: NetworkObjects {
+                            adapter: adapter.clone(),
+                            network: path,
+                            profile: network.known_network().await.ok(),
+                        },
+                    },
+                );
             }
         }
 
-        Ok(networks.into_values().collect())
+        Ok(rows.into_values().collect())
     }
 
     async fn initiate_connection(
         &self,
-        ssid: String,
+        network: &WifiNetwork,
         password: String,
     ) -> Result<(), BackendError> {
-        self.connect_network(ssid, password).await
+        self.connect_network(network, password).await
     }
 
-    async fn disconnect_current_network(&self) -> Result<(), BackendError> {
-        self.disconnect_connected_network().await
+    async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
+        // The station may have moved to another network since the row was read.
+        let connected = self
+            .network_proxy(network.objects.network.clone())
+            .await?
+            .connected()
+            .await
+            .map_err(dbus_error)?;
+        if !connected {
+            return Err(BackendError::Unavailable(format!(
+                "Wi-Fi network {:?} is not connected",
+                network.ssid
+            )));
+        }
+
+        self.station_proxy(&network.objects.adapter)
+            .await?
+            .disconnect()
+            .await
+            .map_err(dbus_error)
     }
 
-    async fn forget_network(&self, ssid: String) -> Result<(), BackendError> {
-        self.forget_network_profile(ssid).await
+    async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
+        let profile = match &network.objects.profile {
+            Some(profile) => profile.clone(),
+            // iwd may have saved the network since the row was read.
+            None => self
+                .network_proxy(network.objects.network.clone())
+                .await?
+                .known_network()
+                .await
+                .map_err(dbus_error)?,
+        };
+
+        self.known_network_proxy(profile)
+            .await?
+            .forget()
+            .await
+            .map_err(dbus_error)
+    }
+
+    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
+        IwdDeviceProxy::builder(&self.connection)
+            .path(network.objects.adapter.clone())
+            .map_err(dbus_error)?
+            .build()
+            .await
+            .map_err(dbus_error)?
+            .name()
+            .await
+            .map_err(dbus_error)
     }
 }
 
@@ -686,21 +655,6 @@ fn iwd_security(network_type: &str) -> WifiSecurity {
         "8021x" => WifiSecurity::WpaEnterprise,
         _ => WifiSecurity::Unknown,
     }
-}
-
-fn merge_network(networks: &mut BTreeMap<String, WifiNetwork>, network: WifiNetwork) {
-    networks
-        .entry(network.ssid.clone())
-        .and_modify(|existing| {
-            existing.signal_strength = existing.signal_strength.max(network.signal_strength);
-            existing.connected |= network.connected;
-            existing.is_known |= network.is_known;
-            if network.connected || !existing.secure {
-                existing.security = network.security;
-                existing.secure = network.secure;
-            }
-        })
-        .or_insert(network);
 }
 
 fn dbus_error(error: impl Display) -> BackendError {
@@ -737,88 +691,8 @@ fn wifi_is_off_error(error: &BackendError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use super::{merge_network, wifi_is_off_error};
-    use crate::backend::{BackendError, WifiNetwork, WifiSecurity};
-
-    fn network(ssid: &str, security: WifiSecurity, signal_strength: u8) -> WifiNetwork {
-        WifiNetwork {
-            ssid: ssid.into(),
-            signal_strength,
-            security,
-            secure: security.is_secure(),
-            connected: false,
-            is_known: false,
-        }
-    }
-
-    fn merged(found: impl IntoIterator<Item = WifiNetwork>) -> Vec<WifiNetwork> {
-        let mut networks = BTreeMap::new();
-        for network in found {
-            merge_network(&mut networks, network);
-        }
-        networks.into_values().collect()
-    }
-
-    #[test]
-    fn entries_with_one_name_keep_the_best_signal_and_any_flag() {
-        let weak = WifiNetwork {
-            connected: true,
-            ..network("home", WifiSecurity::WpaPersonal, 30)
-        };
-        let strong = WifiNetwork {
-            is_known: true,
-            ..network("home", WifiSecurity::WpaPersonal, 90)
-        };
-
-        for found in [[weak.clone(), strong.clone()], [strong, weak]] {
-            let [row]: [WifiNetwork; 1] = merged(found).try_into().expect("one row");
-            assert_eq!(row.signal_strength, 90);
-            assert!(row.connected);
-            assert!(row.is_known);
-        }
-    }
-
-    #[test]
-    fn different_names_stay_separate() {
-        let rows = merged([
-            network("Home", WifiSecurity::Open, 50),
-            network("home", WifiSecurity::Open, 50),
-        ]);
-
-        assert_eq!(rows.len(), 2);
-    }
-
-    #[test]
-    fn s1_open_and_secured_networks_with_one_name_become_one_secured_row() {
-        let open = network("Cafe", WifiSecurity::Open, 100);
-        let secured = network("Cafe", WifiSecurity::WpaPersonal, 60);
-
-        for found in [[open.clone(), secured.clone()], [secured, open]] {
-            let [row]: [WifiNetwork; 1] = merged(found).try_into().expect("one row");
-            assert_eq!(row.security, WifiSecurity::WpaPersonal);
-            assert!(row.secure);
-            assert_eq!(row.signal_strength, 100);
-        }
-    }
-
-    #[test]
-    fn s1_the_label_of_a_connected_open_network_depends_on_list_order() {
-        let open = WifiNetwork {
-            connected: true,
-            ..network("Cafe", WifiSecurity::Open, 100)
-        };
-        let secured = network("Cafe", WifiSecurity::WpaPersonal, 60);
-
-        let open_first = merged([open.clone(), secured.clone()]);
-        let open_last = merged([secured, open]);
-
-        // iwd lists the connected network first, so this is the realistic order.
-        assert!(open_first[0].connected);
-        assert_eq!(open_first[0].security, WifiSecurity::WpaPersonal);
-        assert_eq!(open_last[0].security, WifiSecurity::Open);
-    }
+    use super::wifi_is_off_error;
+    use crate::backend::BackendError;
 
     #[test]
     fn recognizes_non_fatal_iwd_off_states() {

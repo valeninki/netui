@@ -11,15 +11,17 @@ mod networkd_backend;
 mod render;
 mod selection;
 mod status;
+mod wpa_supplicant_backend;
 
 use std::net::IpAddr;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tokio::runtime::{Builder, Runtime};
+use zbus::zvariant::OwnedObjectPath;
 
 use crate::{
     app::{App, BackendEvent},
-    backend::{NetworkInterface, OperationalState, WifiNetwork, WifiSecurity},
+    backend::{NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity},
     handle_terminal_event,
 };
 
@@ -88,34 +90,45 @@ impl Harness {
     }
 }
 
+/// The path of a made-up object. No test here sends it to a bus.
+fn test_path(kind: &str, name: &str) -> OwnedObjectPath {
+    let name: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("/{kind}/_{name}").try_into().expect("object path")
+}
+
 /// An unknown WPA personal network.
-fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
+pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
     WifiNetwork {
         ssid: ssid.into(),
         signal_strength,
         security: WifiSecurity::WpaPersonal,
         secure: true,
         connected: false,
-        is_known: false,
+        objects: NetworkObjects {
+            adapter: test_path("adapter", "1"),
+            network: test_path("network", ssid),
+            profile: None,
+        },
     }
 }
 
-fn open(ssid: &str, signal_strength: u8) -> WifiNetwork {
-    WifiNetwork {
+pub(crate) fn open(ssid: &str, signal_strength: u8) -> WifiNetwork {
+    let mut network = WifiNetwork {
         security: WifiSecurity::Open,
         secure: false,
         ..secured(ssid, signal_strength)
-    }
+    };
+    network.objects.network = test_path("open_network", ssid);
+    network
 }
 
-fn known(ssid: &str, signal_strength: u8) -> WifiNetwork {
-    WifiNetwork {
-        is_known: true,
-        ..secured(ssid, signal_strength)
-    }
+pub(crate) fn known(ssid: &str, signal_strength: u8) -> WifiNetwork {
+    let mut network = secured(ssid, signal_strength);
+    network.objects.profile = Some(test_path("profile", ssid));
+    network
 }
 
-fn connected(ssid: &str, signal_strength: u8) -> WifiNetwork {
+pub(crate) fn connected(ssid: &str, signal_strength: u8) -> WifiNetwork {
     WifiNetwork {
         connected: true,
         ..known(ssid, signal_strength)

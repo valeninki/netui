@@ -3,7 +3,7 @@
 use crossterm::event::KeyCode;
 
 use super::{Harness, connected, ethernet, known, loopback, secured};
-use crate::app::ConfigTarget;
+use crate::{app::ConfigTarget, backend::WifiSecurity};
 
 fn ssids(harness: &Harness) -> Vec<&str> {
     harness
@@ -22,7 +22,10 @@ fn highlighted(harness: &mut Harness) -> ConfigTarget {
 }
 
 fn wifi(ssid: &str) -> ConfigTarget {
-    ConfigTarget::Wifi { ssid: ssid.into() }
+    ConfigTarget::Wifi {
+        ssid: ssid.into(),
+        security: WifiSecurity::WpaPersonal,
+    }
 }
 
 #[test]

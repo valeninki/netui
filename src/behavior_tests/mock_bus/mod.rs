@@ -3,12 +3,13 @@
 //! Nothing here opens the system or session bus. Every connection is built from the
 //! address that the private daemon prints.
 //!
-//! The mocks answer raw messages. zbus's own object server cannot stand in for iwd:
+//! The iwd and networkd mocks answer raw messages. zbus's own object server cannot stand in for iwd:
 //! it describes a whole subtree when introspected, while iwd lists only the immediate
 //! children, and netui finds iwd's objects by reading that XML.
 
 pub mod iwd;
 pub mod networkd;
+pub mod wpa_supplicant;
 
 use std::{
     future::Future,

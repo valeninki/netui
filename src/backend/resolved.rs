@@ -21,30 +21,6 @@ pub enum DnsPolicyUpdate {
     SkippedUnavailable,
 }
 
-pub async fn active_wifi_interface() -> Result<String, BackendError> {
-    let mut entries = fs::read_dir("/sys/class/net").await.map_err(io_error)?;
-
-    while let Some(entry) = entries.next_entry().await.map_err(io_error)? {
-        let path = entry.path();
-        if fs::metadata(path.join("wireless")).await.is_err() {
-            continue;
-        }
-
-        let carrier = fs::read_to_string(path.join("carrier"))
-            .await
-            .unwrap_or_default();
-        if carrier.trim() == "1" {
-            return entry.file_name().into_string().map_err(|_| {
-                BackendError::Operation("wireless interface name is not UTF-8".into())
-            });
-        }
-    }
-
-    Err(BackendError::Unavailable(
-        "no active Wi-Fi interface found".into(),
-    ))
-}
-
 pub async fn set_link_dns_over_tls(
     interface: &str,
     mode: DnsOverTlsMode,

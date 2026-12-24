@@ -12,7 +12,9 @@ use super::mock_bus::{
 };
 use crate::{
     app::{BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent},
-    backend::{BackendError, WifiBackend, WifiNetwork, WifiSecurity, iwd::IwdBackend},
+    backend::{
+        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity, iwd::IwdBackend,
+    },
 };
 
 /// The bus is returned first so that it is dropped last.
@@ -26,10 +28,27 @@ async fn start(
     (bus, iwd, backend)
 }
 
+/// The one row with this name.
+async fn listed(backend: &IwdBackend, ssid: &str) -> WifiNetwork {
+    let mut rows = backend.get_networks().await.unwrap();
+    rows.retain(|row| row.ssid == ssid);
+    let [row]: [WifiNetwork; 1] = rows.try_into().expect("one row with that name");
+    row
+}
+
+/// The rows of an open and a secured network that share a name, in that order.
+async fn twins(backend: &IwdBackend) -> [WifiNetwork; 2] {
+    let rows = backend.get_networks().await.unwrap();
+    let rows: [WifiNetwork; 2] = rows.try_into().expect("two rows");
+    assert_eq!(rows[0].ssid, rows[1].ssid);
+    assert_eq!(rows[0].security, WifiSecurity::Open);
+    assert_eq!(rows[1].security, WifiSecurity::WpaPersonal);
+    rows
+}
+
 async fn connect(backend: &IwdBackend, ssid: &str, password: &str) -> Result<(), BackendError> {
-    backend
-        .initiate_connection(ssid.into(), password.into())
-        .await
+    let row = listed(backend, ssid).await;
+    backend.initiate_connection(&row, password.into()).await
 }
 
 fn error(result: Result<(), BackendError>) -> String {
@@ -41,15 +60,35 @@ fn with_agent(call: String) -> [String; 3] {
     ["RegisterAgent".into(), call, "UnregisterAgent".into()]
 }
 
-fn row(ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetwork {
+/// The row of an unsaved network, with the objects iwd has for it.
+fn row(station: u32, ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetwork {
+    let kind = match security {
+        WifiSecurity::Open => "open",
+        WifiSecurity::Wep => "wep",
+        WifiSecurity::WpaPersonal => "psk",
+        WifiSecurity::WpaEnterprise => "8021x",
+        WifiSecurity::Unknown => panic!("iwd has no such type"),
+    };
+    let path = |path: String| path.try_into().expect("object path");
+
     WifiNetwork {
         ssid: ssid.into(),
         signal_strength: signal,
         security,
         secure: security.is_secure(),
         connected: false,
-        is_known: false,
+        objects: NetworkObjects {
+            adapter: path(station_path(station)),
+            network: path(network_path(station, ssid, kind)),
+            profile: None,
+        },
     }
+}
+
+fn saved(mut row: WifiNetwork, kind: &str) -> WifiNetwork {
+    let profile = known_path(&row.ssid, kind);
+    row.objects.profile = Some(profile.try_into().expect("object path"));
+    row
 }
 
 #[tokio::test]
@@ -73,17 +112,13 @@ async fn lists_each_network_with_its_signal_security_and_flags() {
     assert_eq!(
         backend.get_networks().await.unwrap(),
         [
-            row("cafe", 60, WifiSecurity::Open),
-            row("campus", 40, WifiSecurity::WpaEnterprise),
+            row(3, "cafe", 60, WifiSecurity::Open),
+            row(3, "campus", 40, WifiSecurity::WpaEnterprise),
             WifiNetwork {
                 connected: true,
-                is_known: true,
-                ..row("home", 100, WifiSecurity::WpaPersonal)
+                ..saved(row(3, "home", 100, WifiSecurity::WpaPersonal), "psk")
             },
-            WifiNetwork {
-                is_known: true,
-                ..row("old", 0, WifiSecurity::Wep)
-            },
+            saved(row(3, "old", 0, WifiSecurity::Wep), "wep"),
         ]
     );
 }
@@ -108,8 +143,8 @@ async fn lists_the_networks_of_every_station() {
     assert_eq!(
         backend.get_networks().await.unwrap(),
         [
-            row("home", 100, WifiSecurity::WpaPersonal),
-            row("other", 50, WifiSecurity::WpaPersonal),
+            row(4, "home", 100, WifiSecurity::WpaPersonal),
+            row(4, "other", 50, WifiSecurity::WpaPersonal),
         ]
     );
 }
@@ -208,11 +243,24 @@ async fn connects_to_an_open_network() {
 }
 
 #[tokio::test]
-async fn a_network_that_is_no_longer_visible_cannot_be_joined() {
-    let (_bus, iwd, backend) = start(vec![station(3, Vec::new())], Vec::new()).await;
+async fn a_network_that_has_gone_is_not_replaced_by_one_with_the_same_name() {
+    let (_bus, iwd, backend) = start(
+        vec![station(
+            3,
+            vec![
+                network("Cafe", "psk", -6000),
+                network("Cafe", "open", -4000),
+            ],
+        )],
+        Vec::new(),
+    )
+    .await;
+    let [_, secured] = twins(&backend).await;
+    iwd.lose(&network_path(3, "Cafe", "psk"));
 
-    let message = error(connect(&backend, "home", "").await);
+    let result = backend.initiate_connection(&secured, "correct horse".into());
 
+    let message = error(result.await);
     assert!(message.contains("no longer available"), "{message}");
     assert!(iwd.calls().is_empty());
 }
@@ -232,29 +280,58 @@ async fn b11_a_provisioned_enterprise_network_is_refused_without_calling_iwd() {
 }
 
 #[tokio::test]
-async fn s1_connecting_to_a_secured_row_can_join_the_open_network() {
-    let (_bus, iwd, backend) = start(
-        vec![station(
-            3,
-            vec![
-                network("Cafe", "psk", -6000),
-                network("Cafe", "open", -4000),
-            ],
-        )],
+async fn connects_to_the_chosen_one_of_two_networks_with_the_same_name() {
+    for (chosen, kind) in [(0, "open"), (1, "psk")] {
+        let (_bus, iwd, backend) = start(
+            vec![station(
+                3,
+                vec![
+                    network("Cafe", "psk", -6000),
+                    // A stronger signal, so iwd lists it first.
+                    network("Cafe", "open", -4000),
+                ],
+            )],
+            Vec::new(),
+        )
+        .await;
+        let rows = twins(&backend).await;
+
+        backend
+            .initiate_connection(&rows[chosen], "correct horse".into())
+            .await
+            .unwrap();
+
+        let path = network_path(3, "Cafe", kind);
+        assert_eq!(iwd.calls(), with_agent(format!("Connect {path}")));
+    }
+}
+
+#[tokio::test]
+async fn a_saved_profile_does_not_make_an_open_network_with_its_name_known() {
+    let (_bus, _iwd, backend) = start(
+        vec![station(3, vec![network("Cafe", "open", -4000)])],
+        vec![("Cafe", "psk")],
+    )
+    .await;
+
+    assert!(!listed(&backend, "Cafe").await.is_known());
+}
+
+#[tokio::test]
+async fn names_the_interface_of_the_adapter_in_the_row() {
+    let (_bus, _iwd, backend) = start(
+        vec![
+            station(3, vec![network("first", "psk", -4000).connected()]),
+            station(4, vec![network("second", "psk", -4000).connected()]),
+        ],
         Vec::new(),
     )
     .await;
-    let rows = backend.get_networks().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].security, WifiSecurity::WpaPersonal);
 
-    connect(&backend, "Cafe", "correct horse").await.unwrap();
-
-    assert_eq!(
-        iwd.calls(),
-        with_agent(format!("Connect {}", network_path(3, "Cafe", "open")))
-    );
-    assert!(iwd.passphrases().is_empty());
+    for (ssid, interface) in [("first", "wlan3"), ("second", "wlan4")] {
+        let row = listed(&backend, ssid).await;
+        assert_eq!(backend.interface_name(&row).await.unwrap(), interface);
+    }
 }
 
 #[tokio::test]
@@ -265,28 +342,37 @@ async fn disconnects_the_connected_station() {
     )
     .await;
 
-    backend.disconnect_current_network().await.unwrap();
+    let home = listed(&backend, "home").await;
+    backend.disconnect_network(&home).await.unwrap();
 
     assert_eq!(iwd.calls(), [format!("Disconnect {}", station_path(3))]);
     assert_eq!(iwd.station_state(3), "disconnected");
 }
 
 #[tokio::test]
-async fn disconnecting_when_nothing_is_connected_is_an_error() {
+async fn disconnecting_leaves_a_station_alone_that_has_moved_to_another_network() {
     let (_bus, iwd, backend) = start(
-        vec![station(3, vec![network("home", "psk", -4000)])],
+        vec![station(
+            3,
+            vec![
+                network("home", "psk", -4000).connected(),
+                network("work", "psk", -5000).known(),
+            ],
+        )],
         Vec::new(),
     )
     .await;
+    let home = listed(&backend, "home").await;
+    connect(&backend, "work", "").await.unwrap();
 
-    let message = error(backend.disconnect_current_network().await);
+    let message = error(backend.disconnect_network(&home).await);
 
-    assert!(message.contains("no connected Wi-Fi network"), "{message}");
-    assert!(iwd.calls().is_empty());
+    assert!(message.contains("not connected"), "{message}");
+    assert_eq!(iwd.station_state(3), "connected");
 }
 
 #[tokio::test]
-async fn b12_disconnect_takes_the_first_connected_station_whatever_was_chosen() {
+async fn disconnects_the_station_of_the_chosen_row() {
     let (_bus, iwd, backend) = start(
         vec![
             station(3, vec![network("first", "psk", -4000).connected()]),
@@ -296,23 +382,25 @@ async fn b12_disconnect_takes_the_first_connected_station_whatever_was_chosen() 
     )
     .await;
 
-    // The trait has no way to say which one.
-    backend.disconnect_current_network().await.unwrap();
+    let second = listed(&backend, "second").await;
+    backend.disconnect_network(&second).await.unwrap();
 
-    assert_eq!(iwd.calls(), [format!("Disconnect {}", station_path(3))]);
-    assert_eq!(iwd.station_state(4), "connected");
+    assert_eq!(iwd.calls(), [format!("Disconnect {}", station_path(4))]);
+    assert_eq!(iwd.station_state(3), "connected");
 }
 
 #[tokio::test]
-async fn b12_a_roaming_station_cannot_be_disconnected() {
+async fn disconnects_a_roaming_station() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("home", "psk", -4000).connected()]).state("roaming")],
         Vec::new(),
     )
     .await;
 
-    assert!(backend.disconnect_current_network().await.is_err());
-    assert!(iwd.calls().is_empty());
+    let home = listed(&backend, "home").await;
+    backend.disconnect_network(&home).await.unwrap();
+
+    assert_eq!(iwd.station_state(3), "disconnected");
 }
 
 #[tokio::test]
@@ -323,7 +411,8 @@ async fn forgets_the_saved_profile_of_a_visible_network() {
     )
     .await;
 
-    backend.forget_network("home".into()).await.unwrap();
+    let home = listed(&backend, "home").await;
+    backend.forget_network(&home).await.unwrap();
 
     assert_eq!(
         iwd.calls(),
@@ -333,14 +422,20 @@ async fn forgets_the_saved_profile_of_a_visible_network() {
 }
 
 #[tokio::test]
-async fn forgets_a_saved_network_that_is_out_of_range() {
-    let (_bus, iwd, backend) = start(vec![station(3, Vec::new())], vec![("away", "psk")]).await;
+async fn forgets_a_network_that_iwd_saved_after_it_was_listed() {
+    let (_bus, iwd, backend) = start(
+        vec![station(3, vec![network("home", "psk", -4000)])],
+        Vec::new(),
+    )
+    .await;
+    let home = listed(&backend, "home").await;
+    connect(&backend, "home", "correct horse").await.unwrap();
 
-    backend.forget_network("away".into()).await.unwrap();
+    backend.forget_network(&home).await.unwrap();
 
     assert_eq!(
-        iwd.calls(),
-        [format!("Forget {}", known_path("away", "psk"))]
+        iwd.calls().last(),
+        Some(&format!("Forget {}", known_path("home", "psk")))
     );
 }
 
@@ -352,7 +447,8 @@ async fn forgetting_the_connected_network_takes_the_station_offline() {
     )
     .await;
 
-    backend.forget_network("home".into()).await.unwrap();
+    let home = listed(&backend, "home").await;
+    backend.forget_network(&home).await.unwrap();
 
     // The mock removes the profile after it replies, as iwd does.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -374,7 +470,8 @@ async fn b17_forgetting_an_unsaved_network_reports_a_property_error() {
     )
     .await;
 
-    let message = error(backend.forget_network("cafe".into()).await);
+    let cafe = listed(&backend, "cafe").await;
+    let message = error(backend.forget_network(&cafe).await);
 
     assert!(
         message.contains("org.freedesktop.DBus.Error.Failed"),
@@ -383,18 +480,43 @@ async fn b17_forgetting_an_unsaved_network_reports_a_property_error() {
     assert!(iwd.calls().is_empty());
 }
 
-// The same property read ends the search, so a saved profile out of range is not reached
-// when an unsaved network with that name is visible.
 #[tokio::test]
-async fn b18_an_unsaved_twin_prevents_forgetting_a_saved_network() {
+async fn an_unsaved_network_with_the_same_name_does_not_get_in_the_way_of_forgetting() {
+    let (_bus, iwd, backend) = start(
+        vec![station(
+            3,
+            vec![
+                network("Cafe", "psk", -6000).known(),
+                network("Cafe", "open", -4000),
+            ],
+        )],
+        Vec::new(),
+    )
+    .await;
+    let [_, secured] = twins(&backend).await;
+    // The saved one goes out of range before the key is pressed.
+    iwd.lose(&network_path(3, "Cafe", "psk"));
+
+    backend.forget_network(&secured).await.unwrap();
+
+    assert_eq!(
+        iwd.calls(),
+        [format!("Forget {}", known_path("Cafe", "psk"))]
+    );
+}
+
+#[tokio::test]
+async fn forgetting_an_unsaved_network_keeps_a_saved_one_with_the_same_name() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("Cafe", "open", -4000)])],
         vec![("Cafe", "psk")],
     )
     .await;
 
-    assert!(backend.forget_network("Cafe".into()).await.is_err());
+    let open = listed(&backend, "Cafe").await;
+    assert!(backend.forget_network(&open).await.is_err());
 
+    assert!(iwd.calls().is_empty());
     assert!(iwd.is_saved("Cafe", "psk"));
 }
 
@@ -416,12 +538,13 @@ async fn a_name_with_control_characters_is_used_unchanged() {
     )
     .await;
 
-    let listed = backend.get_networks().await.unwrap();
-    let names: Vec<_> = listed.iter().map(|network| network.ssid.as_str()).collect();
+    let rows = backend.get_networks().await.unwrap();
+    let names: Vec<_> = rows.iter().map(|network| network.ssid.as_str()).collect();
     assert_eq!(names, [RAW, TWIN]);
 
     connect(&backend, RAW, "correct horse").await.unwrap();
-    backend.forget_network(RAW.into()).await.unwrap();
+    let raw = listed(&backend, RAW).await;
+    backend.forget_network(&raw).await.unwrap();
 
     let [register, connect, unregister] =
         with_agent(format!("Connect {}", network_path(3, RAW, "psk")));

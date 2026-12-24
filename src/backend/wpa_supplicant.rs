@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::HashMap,
     future::Future,
     pin::Pin,
     time::{Duration, Instant},
@@ -15,7 +15,9 @@ use zbus::{
 
 use crate::app::BackendEvent;
 
-use super::{BackendError, WifiBackend, WifiNetwork, WifiSecurity};
+use super::{
+    BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
+};
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
 
@@ -64,6 +66,9 @@ trait WpaInterface {
 
     #[zbus(property)]
     fn scanning(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn ifname(&self) -> zbus::Result<String>;
 
     fn remove_network(&self, network: OwnedObjectPath) -> zbus::Result<()>;
     fn save_config(&self) -> zbus::Result<()>;
@@ -285,29 +290,24 @@ impl WpaSupplicantBackend {
         Ok(false)
     }
 
-    async fn forget_network_profile(&self, ssid: String) -> Result<(), BackendError> {
-        let manager = self.manager_proxy().await?;
-
-        for interface_path in manager.interfaces().await.map_err(dbus_error)? {
-            let interface = self.interface_proxy(interface_path).await?;
-            for network_path in interface.networks().await.map_err(dbus_error)? {
-                let network = self.network_proxy(network_path.clone()).await?;
-                let properties = network.properties().await.map_err(dbus_error)?;
-                if configured_ssid(&properties).as_deref() != Some(ssid.as_str()) {
-                    continue;
-                }
-
-                interface
-                    .remove_network(network_path)
-                    .await
-                    .map_err(dbus_error)?;
-                return interface.save_config().await.map_err(dbus_error);
+    /// The saved profiles of one interface.
+    async fn profiles(
+        &self,
+        interface: &WpaInterfaceProxy<'_>,
+    ) -> Result<Vec<(OwnedObjectPath, Profile)>, BackendError> {
+        let mut profiles = Vec::new();
+        for path in interface.networks().await.map_err(dbus_error)? {
+            let Ok(network) = self.network_proxy(path.clone()).await else {
+                continue;
+            };
+            let Ok(properties) = network.properties().await else {
+                continue;
+            };
+            if let Some(profile) = Profile::from_properties(&properties) {
+                profiles.push((path, profile));
             }
         }
-
-        Err(BackendError::Unavailable(format!(
-            "no saved profile exists for Wi-Fi network {ssid:?}"
-        )))
+        Ok(profiles)
     }
 
     async fn wait_for_change(&self) -> Result<(), BackendError> {
@@ -376,33 +376,19 @@ impl WifiBackend for WpaSupplicantBackend {
 
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError> {
         let manager = self.manager_proxy().await?;
-        let mut networks = BTreeMap::new();
+        let mut rows = NetworkRows::new();
 
-        for interface_path in manager.interfaces().await.map_err(dbus_error)? {
-            let interface = self.interface_proxy(interface_path).await?;
+        for adapter in manager.interfaces().await.map_err(dbus_error)? {
+            let interface = self.interface_proxy(adapter.clone()).await?;
             let current_bss = interface.current_bss().await.ok();
-            let mut known_ssids = BTreeSet::new();
-
-            if let Ok(network_paths) = interface.networks().await {
-                for network_path in network_paths {
-                    let Ok(network) = self.network_proxy(network_path).await else {
-                        continue;
-                    };
-                    let Ok(properties) = network.properties().await else {
-                        continue;
-                    };
-                    if let Some(ssid) = configured_ssid(&properties) {
-                        known_ssids.insert(ssid);
-                    }
-                }
-            }
+            let profiles = self.profiles(&interface).await.unwrap_or_default();
 
             let Ok(bss_paths) = interface.bsses().await else {
                 continue;
             };
             for path in bss_paths {
                 let connected = current_bss.as_ref() == Some(&path);
-                let Ok(bss) = self.bss_proxy(path).await else {
+                let Ok(bss) = self.bss_proxy(path.clone()).await else {
                     continue;
                 };
                 let (Ok(wpa), Ok(rsn), Ok(privacy), Ok(ssid), Ok(signal)) = (
@@ -415,26 +401,36 @@ impl WifiBackend for WpaSupplicantBackend {
                     continue;
                 };
                 let security = wpa_security(&wpa, &rsn, privacy);
-                let ssid = String::from_utf8_lossy(&ssid).into_owned();
-                let wifi_network = WifiNetwork {
-                    is_known: known_ssids.contains(&ssid),
-                    ssid,
-                    signal_strength: dbm_to_percentage(signal),
-                    security,
-                    secure: security.is_secure(),
-                    connected,
-                };
+                let profile = profiles
+                    .iter()
+                    .find(|(_, profile)| profile.belongs_to(&ssid, security))
+                    .map(|(path, _)| path.clone());
 
-                merge_network(&mut networks, wifi_network);
+                add_network(
+                    &mut rows,
+                    ssid.clone(),
+                    WifiNetwork {
+                        ssid: String::from_utf8_lossy(&ssid).into_owned(),
+                        signal_strength: dbm_to_percentage(signal),
+                        security,
+                        secure: security.is_secure(),
+                        connected,
+                        objects: NetworkObjects {
+                            adapter: adapter.clone(),
+                            network: path,
+                            profile,
+                        },
+                    },
+                );
             }
         }
 
-        Ok(networks.into_values().collect())
+        Ok(rows.into_values().collect())
     }
 
     async fn initiate_connection(
         &self,
-        _ssid: String,
+        _network: &WifiNetwork,
         _password: String,
     ) -> Result<(), BackendError> {
         Err(BackendError::Unavailable(
@@ -442,52 +438,91 @@ impl WifiBackend for WpaSupplicantBackend {
         ))
     }
 
-    async fn disconnect_current_network(&self) -> Result<(), BackendError> {
+    async fn disconnect_network(&self, _network: &WifiNetwork) -> Result<(), BackendError> {
         Err(BackendError::Unavailable(
             "wpa_supplicant disconnection requests are not implemented yet".into(),
         ))
     }
 
-    async fn forget_network(&self, _ssid: String) -> Result<(), BackendError> {
-        self.forget_network_profile(_ssid).await
+    async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
+        let interface = self
+            .interface_proxy(network.objects.adapter.clone())
+            .await?;
+        // wpa_supplicant gives the number of a removed profile to the next one it adds, so
+        // the path alone does not prove that this is still the same profile.
+        let profile = self
+            .profiles(&interface)
+            .await?
+            .into_iter()
+            .find(|(path, profile)| {
+                Some(path) == network.objects.profile.as_ref()
+                    && String::from_utf8_lossy(&profile.ssid) == network.ssid
+                    && profile.security.contains(&network.security)
+            });
+        let Some((path, _)) = profile else {
+            return Err(BackendError::Unavailable(format!(
+                "no saved profile exists for Wi-Fi network {:?}",
+                network.ssid
+            )));
+        };
+
+        interface.remove_network(path).await.map_err(dbus_error)?;
+        interface.save_config().await.map_err(dbus_error)
+    }
+
+    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
+        self.interface_proxy(network.objects.adapter.clone())
+            .await?
+            .ifname()
+            .await
+            .map_err(dbus_error)
     }
 }
 
-fn configured_ssid(properties: &HashMap<String, OwnedValue>) -> Option<String> {
-    let ssid = String::try_from(properties.get("ssid")?.clone()).ok()?;
-    let ssid = ssid.trim();
+/// What a saved profile can connect to.
+#[derive(Debug, PartialEq, Eq)]
+struct Profile {
+    ssid: Vec<u8>,
+    /// More than one if the profile allows it. A profile that does not set `key_mgmt`
+    /// allows both WPA-Personal and WPA-Enterprise.
+    security: Vec<WifiSecurity>,
+}
 
-    if let Some(ssid) = ssid
+impl Profile {
+    fn from_properties(properties: &HashMap<String, OwnedValue>) -> Option<Self> {
+        let text = |name: &str| String::try_from(properties.get(name)?.clone()).ok();
+
+        Some(Self {
+            ssid: configured_ssid(&text("ssid")?)?,
+            security: text("key_mgmt")?
+                .split_whitespace()
+                .map(key_management_security)
+                .collect(),
+        })
+    }
+
+    fn belongs_to(&self, ssid: &[u8], security: WifiSecurity) -> bool {
+        self.ssid == ssid && self.security.contains(&security)
+    }
+}
+
+/// wpa_supplicant writes an SSID of printable ASCII in quotes, without escaping anything,
+/// and every other SSID as bare hex digits.
+fn configured_ssid(value: &str) -> Option<Vec<u8>> {
+    if let Some(ssid) = value
         .strip_prefix('"')
         .and_then(|ssid| ssid.strip_suffix('"'))
     {
-        return unescape_wpa_string(ssid);
+        return Some(ssid.into());
     }
 
-    Some(ssid.to_owned())
-}
-
-fn unescape_wpa_string(value: &str) -> Option<String> {
-    let mut output = String::new();
-    let mut characters = value.chars();
-
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            output.push(character);
-            continue;
-        }
-
-        match characters.next()? {
-            '\\' => output.push('\\'),
-            '"' => output.push('"'),
-            'n' => output.push('\n'),
-            'r' => output.push('\r'),
-            't' => output.push('\t'),
-            other => output.push(other),
-        }
-    }
-
-    Some(output)
+    let digits = value
+        .chars()
+        .map(|digit| digit.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<Vec<_>>>()?;
+    let (pairs, rest) = digits.as_chunks::<2>();
+    rest.is_empty()
+        .then(|| pairs.iter().map(|[high, low]| high << 4 | low).collect())
 }
 
 fn dbm_to_percentage(dbm: i16) -> u8 {
@@ -495,35 +530,54 @@ fn dbm_to_percentage(dbm: i16) -> u8 {
     percentage.clamp(0, 100) as u8
 }
 
+/// Follows iwd's `security_determine`, except that key management netui does not know is
+/// `Unknown` instead of open.
 fn wpa_security(
     wpa: &HashMap<String, OwnedValue>,
     rsn: &HashMap<String, OwnedValue>,
     privacy: bool,
 ) -> WifiSecurity {
-    if !rsn.is_empty() {
-        WifiSecurity::Rsn
-    } else if !wpa.is_empty() {
-        WifiSecurity::Wpa
-    } else if privacy {
-        WifiSecurity::Wep
-    } else {
-        WifiSecurity::Open
+    if wpa.is_empty() && rsn.is_empty() {
+        return if privacy {
+            WifiSecurity::Wep
+        } else {
+            WifiSecurity::Open
+        };
     }
+
+    let offered: Vec<_> = [wpa, rsn]
+        .into_iter()
+        .filter_map(|element| Vec::<String>::try_from(element.get("KeyMgmt")?.clone()).ok())
+        .flatten()
+        .map(|name| key_management_security(&name))
+        .collect();
+    [
+        WifiSecurity::WpaPersonal,
+        WifiSecurity::WpaEnterprise,
+        WifiSecurity::Open,
+    ]
+    .into_iter()
+    .find(|security| offered.contains(security))
+    .unwrap_or(WifiSecurity::Unknown)
 }
 
-fn merge_network(networks: &mut BTreeMap<String, WifiNetwork>, network: WifiNetwork) {
-    networks
-        .entry(network.ssid.clone())
-        .and_modify(|existing| {
-            existing.signal_strength = existing.signal_strength.max(network.signal_strength);
-            existing.connected |= network.connected;
-            existing.is_known |= network.is_known;
-            if network.connected || !existing.secure {
-                existing.security = network.security;
-                existing.secure = network.secure;
-            }
-        })
-        .or_insert(network);
+/// The security type of one key management name, as written in a scan result
+/// (`wpa-psk-sha256`) or in a saved profile (`WPA-PSK-SHA256`).
+fn key_management_security(name: &str) -> WifiSecurity {
+    let name = name.to_ascii_uppercase();
+    let is = |part: &str| name.split('-').any(|word| word == part);
+
+    if is("PSK") || is("SAE") {
+        WifiSecurity::WpaPersonal
+    } else if is("EAP") || is("FILS") || is("IEEE8021X") {
+        WifiSecurity::WpaEnterprise
+    } else if name == "OWE" || name == "NONE" {
+        // `NONE` is also used for WEP. wpa_supplicant hides the WEP keys that would tell,
+        // so a saved WEP profile counts as open.
+        WifiSecurity::Open
+    } else {
+        WifiSecurity::Unknown
+    }
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
@@ -536,27 +590,96 @@ fn scan_in_progress(error: &BackendError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::HashMap;
 
-    use super::merge_network;
-    use crate::backend::{WifiNetwork, WifiSecurity};
+    use zbus::zvariant::{OwnedValue, Value};
+
+    use super::{configured_ssid, key_management_security, wpa_security};
+    use crate::backend::WifiSecurity;
 
     #[test]
-    fn s1_open_and_secured_networks_with_one_name_become_one_secured_row() {
-        let network = |security: WifiSecurity| WifiNetwork {
-            ssid: "Cafe".into(),
-            signal_strength: 80,
-            security,
-            secure: security.is_secure(),
-            connected: false,
-            is_known: false,
+    fn reads_saved_names_the_way_wpa_supplicant_writes_them() {
+        for (written, ssid) in [
+            ("\"home\"", Some(&b"home"[..])),
+            // Nothing is escaped, so these are ordinary characters.
+            (r#""a\nb""#, Some(br"a\nb")),
+            (r#"""quoted"""#, Some(br#""quoted""#)),
+            ("636166c3a9", Some("café".as_bytes())),
+            // The same digits in quotes are a name of their own.
+            ("\"636166c3a9\"", Some(b"636166c3a9")),
+            ("ff00", Some(b"\xff\x00")),
+            ("fff", None),
+            ("home", None),
+        ] {
+            assert_eq!(configured_ssid(written).as_deref(), ssid, "{written}");
+        }
+    }
+
+    #[test]
+    fn scan_results_and_profiles_name_security_the_same_way() {
+        for (names, security) in [
+            (
+                &[
+                    "wpa-psk",
+                    "wpa-ft-psk",
+                    "sae",
+                    "ft-sae-ext-key",
+                    "WPA-PSK",
+                    "SAE",
+                ][..],
+                WifiSecurity::WpaPersonal,
+            ),
+            (
+                &[
+                    "wpa-eap",
+                    "wpa-eap-suite-b-192",
+                    "wpa-fils-sha256",
+                    "FT-EAP",
+                    "IEEE8021X",
+                ],
+                WifiSecurity::WpaEnterprise,
+            ),
+            (&["owe", "NONE"], WifiSecurity::Open),
+            (&["wpa-none", "DPP"], WifiSecurity::Unknown),
+        ] {
+            for name in names {
+                assert_eq!(key_management_security(name), security, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_result_gets_the_security_type_iwd_would_give_it() {
+        let offers = |names: &[&str]| -> HashMap<String, OwnedValue> {
+            let value = Value::from(names.to_vec()).try_into().expect("no file");
+            HashMap::from([("KeyMgmt".into(), value)])
         };
-        let mut networks = BTreeMap::new();
+        let none = HashMap::new();
 
-        merge_network(&mut networks, network(WifiSecurity::Open));
-        merge_network(&mut networks, network(WifiSecurity::Rsn));
-
-        assert_eq!(networks.len(), 1);
-        assert_eq!(networks["Cafe"].security, WifiSecurity::Rsn);
+        assert_eq!(wpa_security(&none, &none, false), WifiSecurity::Open);
+        assert_eq!(wpa_security(&none, &none, true), WifiSecurity::Wep);
+        for (wpa, rsn, security) in [
+            (none.clone(), offers(&["sae"]), WifiSecurity::WpaPersonal),
+            (
+                offers(&["wpa-psk"]),
+                none.clone(),
+                WifiSecurity::WpaPersonal,
+            ),
+            (
+                none.clone(),
+                offers(&["wpa-eap", "wpa-psk"]),
+                WifiSecurity::WpaPersonal,
+            ),
+            (
+                none.clone(),
+                offers(&["wpa-eap"]),
+                WifiSecurity::WpaEnterprise,
+            ),
+            (none.clone(), offers(&["owe"]), WifiSecurity::Open),
+            // Protected in a way netui does not know, so it must not look open.
+            (none.clone(), offers(&[]), WifiSecurity::Unknown),
+        ] {
+            assert_eq!(wpa_security(&wpa, &rsn, true), security, "{wpa:?} {rsn:?}");
+        }
     }
 }
