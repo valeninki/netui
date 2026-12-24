@@ -4,13 +4,24 @@ use crossterm::event::KeyCode;
 
 use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
-    app::{BackendEvent, SelectedNetworkAction},
+    app::{BackendEvent, SelectedNetworkAction, Source},
     backend::{BackendError, Ipv4Method},
     dns_error_message,
 };
 
 fn status(harness: &Harness) -> (&str, bool) {
     (harness.app.status_message(), harness.app.status_is_error())
+}
+
+fn failed(source: Source, error: &str) -> BackendEvent {
+    BackendEvent::Failed {
+        source,
+        error: error.into(),
+    }
+}
+
+fn logs(harness: &Harness) -> Vec<&str> {
+    harness.app.logs().collect()
 }
 
 #[test]
@@ -38,9 +49,10 @@ fn a_finished_action_reports_its_result() {
 fn a_backend_error_is_shown_as_an_error() {
     let mut harness = Harness::new();
 
-    harness.apply(BackendEvent::Error("bus gone".into()));
+    harness.apply(failed(Source::Networkd, "bus gone"));
 
     assert_eq!(status(&harness), ("Error: bus gone", true));
+    assert_eq!(logs(&harness), ["[networkd] Error: bus gone"]);
 }
 
 #[test]
@@ -70,40 +82,147 @@ fn wifi_turning_off_ends_a_scan_but_not_an_action() {
 }
 
 #[test]
-fn b6_an_error_stays_after_the_backend_recovers() {
+fn the_waiting_text_goes_once_any_backend_reports() {
+    let reports: [(BackendEvent, &str); 3] = [
+        (BackendEvent::InterfacesUpdated(Vec::new()), "Ready"),
+        (
+            BackendEvent::WifiNetworksUpdated {
+                networks: Vec::new(),
+                actions_seen: 0,
+            },
+            "Ready",
+        ),
+        (BackendEvent::WifiTurnedOff, "Wi-Fi turned off"),
+    ];
+
+    for (report, shown) in reports {
+        let mut harness = Harness::new();
+        harness.apply(report);
+        assert_eq!(status(&harness), (shown, false));
+    }
+}
+
+#[test]
+fn an_error_goes_when_its_own_source_works_again() {
     let mut harness = Harness::new();
-    harness.apply(BackendEvent::Error("networkd went away".into()));
+    harness.apply(failed(Source::Wifi, "the bus did not answer"));
+    harness.apply(failed(Source::Networkd, "networkd went away"));
 
     harness.interfaces(vec![ethernet("eth0")]);
+    assert_eq!(status(&harness), ("Error: the bus did not answer", true));
+
     harness.networks(vec![secured("home", 80)]);
-
-    assert_eq!(status(&harness), ("Error: networkd went away", true));
+    assert_eq!(status(&harness), ("Ready", false));
+    assert_eq!(
+        logs(&harness),
+        [
+            "[Wi-Fi] Error: the bus did not answer",
+            "[networkd] Error: networkd went away",
+            "[networkd] working again",
+            "[Wi-Fi] working again",
+        ]
+    );
 }
 
 #[test]
-fn b6_wifi_turned_off_clears_an_error_from_somewhere_else() {
+fn a_list_leaves_a_failed_scan_request_standing() {
     let mut harness = Harness::new();
-    harness.apply(BackendEvent::ActionCompleted(Err("forget failed".into())));
+    harness.apply(failed(Source::WifiScan, "scan refused"));
 
-    harness.apply(BackendEvent::WifiTurnedOff);
+    harness.networks(vec![secured("home", 80)]);
+    assert_eq!(status(&harness), ("Error: scan refused", true));
 
-    assert_eq!(status(&harness), ("Wi-Fi turned off", false));
+    harness.apply(BackendEvent::Recovered(Source::WifiScan));
+    assert_eq!(status(&harness), ("Ready", false));
 }
 
 #[test]
-fn b6_a_repeating_backend_error_hides_an_action_result() {
+fn a_repeating_error_is_logged_once_and_does_not_hide_an_action_result() {
     let mut harness = Harness::new();
+    harness.apply(failed(Source::Networkd, "networkd is unavailable"));
     harness.apply(BackendEvent::ActionCompleted(
         Ok("Connected to home".into()),
     ));
 
-    harness.apply(BackendEvent::Error("networkd is unavailable".into()));
+    for _ in 0..3 {
+        harness.apply(failed(Source::Networkd, "networkd is unavailable"));
+    }
 
-    assert_eq!(status(&harness), ("Error: networkd is unavailable", true));
+    assert_eq!(status(&harness), ("Connected to home", false));
+    assert_eq!(
+        logs(&harness),
+        [
+            "[networkd] Error: networkd is unavailable",
+            "Connected to home",
+        ]
+    );
+
+    // Another error of the same source is news.
+    harness.apply(failed(Source::Networkd, "access denied"));
+    assert_eq!(status(&harness), ("Error: access denied", true));
+
+    // Once it is over, what it covered is back.
+    harness.interfaces(Vec::new());
+    assert_eq!(status(&harness), ("Connected to home", false));
 }
 
 #[test]
-fn b6_log_messages_never_reach_the_status_line() {
+fn wifi_turned_off_leaves_errors_from_elsewhere() {
+    let mut harness = Harness::new();
+    harness.apply(BackendEvent::ActionCompleted(Err("forget failed".into())));
+
+    harness.apply(BackendEvent::WifiTurnedOff);
+    harness.apply(BackendEvent::WifiTurnedOff);
+    assert_eq!(status(&harness), ("Error: forget failed", true));
+
+    harness.apply(failed(Source::Networkd, "networkd went away"));
+    harness.apply(BackendEvent::WifiTurnedOff);
+    assert_eq!(status(&harness), ("Error: networkd went away", true));
+}
+
+#[test]
+fn wifi_turning_off_is_reported_once_each_time() {
+    let mut harness = Harness::new();
+    harness.apply(failed(Source::WifiScan, "scan refused"));
+    harness.apply(BackendEvent::ActionCompleted(
+        Ok("Connected to home".into()),
+    ));
+
+    harness.apply(BackendEvent::WifiTurnedOff);
+    // The result is out of date, and so is the error about scanning.
+    assert_eq!(status(&harness), ("Wi-Fi turned off", false));
+    harness.press(KeyCode::Char('6'));
+    harness.apply(BackendEvent::WifiTurnedOff);
+    assert_eq!(status(&harness), ("IPv6 display: enabled", false));
+
+    harness.networks(Vec::new());
+    harness.apply(BackendEvent::WifiTurnedOff);
+
+    assert_eq!(
+        logs(&harness),
+        [
+            "[Wi-Fi scan] Error: scan refused",
+            "Connected to home",
+            "[Wi-Fi scan] working again",
+            "[Wi-Fi] turned off",
+            "[Wi-Fi] turned on",
+            "[Wi-Fi] turned off",
+        ]
+    );
+}
+
+#[test]
+fn a_key_press_takes_the_status_line_from_an_error() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.apply(failed(Source::Networkd, "networkd went away"));
+
+    harness.press(KeyCode::Char('6'));
+
+    assert_eq!(status(&harness), ("IPv6 display: enabled", false));
+}
+
+#[test]
+fn a_log_message_leaves_the_status_line_alone() {
     let mut harness = Harness::new();
     harness.apply(BackendEvent::ActionCompleted(
         Ok("Connected to home".into()),
@@ -114,15 +233,35 @@ fn b6_log_messages_never_reach_the_status_line() {
     ));
 
     assert_eq!(status(&harness), ("Connected to home", false));
+    assert_eq!(
+        logs(&harness),
+        ["Connected to home", "[DNS] DoT policy could not be applied"]
+    );
 }
 
 #[test]
-fn s3_a_dns_error_loses_its_detail() {
+fn the_log_drops_its_oldest_entries() {
+    let mut harness = Harness::new();
+    for entry in 0..250 {
+        harness.apply(BackendEvent::Log(entry.to_string()));
+    }
+
+    let logs = logs(&harness);
+    assert_eq!(logs.len(), 200);
+    assert_eq!((logs[0], logs[199]), ("50", "249"));
+}
+
+#[test]
+fn a_dns_error_keeps_its_reason() {
     let message = dns_error_message(BackendError::Operation(
         "org.freedesktop.resolve1.LinkBusy: Link eth0 is managed".into(),
     ));
 
-    assert_eq!(message, "[DNS] DoT policy could not be applied");
+    assert_eq!(
+        message,
+        "[DNS] DoT policy could not be applied: backend operation failed: \
+         org.freedesktop.resolve1.LinkBusy: Link eth0 is managed"
+    );
 }
 
 #[test]

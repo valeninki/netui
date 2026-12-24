@@ -15,12 +15,12 @@ use zbus::{
     zvariant::OwnedObjectPath,
 };
 
-use crate::app::BackendEvent;
+use crate::app::{BackendEvent, Source};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
     bus::{Cancel, Timeouts, within},
-    call_error, no_saved_profile, send_no_answer, unless_gone,
+    call_error, no_saved_profile, send_failure, send_no_answer, unless_gone,
 };
 
 pub const IWD_SERVICE: &str = "net.connman.iwd";
@@ -167,18 +167,14 @@ impl IwdBackend {
                         continue;
                     }
                     Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, error).await {
+                        if !send_no_answer(&sender, Source::Wifi, error).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
                         continue;
                     }
                     Err(error) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
@@ -213,22 +209,29 @@ impl IwdBackend {
                             continue;
                         }
                         Err(error) if error.is_timeout() => {
-                            if !send_no_answer(&sender, error).await {
+                            if !send_no_answer(&sender, Source::WifiScan, error).await {
                                 return;
                             }
                             tokio::time::sleep(RETRY_DELAY).await;
                             continue;
                         }
                         Err(error) => {
-                            if sender
-                                .send(BackendEvent::Error(format!(
-                                    "Wi-Fi scan request failed: {error}"
-                                )))
-                                .await
-                                .is_err()
+                            if !send_failure(
+                                &sender,
+                                Source::WifiScan,
+                                format!("Wi-Fi scan request failed: {error}"),
+                            )
+                            .await
                             {
                                 return;
                             }
+                        }
+                    }
+
+                    if scan_active {
+                        let recovered = BackendEvent::Recovered(Source::WifiScan);
+                        if sender.send(recovered).await.is_err() {
+                            return;
                         }
                     }
                 }
@@ -261,18 +264,14 @@ impl IwdBackend {
                         EMPTY_REFRESH_INTERVAL
                     }
                     Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, error).await {
+                        if !send_no_answer(&sender, Source::Wifi, error).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
                         continue;
                     }
                     Err(error) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
                             return;
                         }
                         RETRY_DELAY
@@ -303,11 +302,7 @@ impl IwdBackend {
                 match change {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;

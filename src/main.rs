@@ -7,7 +7,7 @@ mod text;
 
 use std::{error::Error, future::Future, io, net::IpAddr, time::Duration};
 
-use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction};
+use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction, Source};
 use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity,
     bus::Bus,
@@ -120,6 +120,11 @@ const NORMAL_KEY_HINTS: &[KeyHint] = &[
         drop_priority: 4,
     },
     KeyHint {
+        key: "l",
+        label: "Log",
+        drop_priority: 1,
+    },
+    KeyHint {
         key: "6",
         label: "IPv6",
         drop_priority: 0,
@@ -149,11 +154,42 @@ const ACTION_KEY_HINTS: &[KeyHint] = &[
         drop_priority: 3,
     },
     KeyHint {
+        key: "l",
+        label: "Log",
+        drop_priority: 1,
+    },
+    KeyHint {
         key: "6",
         label: "IPv6",
         drop_priority: 1,
     },
 ];
+
+const LOG_KEY_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: "↑↓/jk",
+        label: "Scroll",
+        drop_priority: 1,
+    },
+    KeyHint {
+        key: "PgUp/PgDn",
+        label: "Page",
+        drop_priority: 2,
+    },
+    KeyHint {
+        key: "Esc/l",
+        label: "Close",
+        drop_priority: 0,
+    },
+    KeyHint {
+        key: "q",
+        label: "Quit",
+        drop_priority: 0,
+    },
+];
+
+/// How far PageUp and PageDown scroll the log.
+const LOG_PAGE_ROWS: isize = 10;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -175,36 +211,53 @@ fn start_backends(app: &App) {
     let (bus, sender, actions_ended) = (app.bus(), app.backend_event_sender(), app.actions_ended());
     tokio::spawn(async move {
         let detect = || detect_wifi_backend(&bus, bus.timeouts.call);
-        if let Some(Some(backend)) = retry(&sender, detect).await {
-            backend.spawn_listener(sender, actions_ended);
+        match retry(&sender, Source::Wifi, detect).await {
+            Some(Some(backend)) => {
+                backend.spawn_listener(sender, actions_ended);
+            }
+            Some(None) => {
+                let message = "[Wi-Fi] neither iwd nor wpa_supplicant is running";
+                let _ = sender.send(app::BackendEvent::Log(message.into())).await;
+            }
+            None => {}
         }
     });
 
     let (bus, sender) = (app.bus(), app.backend_event_sender());
     tokio::spawn(async move {
         let connect = || bus.connect(bus.timeouts.call);
-        if let Some(connection) = retry(&sender, connect).await {
+        if let Some(connection) = retry(&sender, Source::Networkd, connect).await {
             NetworkdDbus::from_connection(connection).spawn_listener(sender);
         }
     });
 }
 
-/// Tries until it works, or returns `None` once netui is quitting. An error is reported
-/// only when it is a new one, so that it does not keep replacing the status.
-async fn retry<T, F>(sender: &mpsc::Sender<app::BackendEvent>, attempt: impl Fn() -> F) -> Option<T>
+/// Tries until it works, or returns `None` once netui is quitting. A failure is reported
+/// for `source`, and so is the success that follows one.
+async fn retry<T, F>(
+    sender: &mpsc::Sender<app::BackendEvent>,
+    source: Source,
+    attempt: impl Fn() -> F,
+) -> Option<T>
 where
     F: Future<Output = Result<T, backend::BackendError>>,
 {
-    let mut reported = None;
+    let mut failed = false;
     loop {
-        let error = match attempt().await {
-            Ok(value) => return Some(value),
-            Err(error) => error.to_string(),
-        };
-        if reported.as_ref() != Some(&error) {
-            let event = app::BackendEvent::Error(error.clone());
-            sender.send(event).await.ok()?;
-            reported = Some(error);
+        match attempt().await {
+            Ok(value) => {
+                if failed {
+                    let event = app::BackendEvent::Recovered(source);
+                    sender.send(event).await.ok()?;
+                }
+                return Some(value);
+            }
+            Err(error) => {
+                failed = true;
+                let error = error.to_string();
+                let event = app::BackendEvent::Failed { source, error };
+                sender.send(event).await.ok()?;
+            }
         }
         tokio::time::sleep(START_RETRY_DELAY).await;
     }
@@ -275,6 +328,8 @@ fn handle_terminal_event(app: &mut App, event: Event) {
             }
         } else if app.is_editing_config() {
             handle_config_edit_event(app, key.code);
+        } else if matches!(app.input_mode(), InputMode::Log { .. }) {
+            handle_log_event(app, key.code);
         } else {
             match key.code {
                 KeyCode::Esc if app.action_is_running() => app.cancel_action(),
@@ -288,10 +343,23 @@ fn handle_terminal_event(app: &mut App, event: Event) {
                 KeyCode::Char('e' | 'E') => begin_config_edit(app),
                 KeyCode::Char('d' | 'D') if app.is_busy() => app.show_wait_message(),
                 KeyCode::Char('d' | 'D') => app.forget_selected_network(),
+                KeyCode::Char('l' | 'L') => app.open_log(),
                 KeyCode::Char('6') => app.toggle_show_ipv6(),
                 _ => {}
             }
         }
+    }
+}
+
+fn handle_log_event(app: &mut App, key: KeyCode) {
+    match key {
+        KeyCode::Esc | KeyCode::Char('l' | 'L') => app.close_log(),
+        KeyCode::Char('q') => app.quit(),
+        KeyCode::Up | KeyCode::Char('k') => app.scroll_log(1),
+        KeyCode::Down | KeyCode::Char('j') => app.scroll_log(-1),
+        KeyCode::PageUp => app.scroll_log(LOG_PAGE_ROWS),
+        KeyCode::PageDown => app.scroll_log(-LOG_PAGE_ROWS),
+        _ => {}
     }
 }
 
@@ -464,8 +532,7 @@ fn dns_error_message(error: backend::BackendError) -> String {
     if error.is_service_unavailable() {
         "[DNS] Service unavailable, skipped DoT toggle".into()
     } else {
-        let _ = error;
-        "[DNS] DoT policy could not be applied".into()
+        format!("[DNS] DoT policy could not be applied: {error}")
     }
 }
 
@@ -508,6 +575,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             render_confirmation(frame, *action, network, content_area);
         }
         InputMode::Edit { .. } => render_config_input(frame, app, content_area),
+        InputMode::Log { .. } => render_log(frame, app, content_area),
         InputMode::Normal => {}
     }
 }
@@ -527,6 +595,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         CONFIRM_KEY_HINTS
     } else if app.is_editing_config() {
         CONFIG_KEY_HINTS
+    } else if matches!(app.input_mode(), InputMode::Log { .. }) {
+        LOG_KEY_HINTS
     } else if app.action_is_running() {
         ACTION_KEY_HINTS
     } else {
@@ -739,6 +809,77 @@ fn render_confirmation(
     );
     frame.render_widget(Clear, modal_area);
     frame.render_widget(modal, modal_area);
+}
+
+/// The log in place of both panes, newest last. Long entries are wrapped, not cut off.
+fn render_log(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::default()
+        .title(Span::styled(
+            " Log, newest last ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    let mut rows: Vec<String> = app
+        .logs()
+        .flat_map(|entry| wrap_entry(entry, usize::from(inner.width)))
+        .collect();
+    if rows.is_empty() {
+        rows.push("Nothing has been logged yet".into());
+    }
+
+    let hidden = rows.len().saturating_sub(usize::from(inner.height));
+    let top = hidden - app.clamp_log_scroll(hidden);
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .skip(top)
+        .take(usize::from(inner.height))
+        .map(Line::from)
+        .collect();
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Splits a log entry, which is already sanitized, into rows of at most `width` columns.
+/// It breaks between words where it can, and indents all rows but the first.
+fn wrap_entry(entry: &str, width: usize) -> Vec<String> {
+    let indent = if width > 4 { "  " } else { "" };
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    let mut has_text = false;
+
+    for word in entry.split_inclusive(' ') {
+        let word_width: usize = word.trim_end().chars().filter_map(|c| c.width()).sum();
+        if has_text && used + word_width > width && indent.len() + word_width <= width {
+            rows.push(std::mem::replace(&mut row, indent.into()));
+            used = indent.len();
+            has_text = false;
+        }
+        for character in word.chars() {
+            let character_width = character.width().unwrap_or(0);
+            if has_text && used + character_width > width {
+                rows.push(std::mem::replace(&mut row, indent.into()));
+                used = indent.len();
+                has_text = false;
+                if character == ' ' {
+                    continue;
+                }
+            }
+            row.push(character);
+            used += character_width;
+            has_text = true;
+        }
+    }
+    if has_text || rows.is_empty() {
+        rows.push(row);
+    }
+
+    rows
 }
 
 /// The place of a dialog: centered, near the bottom, and no larger than `area`.

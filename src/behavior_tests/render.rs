@@ -7,7 +7,7 @@ use ratatui::{Terminal, backend::TestBackend, layout::Position, style::Color};
 
 use super::{Harness, connected, ethernet, interface, known, loopback, open, secured};
 use crate::{
-    app::BackendEvent,
+    app::{BackendEvent, Source},
     backend::{NetworkInterface, OperationalState, WifiSecurity},
     render,
 };
@@ -53,6 +53,13 @@ fn color_of(terminal: &Terminal<TestBackend>, text: &str) -> Color {
         .find_map(|(y, row)| row.find(text).map(|byte| (row[..byte].chars().count(), y)))
         .unwrap_or_else(|| panic!("{text:?} is not on screen"));
     terminal.backend().buffer()[(x as u16, y as u16)].fg
+}
+
+fn failed(error: &str) -> BackendEvent {
+    BackendEvent::Failed {
+        source: Source::Networkd,
+        error: error.into(),
+    }
 }
 
 fn populated() -> Harness {
@@ -109,15 +116,14 @@ fn snapshot_of_empty_panes() {
             "│                                                           ││                                                                         │",
             "└───────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────┘",
             "┌ Status ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
-            "│Waiting for backend updates                              [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [6] IPv6│",
+            "│Waiting for backend updates                     [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [l] Log  [6] IPv6│",
             "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
         ]
     );
 }
 
 #[test]
-fn b16_snapshot_with_the_wifi_pane_active() {
-    // The footer still says it is waiting although both lists arrived.
+fn snapshot_with_the_wifi_pane_active() {
     let mut harness = populated();
 
     assert_eq!(
@@ -132,7 +138,7 @@ fn b16_snapshot_with_the_wifi_pane_active() {
             "│  [Wi-Fi] a-network-name-th...  20% open                   ││[Other]  dummy0      dormant     Carrier: Off   no address               │",
             "└───────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────┘",
             "┌ Status ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
-            "│Waiting for backend updates                              [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [6] IPv6│",
+            "│Ready                                           [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [l] Log  [6] IPv6│",
             "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
         ]
     );
@@ -156,7 +162,7 @@ fn snapshot_with_the_interfaces_pane_active_and_ipv6_shown() {
             "│[Wi-Fi] a-network-name-th...  20% open                     ││  [Other]  dummy0      dormant     Carrier: Off   no address             │",
             "└───────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────────────────┘",
             "┌ Status ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
-            "│IPv6 display: enabled                                    [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [6] IPv6│",
+            "│IPv6 display: enabled                           [q] Quit  [Tab] Pane  [↑↓/jk] Nav  [↵] Action  [e] Edit  [d] Forget  [l] Log  [6] IPv6│",
             "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
         ]
     );
@@ -174,7 +180,7 @@ fn the_footer_offers_to_cancel_only_while_an_action_runs() {
     row_with(&screen(&mut harness, 50, 12), "[Esc] Cancel  [q] Quit");
 
     harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
-    row_with(&screen(&mut harness, 90, 12), "[↵] Action");
+    row_with(&screen(&mut harness, 90, 12), "[e] Edit");
 }
 
 #[test]
@@ -410,7 +416,7 @@ fn the_status_line_color_follows_its_kind() {
     let terminal = draw(&mut harness, 136, 8);
     assert_eq!(color_of(&terminal, "Waiting for"), Color::Green);
 
-    harness.apply(BackendEvent::Error("bus gone".into()));
+    harness.apply(failed("bus gone"));
     let terminal = draw(&mut harness, 136, 8);
     assert_eq!(color_of(&terminal, "Error: bus gone"), Color::Red);
 
@@ -433,17 +439,21 @@ fn b13_the_scanning_text_hides_the_wait_message() {
 }
 
 #[test]
-fn b6_a_long_error_is_cut_off_in_the_footer() {
+fn a_long_error_is_cut_off_in_the_footer_but_whole_in_the_log() {
     let mut harness = Harness::new();
-    harness.apply(BackendEvent::Error(format!(
-        "{} the-reason",
-        "x".repeat(200)
-    )));
+    harness.apply(failed(&format!("{} the-reason", "x".repeat(200))));
 
     let screen = screen(&mut harness, 136, 8);
 
     row_with(&screen, "Error: xxx");
     assert!(!screen.iter().any(|row| row.contains("the-reason")));
+
+    harness.press(KeyCode::Char('l'));
+    let log = self::screen(&mut harness, 60, 14);
+    row_with(&log, "the-reason");
+    let shown: usize = log.iter().map(|row| row.matches('x').count()).sum();
+    // All 200 of the error, plus those in the footer.
+    assert!(shown >= 200, "{shown}");
 }
 
 /// Retitles the window (OSC), clears the screen (CSI, also with a C1 introducer), breaks
@@ -527,7 +537,7 @@ fn hostile_text_in_a_profile_field_is_sanitized_and_keeps_the_cursor_in_place() 
 #[test]
 fn hostile_text_is_sanitized_in_every_kind_of_status_message() {
     for event in [
-        BackendEvent::Error(HOSTILE.into()),
+        failed(HOSTILE),
         BackendEvent::ActionCompleted(Err(HOSTILE.into())),
         BackendEvent::ActionCompleted(Ok(format!("Connected to {HOSTILE}"))),
     ] {
@@ -544,7 +554,7 @@ fn hostile_text_is_sanitized_in_every_kind_of_status_message() {
 #[test]
 fn a_newline_in_a_name_does_not_hide_the_rest_of_the_message() {
     let mut harness = Harness::new();
-    harness.apply(BackendEvent::Error("Wi-Fi network a\nb is gone".into()));
+    harness.apply(failed("Wi-Fi network a\nb is gone"));
 
     row_with(
         &screen(&mut harness, 136, 8),

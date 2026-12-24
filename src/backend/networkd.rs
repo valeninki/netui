@@ -5,9 +5,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{sync::mpsc, task::JoinHandle};
 use zbus::{Connection, fdo::PropertiesProxy, proxy, zvariant::OwnedObjectPath};
 
-use crate::app::BackendEvent;
+use crate::app::{BackendEvent, Source};
 
-use super::{BackendError, NetworkInterface, NetworkdManager, OperationalState, call_error};
+use super::{
+    BackendError, NetworkInterface, NetworkdManager, OperationalState, call_error, send_failure,
+};
 
 const NETWORKD_SERVICE: &str = "org.freedesktop.network1";
 const NETWORKD_MANAGER_PATH: &str = "/org/freedesktop/network1";
@@ -51,11 +53,7 @@ impl NetworkdDbus {
                     }
                     Err(error) => {
                         let unanswered = error.is_timeout();
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Networkd, error.to_string()).await {
                             return;
                         }
                         // It may only be slow. Waiting for a link to change could take the
@@ -72,11 +70,7 @@ impl NetworkdDbus {
                 {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Networkd, error.to_string()).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;

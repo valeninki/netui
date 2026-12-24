@@ -41,6 +41,7 @@ The application does not require or invoke NetworkManager.
 | `Enter` | Activate / connect selected item |
 | `e` | Edit session profile |
 | `d` | Forget selected Wi-Fi network |
+| `l` | Show the log; `Esc` or `l` closes it |
 | `6` | Toggle IPv6 display |
 
 ## Building And Installation

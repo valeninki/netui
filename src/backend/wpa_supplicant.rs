@@ -17,11 +17,12 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
-use crate::app::BackendEvent;
+use crate::app::{BackendEvent, Source};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
-    bus::Cancel, call_error, generic_error, no_saved_profile, send_no_answer, unless_gone,
+    bus::Cancel, call_error, generic_error, no_saved_profile, send_failure, send_no_answer,
+    unless_gone,
 };
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
@@ -146,7 +147,7 @@ impl WpaSupplicantBackend {
             loop {
                 let mut scan_active = match backend.is_scan_running().await {
                     Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, error).await {
+                        if !send_no_answer(&sender, Source::Wifi, error).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
@@ -172,22 +173,29 @@ impl WpaSupplicantBackend {
                         Ok(()) => scan_active = true,
                         Err(error) if scan_in_progress(&error) => scan_active = true,
                         Err(error) if error.is_timeout() => {
-                            if !send_no_answer(&sender, error).await {
+                            if !send_no_answer(&sender, Source::WifiScan, error).await {
                                 return;
                             }
                             tokio::time::sleep(RETRY_DELAY).await;
                             continue;
                         }
                         Err(error) => {
-                            if sender
-                                .send(BackendEvent::Error(format!(
-                                    "Wi-Fi scan request failed: {error}"
-                                )))
-                                .await
-                                .is_err()
+                            if !send_failure(
+                                &sender,
+                                Source::WifiScan,
+                                format!("Wi-Fi scan request failed: {error}"),
+                            )
+                            .await
                             {
                                 return;
                             }
+                        }
+                    }
+
+                    if scan_active {
+                        let recovered = BackendEvent::Recovered(Source::WifiScan);
+                        if sender.send(recovered).await.is_err() {
+                            return;
                         }
                     }
                 }
@@ -213,18 +221,14 @@ impl WpaSupplicantBackend {
                         refresh_interval
                     }
                     Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, error).await {
+                        if !send_no_answer(&sender, Source::Wifi, error).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
                         continue;
                     }
                     Err(error) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
                             return;
                         }
                         RETRY_DELAY
@@ -254,11 +258,7 @@ impl WpaSupplicantBackend {
                 match change {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
-                        if sender
-                            .send(BackendEvent::Error(error.to_string()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;

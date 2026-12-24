@@ -21,7 +21,7 @@ use super::{
     secured,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, ConfirmAction, InputMode},
+    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, ConfirmAction, InputMode, Source},
     backend::{
         ActiveWifiBackend, BackendError, WifiBackend, WifiNetwork,
         bus::{Bus, Cancel, Timeouts},
@@ -174,20 +174,24 @@ async fn startup_reports_a_silent_bus_and_goes_on_trying() {
     let mut app = App::new(silent.bus(SHORT));
 
     start_backends(&app);
-    let reported = soon(app.recv_backend_event()).await;
+    let reported = soon(app.recv_backend_event()).await.expect("event");
     assert!(matches!(
-        reported,
-        Some(BackendEvent::Error(error)) if error == "timed out: the system bus did not answer"
+        &reported,
+        BackendEvent::Failed { error, .. } if error == "timed out: the system bus did not answer"
     ));
+    app.apply_backend_event(reported);
+    assert!(app.status_is_error());
 
     silent.becomes(&private);
     soon(async {
-        while app.wifi_networks().is_empty() || app.interfaces().is_empty() {
+        while app.wifi_networks().is_empty() || app.interfaces().is_empty() || app.status_is_error()
+        {
             let event = app.recv_backend_event().await.expect("event");
             app.apply_backend_event(event);
         }
     })
     .await;
+    assert_eq!(app.status_message(), "Ready");
 }
 
 #[tokio::test]
@@ -256,7 +260,10 @@ async fn networkd_that_does_not_answer_is_an_error() {
     let listener = NetworkdDbus::from_connection(connection).spawn_listener(sender);
 
     let error = |event| match event {
-        BackendEvent::Error(error) => Some(error),
+        BackendEvent::Failed {
+            source: Source::Networkd,
+            error,
+        } => Some(error),
         _ => None,
     };
     // Again and again, not only once.

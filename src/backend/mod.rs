@@ -13,7 +13,7 @@ use tokio::{
 };
 use zbus::{Connection, fdo::DBusProxy, names::BusName, zvariant::OwnedObjectPath};
 
-use crate::app::BackendEvent;
+use crate::app::{BackendEvent, Source};
 
 use bus::{BUS, Bus, Cancel, Timeouts, within};
 
@@ -473,13 +473,21 @@ pub(crate) fn unless_gone<T>(result: Result<T, BackendError>) -> Result<Option<T
 
 /// Reports that the service did not answer. That also ends a scan, because `App` lets no
 /// action start during one.
-async fn send_no_answer(sender: &mpsc::Sender<BackendEvent>, error: BackendError) -> bool {
-    let error = BackendEvent::Error(error.to_string());
-    sender.send(error).await.is_ok()
+async fn send_no_answer(
+    sender: &mpsc::Sender<BackendEvent>,
+    source: Source,
+    error: BackendError,
+) -> bool {
+    send_failure(sender, source, error.to_string()).await
         && sender
             .send(BackendEvent::WifiScanStateChanged(false))
             .await
             .is_ok()
+}
+
+async fn send_failure(sender: &mpsc::Sender<BackendEvent>, source: Source, error: String) -> bool {
+    let event = BackendEvent::Failed { source, error };
+    sender.send(event).await.is_ok()
 }
 
 pub(crate) fn dbus_service_error(service: &'static str, error: zbus::Error) -> BackendError {

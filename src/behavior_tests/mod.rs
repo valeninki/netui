@@ -7,6 +7,7 @@ mod config;
 mod confirm;
 mod iwd_backend;
 mod keys;
+mod log_view;
 mod mock_bus;
 mod networkd_backend;
 mod render;

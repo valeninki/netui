@@ -1,7 +1,7 @@
 //! UI renderers must use `Color::Reset` or named ANSI 16-color variants only.
 //! Do not use `Color::Rgb`, `Color::Indexed`, or hardcoded RGB/hex color values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use ratatui::widgets::ListState;
 use tokio::{
@@ -20,6 +20,37 @@ use crate::{
 
 pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
+/// The oldest entries are dropped beyond this.
+const LOG_CAPACITY: usize = 200;
+
+/// What works or fails on its own. The error of one stays until that one works again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    Wifi,
+    /// Scan requests, which fail and recover apart from reading the list.
+    WifiScan,
+    Networkd,
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wifi => "Wi-Fi",
+            Self::WifiScan => "Wi-Fi scan",
+            Self::Networkd => "networkd",
+        }
+    }
+}
+
+/// Something the footer can say.
+#[derive(Debug)]
+struct Status {
+    text: String,
+    is_error: bool,
+    /// Higher for what appeared later.
+    order: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     WifiScanStateChanged(bool),
@@ -36,7 +67,13 @@ pub enum BackendEvent {
     /// it is canceled.
     ActionCompleted(Result<String, String>),
     Log(String),
-    Error(String),
+    /// Repeated for as long as it keeps failing.
+    Failed {
+        source: Source,
+        error: String,
+    },
+    /// The source works again. A list that arrives says the same for its source.
+    Recovered(Source),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +93,11 @@ pub enum InputMode {
     Edit {
         target: ConfigTarget,
         field: ConfigField,
+    },
+    /// The log view. `scroll` counts the screen rows below the last one shown, so that 0
+    /// follows the newest entry.
+    Log {
+        scroll: usize,
     },
 }
 
@@ -187,9 +229,16 @@ pub struct App {
     edit_config: WifiConfig,
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
     should_quit: bool,
-    status_message: String,
-    last_error: Option<String>,
-    logs: Vec<String>,
+    /// The result of the last action or key press.
+    notice: Option<Status>,
+    /// The error of each source that is failing.
+    failures: HashMap<Source, Status>,
+    /// Puts `notice` and `failures` in the order they appeared.
+    statuses: u64,
+    /// Whether a backend has told anything yet.
+    reported: bool,
+    wifi_off: bool,
+    logs: VecDeque<String>,
 }
 
 impl App {
@@ -218,9 +267,12 @@ impl App {
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
             should_quit: false,
-            status_message: "Waiting for backend updates".into(),
-            last_error: None,
-            logs: Vec::new(),
+            notice: None,
+            failures: HashMap::new(),
+            statuses: 0,
+            reported: false,
+            wifi_off: false,
+            logs: VecDeque::new(),
         }
     }
 
@@ -251,13 +303,26 @@ impl App {
                 self.wifi_networks.clear();
                 self.cancel_outdated_confirmation();
                 self.update_busy_state();
-                self.last_error = None;
-                self.status_message = "Wi-Fi turned off".into();
+                self.recover(Source::Wifi);
+                self.recover(Source::WifiScan);
+                self.reported = true;
+                // It is sent again and again. Only the change is news, and even that does
+                // not hide why something failed.
+                if !self.wifi_off {
+                    self.wifi_off = true;
+                    self.notice.take_if(|notice| !notice.is_error);
+                    self.add_log("[Wi-Fi] turned off".into());
+                }
             }
             BackendEvent::WifiNetworksUpdated {
                 networks,
                 actions_seen,
             } => {
+                self.recover(Source::Wifi);
+                self.reported = true;
+                if std::mem::take(&mut self.wifi_off) {
+                    self.add_log("[Wi-Fi] turned on".into());
+                }
                 if actions_seen != *self.actions_ended.borrow() {
                     return;
                 }
@@ -267,6 +332,8 @@ impl App {
                 self.cancel_outdated_confirmation();
             }
             BackendEvent::InterfacesUpdated(interfaces) => {
+                self.recover(Source::Networkd);
+                self.reported = true;
                 self.interfaces = interfaces;
                 self.select_first_rows();
             }
@@ -277,23 +344,60 @@ impl App {
 
                 match result {
                     Ok(status) => {
-                        self.status_message = status.clone();
-                        self.last_error = None;
+                        self.notify(status.clone());
                         self.add_log(status);
                     }
                     Err(error) => {
                         let message = format!("Error: {error}");
-                        self.last_error = Some(message.clone());
+                        self.notify_error(message.clone());
                         self.add_log(message);
                     }
                 }
             }
             BackendEvent::Log(message) => self.add_log(message),
-            BackendEvent::Error(error) => {
-                let message = format!("Error: {error}");
-                self.last_error = Some(message.clone());
-                self.add_log(message);
-            }
+            BackendEvent::Failed { source, error } => self.fail(source, error),
+            BackendEvent::Recovered(source) => self.recover(source),
+        }
+    }
+
+    fn status(&mut self, text: String, is_error: bool) -> Status {
+        self.statuses += 1;
+        Status {
+            text,
+            is_error,
+            order: self.statuses,
+        }
+    }
+
+    fn notify(&mut self, message: impl Into<String>) {
+        self.notice = Some(self.status(message.into(), false));
+    }
+
+    fn notify_error(&mut self, message: String) {
+        self.notice = Some(self.status(message, true));
+    }
+
+    /// An error that only repeats is neither logged nor shown again, so that it does not
+    /// keep replacing what has happened since.
+    fn fail(&mut self, source: Source, error: String) {
+        self.reported = true;
+        let message = format!("Error: {error}");
+        if self
+            .failures
+            .get(&source)
+            .is_some_and(|failure| failure.text == message)
+        {
+            return;
+        }
+
+        self.add_log(format!("[{}] {message}", source.label()));
+        let failure = self.status(message, true);
+        self.failures.insert(source, failure);
+    }
+
+    fn recover(&mut self, source: Source) {
+        if self.failures.remove(&source).is_some() {
+            self.add_log(format!("[{}] working again", source.label()));
         }
     }
 
@@ -307,15 +411,14 @@ impl App {
 
     pub fn toggle_show_ipv6(&mut self) {
         self.show_ipv6 = !self.show_ipv6;
-        self.last_error = None;
-        self.status_message = format!(
+        self.notify(format!(
             "IPv6 display: {}",
             if self.show_ipv6 {
                 "enabled"
             } else {
                 "disabled"
             }
-        );
+        ));
     }
 
     pub fn interfaces(&self) -> &[NetworkInterface] {
@@ -377,21 +480,20 @@ impl App {
     }
 
     pub fn toggle_selected_network(&mut self) -> Option<SelectedNetworkAction> {
-        self.last_error = None;
         let network = match self.selected_connection() {
             Some(Connection::Wifi(network)) => network.clone(),
             Some(Connection::Ethernet(_)) => {
-                self.status_message = "Use e to configure the selected Ethernet interface".into();
+                self.notify("Use e to configure the selected Ethernet interface");
                 return None;
             }
             None => {
-                self.status_message = "No network connection selected".into();
+                self.notify("No network connection selected");
                 return None;
             }
         };
 
         if network.connected {
-            self.status_message = format!("Disconnect from {}?", network.ssid);
+            self.notify(format!("Disconnect from {}?", network.ssid));
             self.input_mode = InputMode::Confirm {
                 action: ConfirmAction::Disconnect,
                 network,
@@ -400,7 +502,7 @@ impl App {
         }
 
         if network.is_known() || !network.secure || matches!(network.security, WifiSecurity::Open) {
-            self.status_message = format!("Connecting to {}...", network.ssid);
+            self.notify(format!("Connecting to {}...", network.ssid));
             return Some(SelectedNetworkAction::Connect {
                 network,
                 password: String::new(),
@@ -408,16 +510,16 @@ impl App {
         }
 
         self.input_buffer.clear();
-        self.status_message = format!("Enter password for {}", network.ssid);
+        self.notify(format!("Enter password for {}", network.ssid));
         self.input_mode = InputMode::Input { network };
         None
     }
 
     pub fn show_wired_link_control_unavailable(&mut self) {
         if self.selected_wired_interface().is_none() {
-            self.status_message = "No wired interface selected".into();
+            self.notify("No wired interface selected");
         } else {
-            self.status_message = "Wired link control is not available".into();
+            self.notify("Wired link control is not available");
         }
     }
 
@@ -437,7 +539,7 @@ impl App {
                     value.push(character);
                 }
             }
-            InputMode::Normal | InputMode::Confirm { .. } => {}
+            InputMode::Normal | InputMode::Confirm { .. } | InputMode::Log { .. } => {}
         }
     }
 
@@ -451,7 +553,7 @@ impl App {
                     value.pop();
                 }
             }
-            InputMode::Normal | InputMode::Confirm { .. } => {}
+            InputMode::Normal | InputMode::Confirm { .. } | InputMode::Log { .. } => {}
         }
     }
 
@@ -462,8 +564,7 @@ impl App {
         let network = network.clone();
         let password = std::mem::take(&mut self.input_buffer);
 
-        self.last_error = None;
-        self.status_message = format!("Connecting to {}...", network.ssid);
+        self.notify(format!("Connecting to {}...", network.ssid));
         self.input_mode = InputMode::Normal;
 
         Some((network, password))
@@ -473,19 +574,18 @@ impl App {
         if matches!(&self.input_mode, InputMode::Input { .. }) {
             self.input_buffer.clear();
             self.input_mode = InputMode::Normal;
-            self.status_message = "Connection canceled".into();
+            self.notify("Connection canceled");
         }
     }
 
     /// Asks whether to forget the selected network, if there is something to forget.
     pub fn forget_selected_network(&mut self) {
-        self.last_error = None;
         if self.active_pane != ActivePane::Wifi {
-            self.status_message = "d works only in the Network Connections pane".into();
+            self.notify("d works only in the Network Connections pane");
             return;
         }
 
-        self.status_message = match self.selected_connection() {
+        let message = match self.selected_connection() {
             Some(Connection::Wifi(network)) if network.is_known() => {
                 let network = network.clone();
                 let question = format!("Forget {}?", network.ssid);
@@ -501,6 +601,7 @@ impl App {
             }
             None => "No Wi-Fi network selected".into(),
         };
+        self.notify(message);
     }
 
     pub fn submit_confirmation(&mut self) -> Option<SelectedNetworkAction> {
@@ -509,15 +610,14 @@ impl App {
         };
         let (action, network) = (*action, network.clone());
 
-        self.last_error = None;
         self.input_mode = InputMode::Normal;
         Some(match action {
             ConfirmAction::Disconnect => {
-                self.status_message = format!("Disconnecting from {}...", network.ssid);
+                self.notify(format!("Disconnecting from {}...", network.ssid));
                 SelectedNetworkAction::Disconnect { network }
             }
             ConfirmAction::Forget => {
-                self.status_message = format!("Forgetting network {}...", network.ssid);
+                self.notify(format!("Forgetting network {}...", network.ssid));
                 SelectedNetworkAction::Forget { network }
             }
         })
@@ -525,7 +625,7 @@ impl App {
 
     pub fn cancel_confirmation(&mut self) {
         if let InputMode::Confirm { action, .. } = &self.input_mode {
-            self.status_message = format!("{} canceled", action.label());
+            self.notify(format!("{} canceled", action.label()));
             self.input_mode = InputMode::Normal;
         }
     }
@@ -543,8 +643,8 @@ impl App {
             None => "is no longer available",
         };
 
-        self.last_error = None;
-        self.status_message = format!("{} canceled: {} {reason}", action.label(), network.ssid);
+        let message = format!("{} canceled: {} {reason}", action.label(), network.ssid);
+        self.notify(message);
         self.input_mode = InputMode::Normal;
     }
 
@@ -555,17 +655,16 @@ impl App {
         }
 
         let Some(target) = self.selected_config_target() else {
-            self.status_message = "Select an Ethernet or Wi-Fi connection first".into();
+            self.notify("Select an Ethernet or Wi-Fi connection first");
             return None;
         };
 
-        self.last_error = None;
         self.edit_config = self.session_profile(&target);
         self.input_mode = InputMode::Edit {
             target: target.clone(),
             field: ConfigField::Method,
         };
-        self.status_message = format!("Configure profile for {}", target.display_name());
+        self.notify(format!("Configure profile for {}", target.display_name()));
         Some(target)
     }
 
@@ -642,13 +741,12 @@ impl App {
         config.dns_servers = config.dns_servers.trim().to_owned();
 
         if let Err(error) = config.validate() {
-            self.last_error = Some(format!("Error: {error}"));
+            self.notify_error(format!("Error: {error}"));
             return false;
         }
 
         self.session_profiles.insert(target, config);
-        self.last_error = None;
-        self.status_message = "Session profile updated".into();
+        self.notify("Session profile updated");
         self.input_mode = InputMode::Normal;
         self.add_log("Session profile updated".into());
         true
@@ -658,25 +756,70 @@ impl App {
         if matches!(&self.input_mode, InputMode::Edit { .. }) {
             self.input_mode = InputMode::Normal;
             self.edit_config = WifiConfig::default();
-            self.status_message = "Profile editing canceled".into();
+            self.notify("Profile editing canceled");
         }
+    }
+
+    /// The newest of the last notice and the errors that still hold.
+    fn shown_status(&self) -> Option<&Status> {
+        self.notice
+            .iter()
+            .chain(self.failures.values())
+            .max_by_key(|status| status.order)
     }
 
     /// May hold raw SSIDs and D-Bus errors. Sanitize it before drawing it.
     pub fn status_message(&self) -> &str {
-        self.last_error.as_deref().unwrap_or(&self.status_message)
+        match self.shown_status() {
+            Some(status) => &status.text,
+            None if self.wifi_off => "Wi-Fi turned off",
+            None if self.reported => "Ready",
+            None => "Waiting for backend updates",
+        }
     }
 
     pub fn status_is_error(&self) -> bool {
-        self.last_error.is_some()
+        self.shown_status().is_some_and(|status| status.is_error)
     }
 
     /// Logs exist only to be read, so they are stored sanitized.
     pub fn add_log(&mut self, message: String) {
-        self.logs.push(sanitize(&message));
-        if self.logs.len() > 5 {
-            self.logs.remove(0);
+        self.logs.push_back(sanitize(&message));
+        if self.logs.len() > LOG_CAPACITY {
+            self.logs.pop_front();
         }
+    }
+
+    /// Oldest first.
+    pub fn logs(&self) -> impl Iterator<Item = &str> {
+        self.logs.iter().map(String::as_str)
+    }
+
+    pub fn open_log(&mut self) {
+        self.input_mode = InputMode::Log { scroll: 0 };
+    }
+
+    pub fn close_log(&mut self) {
+        if matches!(self.input_mode, InputMode::Log { .. }) {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    /// Positive `rows` go back to older entries.
+    pub fn scroll_log(&mut self, rows: isize) {
+        if let InputMode::Log { scroll } = &mut self.input_mode {
+            *scroll = scroll.saturating_add_signed(rows);
+        }
+    }
+
+    /// Keeps the scroll position within `hidden`, the rows that do not fit on the screen,
+    /// and returns it. Only drawing knows that number.
+    pub fn clamp_log_scroll(&mut self, hidden: usize) -> usize {
+        let InputMode::Log { scroll } = &mut self.input_mode else {
+            return 0;
+        };
+        *scroll = (*scroll).min(hidden);
+        *scroll
     }
 
     pub fn wifi_scanning(&self) -> bool {
@@ -712,8 +855,7 @@ impl App {
             && !action.is_canceled()
         {
             action.cancel();
-            self.last_error = None;
-            self.status_message = "Canceling...".into();
+            self.notify("Canceling...");
         }
     }
 
@@ -726,7 +868,7 @@ impl App {
     }
 
     pub fn show_wait_message(&mut self) {
-        self.status_message = "Please wait...".into();
+        self.notify("Please wait...");
     }
 
     pub fn should_quit(&self) -> bool {
@@ -903,7 +1045,7 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 
 #[cfg(test)]
 mod tests {
-    use super::{App, BackendEvent, ConfigField, ConfigTarget};
+    use super::{App, BackendEvent, ConfigField, ConfigTarget, Source};
     use crate::{
         backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiSecurity, bus::Bus},
         behavior_tests::{known, list_networks, open},
@@ -1016,11 +1158,15 @@ mod tests {
 
         app.apply_backend_event(BackendEvent::ActionCompleted(Ok(HOSTILE.into())));
         app.apply_backend_event(BackendEvent::ActionCompleted(Err(HOSTILE.into())));
-        app.apply_backend_event(BackendEvent::Error(HOSTILE.into()));
+        app.apply_backend_event(BackendEvent::Failed {
+            source: Source::Networkd,
+            error: HOSTILE.into(),
+        });
         app.apply_backend_event(BackendEvent::Log(HOSTILE.into()));
 
         let error = format!("Error: {SHOWN}");
-        assert_eq!(app.logs, [SHOWN, &error, &error, SHOWN]);
+        let failure = format!("[networkd] {error}");
+        assert_eq!(app.logs, [SHOWN, &error, &failure, SHOWN]);
     }
 
     #[test]
