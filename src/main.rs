@@ -2,9 +2,10 @@ mod app;
 mod backend;
 #[cfg(test)]
 mod behavior_tests;
+mod terminal;
 mod text;
 
-use std::{error::Error, io, net::IpAddr, time::Duration};
+use std::{error::Error, net::IpAddr, time::Duration};
 
 use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction};
 use backend::{
@@ -14,24 +15,18 @@ use backend::{
     resolved::{DnsPolicyUpdate, set_link_dns_over_tls},
     wifi_interface_name,
 };
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
+use terminal::Tui;
 use text::sanitize;
 use tokio::time::MissedTickBehavior;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
 #[derive(Clone, Copy)]
 struct KeyHint {
@@ -129,11 +124,12 @@ const NORMAL_KEY_HINTS: &[KeyHint] = &[
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let mut terminal = init_terminal()?;
+    terminal::handle_panics_and_signals()?;
+    let (_restore_guard, mut terminal) = terminal::enter()?;
     let app = App::new();
     start_backends(&app).await;
     let result = run_app(&mut terminal, app).await;
-    let restore_result = restore_terminal(&mut terminal);
+    let restore_result = terminal::restore();
 
     result?;
     restore_result?;
@@ -1081,30 +1077,6 @@ fn operational_state_label(state: OperationalState) -> &'static str {
         OperationalState::Degraded => "degraded",
         OperationalState::Routable => "routable",
     }
-}
-
-fn init_terminal() -> io::Result<Tui> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        return Err(error);
-    }
-
-    Terminal::new(CrosstermBackend::new(stdout)).inspect_err(|_| {
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = disable_raw_mode();
-    })
-}
-
-fn restore_terminal(terminal: &mut Tui) -> io::Result<()> {
-    let raw_mode_result = disable_raw_mode();
-    let screen_result = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let cursor_result = terminal.show_cursor();
-
-    raw_mode_result?;
-    screen_result?;
-    cursor_result
 }
 
 #[cfg(test)]
