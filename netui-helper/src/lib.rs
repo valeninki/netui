@@ -1,14 +1,19 @@
 //! What netui and its root helper agree on: which profiles are allowed, and the text of the
 //! `.network` file that applies one.
 //!
-//! Nothing here needs privileges or touches the system. The types can only hold values that
-//! have passed their checks, so [`file::write`] cannot fail and needs no checks of its own.
+//! The types can only hold values that have passed their checks, so [`file::write`] cannot
+//! fail and needs no checks of its own.
+//!
+//! [`store`] is for the helper only. It puts the files into a directory that it is given.
+//! Nothing here knows the real one, so no test can reach it.
 
+mod dir;
 pub mod file;
 mod link;
 #[cfg(test)]
 mod networkd;
 mod profile;
+pub mod store;
 
 pub use link::{InterfaceName, Link, Ssid};
 pub use profile::{DnsOverTlsMode, DnsServers, Profile, StaticAddress};

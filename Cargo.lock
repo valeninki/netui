@@ -506,6 +506,7 @@ dependencies = [
 name = "netui-helper"
 version = "0.1.0"
 dependencies = [
+ "rustix 1.1.4",
  "thiserror",
 ]
 

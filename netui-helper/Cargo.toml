@@ -5,4 +5,5 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 thiserror = "2"
