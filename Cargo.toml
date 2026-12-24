@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[workspace]
+members = ["netui-helper"]
+default-members = [".", "netui-helper"]
+
 [dependencies]
 async-trait = "0.1"
 crossterm = "0.28"
 futures-util = "0.3"
+netui-helper = { path = "netui-helper" }
 ratatui = "0.29"
 serde_json = "1"
 signal-hook = "0.3"

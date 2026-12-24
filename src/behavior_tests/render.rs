@@ -498,9 +498,6 @@ fn hostile_names_are_sanitized_in_the_dialogs_and_their_status_lines() {
 
     let mut wifi_editor = Harness::with_networks(vec![secured(HOSTILE, 80)]);
     wifi_editor.press(KeyCode::Char('e'));
-    let mut ethernet_editor = Harness::new();
-    ethernet_editor.interfaces(vec![ethernet(HOSTILE)]);
-    ethernet_editor.press(KeyCode::Char('e'));
     let mut question = Harness::with_networks(vec![known(HOSTILE, 80)]);
     question.press(KeyCode::Char('d'));
     let question_screen = screen(&mut question, 136, 12);
@@ -508,13 +505,19 @@ fn hostile_names_are_sanitized_in_the_dialogs_and_their_status_lines() {
     row_with(&question_screen, &format!("Network  : \"{HOSTILE_SHOWN}\""));
     row_with(&question_screen, &format!("Forget {HOSTILE_SHOWN}?"));
 
-    for editor in [&mut wifi_editor, &mut ethernet_editor] {
-        let editor_screen = screen(editor, 136, 14);
-        assert_clean(&editor_screen);
-        for text in ["Connection Profile:", "Configure profile for"] {
-            row_with(&editor_screen, &format!("{text} {HOSTILE_SHOWN}"));
-        }
+    let editor_screen = screen(&mut wifi_editor, 136, 14);
+    assert_clean(&editor_screen);
+    for text in ["Connection Profile:", "Configure profile for"] {
+        row_with(&editor_screen, &format!("{text} {HOSTILE_SHOWN}"));
     }
+
+    // Such an interface cannot have a profile, so only the refusal is shown.
+    let mut refused = Harness::new();
+    refused.interfaces(vec![ethernet(HOSTILE)]);
+    refused.press(KeyCode::Char('e'));
+    let refused_screen = screen(&mut refused, 136, 14);
+    assert_clean(&refused_screen);
+    row_with(&refused_screen, "Error: Interface name \"a\\u{1b}]0;x");
 }
 
 #[test]

@@ -5,6 +5,7 @@ pub mod resolved;
 pub mod wpa_supplicant;
 
 use async_trait::async_trait;
+use netui_helper::{DnsServers, Invalid, Profile, StaticAddress};
 use std::{collections::BTreeMap, fmt::Display, io, net::IpAddr, time::Duration};
 use thiserror::Error;
 use tokio::{
@@ -14,6 +15,8 @@ use tokio::{
 use zbus::{Connection, fdo::DBusProxy, names::BusName, zvariant::OwnedObjectPath};
 
 use crate::app::{BackendEvent, Source};
+
+pub use netui_helper::DnsOverTlsMode;
 
 use bus::{BUS, Bus, Cancel, Timeouts, within};
 
@@ -84,23 +87,6 @@ pub enum Ipv4Method {
     Static,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DnsOverTlsMode {
-    Default,
-    Off,
-    Strict,
-}
-
-impl DnsOverTlsMode {
-    pub fn resolved_mode(self) -> &'static str {
-        match self {
-            Self::Default => "",
-            Self::Off => "no",
-            Self::Strict => "yes",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiConfig {
     pub ipv4_method: Ipv4Method,
@@ -137,32 +123,40 @@ impl WifiConfig {
     }
 
     pub fn validate(&self) -> Result<(), BackendError> {
-        let _ = self.dns_server_list()?;
+        self.profile().map(drop)
+    }
 
-        if self.ipv4_method == Ipv4Method::Dhcp {
-            return Ok(());
-        }
+    /// The profile that the typed text describes. The root helper applies the same rules.
+    pub fn profile(&self) -> Result<Profile, BackendError> {
+        let dns_servers = DnsServers::new(self.dns_server_list()?)?;
+        let address = match self.ipv4_method {
+            Ipv4Method::Dhcp => None,
+            Ipv4Method::Static => Some(self.static_address()?),
+        };
 
+        Ok(Profile {
+            address,
+            dns_servers,
+            dns_over_tls: self.dns_over_tls,
+        })
+    }
+
+    fn static_address(&self) -> Result<StaticAddress, BackendError> {
         let (address, prefix) = self.ip_address.split_once('/').ok_or_else(|| {
             BackendError::Operation(
                 "IP address must include a CIDR prefix, for example 192.0.2.10/24".into(),
             )
         })?;
-        address
-            .parse::<std::net::Ipv4Addr>()
+        let address = address
+            .parse()
             .map_err(|_| BackendError::Operation("IP address must be valid IPv4".into()))?;
-        prefix
-            .parse::<u8>()
-            .ok()
-            .filter(|prefix| *prefix <= 32)
-            .ok_or_else(|| {
-                BackendError::Operation("CIDR prefix must be between 0 and 32".into())
-            })?;
-        self.gateway
-            .parse::<std::net::Ipv4Addr>()
+        let prefix = prefix.parse().map_err(|_| Invalid::Prefix)?;
+        let gateway = self
+            .gateway
+            .parse()
             .map_err(|_| BackendError::Operation("Gateway must be valid IPv4".into()))?;
 
-        Ok(())
+        Ok(StaticAddress::new(address, prefix, gateway)?)
     }
 }
 
@@ -237,6 +231,12 @@ pub enum BackendError {
     Canceled,
     #[error("{service} did not confirm that it stopped, so it may still connect")]
     StopUnconfirmed { service: &'static str },
+}
+
+impl From<Invalid> for BackendError {
+    fn from(error: Invalid) -> Self {
+        Self::Operation(error.to_string())
+    }
 }
 
 impl BackendError {

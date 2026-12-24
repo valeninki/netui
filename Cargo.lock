@@ -492,6 +492,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures-util",
+ "netui-helper",
  "ratatui",
  "serde_json",
  "signal-hook",
@@ -499,6 +500,13 @@ dependencies = [
  "tokio",
  "unicode-width 0.2.0",
  "zbus",
+]
+
+[[package]]
+name = "netui-helper"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

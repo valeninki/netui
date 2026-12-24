@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use netui_helper::InterfaceName;
 use ratatui::widgets::ListState;
 use tokio::{
     sync::{mpsc, watch},
@@ -695,6 +696,13 @@ impl App {
             self.notify("Select an Ethernet or Wi-Fi connection first");
             return None;
         };
+
+        if let ConfigTarget::Ethernet { interface } = &target
+            && let Err(error) = InterfaceName::new(interface)
+        {
+            self.notify_error(format!("Error: {error}"));
+            return None;
+        }
 
         self.edit_config = self.session_profile(&target);
         self.input_mode = InputMode::Edit {

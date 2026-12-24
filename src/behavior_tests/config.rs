@@ -51,12 +51,12 @@ fn each_static_field_has_its_own_error() {
         (
             "192.0.2.10/33",
             "192.0.2.1",
-            "CIDR prefix must be between 0 and 32",
+            "CIDR prefix must be between 1 and 31",
         ),
         (
             "192.0.2.10/",
             "192.0.2.1",
-            "CIDR prefix must be between 0 and 32",
+            "CIDR prefix must be between 1 and 31",
         ),
         ("192.0.2.10/24", "", "Gateway must be valid IPv4"),
     ] {
@@ -69,13 +69,61 @@ fn each_static_field_has_its_own_error() {
 }
 
 #[test]
-fn prefixes_from_zero_to_thirty_two_are_accepted() {
-    for ip_address in ["192.0.2.10/0", "192.0.2.10/32"] {
-        assert!(
-            static_config(ip_address, "192.0.2.1").validate().is_ok(),
-            "{ip_address}"
+fn values_that_the_helper_would_refuse_are_refused_in_the_editor() {
+    for (ip_address, gateway, expected) in [
+        (
+            "192.0.2.10/0",
+            "192.0.2.1",
+            "CIDR prefix must be between 1 and 31",
+        ),
+        (
+            "192.0.2.10/32",
+            "192.0.2.1",
+            "CIDR prefix must be between 1 and 31",
+        ),
+        (
+            "192.0.2.0/24",
+            "192.0.2.1",
+            "IP address 192.0.2.0 cannot be used: it is the first or last address of the subnet",
+        ),
+        (
+            "192.0.2.10/24",
+            "192.0.3.1",
+            "Gateway 192.0.3.1 cannot be used: it is outside the subnet of the IP address",
+        ),
+    ] {
+        assert_eq!(
+            validation_error(&static_config(ip_address, gateway)),
+            format!("backend operation failed: {expected}"),
+            "{ip_address:?} {gateway:?}"
         );
     }
+
+    let too_many = WifiConfig {
+        dns_servers: ["9.9.9.9"; 9].join(","),
+        ..WifiConfig::default()
+    };
+    assert_eq!(
+        validation_error(&too_many),
+        "backend operation failed: At most 8 DNS servers are allowed"
+    );
+}
+
+#[test]
+fn an_interface_that_networkd_cannot_match_by_name_gets_no_profile() {
+    let mut harness = Harness::new();
+    harness.interfaces(vec![ethernet("123")]);
+    harness.press(KeyCode::Tab);
+
+    harness.press(KeyCode::Char('e'));
+
+    assert!(!harness.app.is_editing_config());
+    assert!(harness.app.status_is_error());
+    assert_eq!(
+        harness.app.status_message(),
+        "Error: Interface name \"123\" cannot have a profile: \
+         systemd-networkd does not accept a number as a name"
+    );
 }
 
 #[test]
