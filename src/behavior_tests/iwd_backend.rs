@@ -364,10 +364,10 @@ async fn forgetting_the_connected_network_takes_the_station_offline() {
     .expect("station stayed connected");
 }
 
-// Not in AUDIT.md: iwd has no `KnownNetwork` property on an unsaved network, so netui
-// reports the failed property read instead of "no saved profile".
+// iwd has no `KnownNetwork` property on an unsaved network, so netui reports the failed
+// property read instead of "no saved profile".
 #[tokio::test]
-async fn forgetting_an_unsaved_network_reports_a_property_error() {
+async fn b17_forgetting_an_unsaved_network_reports_a_property_error() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("cafe", "open", -4000)])],
         Vec::new(),
@@ -383,10 +383,10 @@ async fn forgetting_an_unsaved_network_reports_a_property_error() {
     assert!(iwd.calls().is_empty());
 }
 
-// Not in AUDIT.md: the same property read ends the search, so a saved profile out of
-// range is not reached when an unsaved network with that name is visible.
+// The same property read ends the search, so a saved profile out of range is not reached
+// when an unsaved network with that name is visible.
 #[tokio::test]
-async fn an_unsaved_twin_prevents_forgetting_a_saved_network() {
+async fn b18_an_unsaved_twin_prevents_forgetting_a_saved_network() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("Cafe", "open", -4000)])],
         vec![("Cafe", "psk")],
@@ -396,6 +396,38 @@ async fn an_unsaved_twin_prevents_forgetting_a_saved_network() {
     assert!(backend.forget_network("Cafe".into()).await.is_err());
 
     assert!(iwd.is_saved("Cafe", "psk"));
+}
+
+/// Names are sanitized only when drawn, so iwd must see them exactly as it sent them.
+#[tokio::test]
+async fn a_name_with_control_characters_is_used_unchanged() {
+    const RAW: &str = "a\u{1b}]0;x\u{7}\n\u{202e}b";
+    // Both are drawn as "a�]0;x���b".
+    const TWIN: &str = "a\u{1b}]0;x\u{7}\r\u{202e}b";
+    let (_bus, iwd, backend) = start(
+        vec![station(
+            3,
+            vec![
+                network(TWIN, "psk", -4000).known(),
+                network(RAW, "psk", -6000),
+            ],
+        )],
+        Vec::new(),
+    )
+    .await;
+
+    let listed = backend.get_networks().await.unwrap();
+    let names: Vec<_> = listed.iter().map(|network| network.ssid.as_str()).collect();
+    assert_eq!(names, [RAW, TWIN]);
+
+    connect(&backend, RAW, "correct horse").await.unwrap();
+    backend.forget_network(RAW.into()).await.unwrap();
+
+    let [register, connect, unregister] =
+        with_agent(format!("Connect {}", network_path(3, RAW, "psk")));
+    let forget = format!("Forget {}", known_path(RAW, "psk"));
+    assert_eq!(iwd.calls(), [register, connect, unregister, forget]);
+    assert!(iwd.is_saved(TWIN, "psk"));
 }
 
 #[tokio::test]

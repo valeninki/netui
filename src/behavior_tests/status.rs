@@ -1,9 +1,11 @@
 //! The status line, the busy flag and the messages behind them.
 
-use super::{Harness, ethernet, known, secured};
+use crossterm::event::KeyCode;
+
+use super::{Harness, connected, ethernet, known, secured};
 use crate::{
     app::{BackendEvent, SelectedNetworkAction},
-    backend::BackendError,
+    backend::{BackendError, Ipv4Method},
     dns_error_message,
 };
 
@@ -143,5 +145,54 @@ fn the_selected_action_names_the_network_only_by_ssid() {
             ssid: "home".into(),
             password: String::new(),
         })
+    );
+}
+
+#[test]
+fn actions_carry_the_raw_ssid() {
+    const RAW: &str = "a\u{1b}[2J\n\u{202e}b";
+
+    let mut saved = Harness::with_networks(vec![known(RAW, 80)]);
+    assert_eq!(
+        saved.app.toggle_selected_network(),
+        Some(SelectedNetworkAction::Connect {
+            ssid: RAW.into(),
+            password: String::new(),
+        })
+    );
+    assert_eq!(saved.app.forget_selected_network(), Some(RAW.into()));
+
+    let mut online = Harness::with_networks(vec![connected(RAW, 80)]);
+    assert_eq!(
+        online.app.toggle_selected_network(),
+        Some(SelectedNetworkAction::Disconnect { ssid: RAW.into() })
+    );
+
+    let mut unknown = Harness::with_networks(vec![secured(RAW, 80)]);
+    assert_eq!(unknown.app.toggle_selected_network(), None);
+    assert_eq!(
+        unknown.app.submit_password(),
+        Some((RAW.into(), String::new()))
+    );
+}
+
+#[test]
+fn profiles_of_names_that_look_the_same_stay_separate() {
+    let mut harness = Harness::with_networks(vec![known("a\u{1}", 80), known("a\u{2}", 60)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Right);
+    harness.press(KeyCode::Down);
+    harness.type_text("192.0.2.10/24");
+    harness.press(KeyCode::Down);
+    harness.type_text("192.0.2.1");
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(
+        harness.app.wifi_config("a\u{1}").ipv4_method,
+        Ipv4Method::Static
+    );
+    assert_eq!(
+        harness.app.wifi_config("a\u{2}").ipv4_method,
+        Ipv4Method::Dhcp
     );
 }

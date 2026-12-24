@@ -2,6 +2,7 @@ mod app;
 mod backend;
 #[cfg(test)]
 mod behavior_tests;
+mod text;
 
 use std::{error::Error, io, net::IpAddr, time::Duration};
 
@@ -26,6 +27,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
+use text::sanitize;
 use tokio::time::MissedTickBehavior;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -467,59 +469,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Sanitizes `value` and cuts it to `width` terminal columns.
 fn truncate_line(value: &str, width: u16) -> String {
     let mut output = String::new();
     let mut used_width: usize = 0;
 
-    for character in sanitized_first_line(value).chars() {
+    for character in sanitize(value).chars() {
         let character_width = character.width().unwrap_or(0);
         if used_width.saturating_add(character_width) > usize::from(width) {
             break;
         }
         output.push(character);
         used_width += character_width;
-    }
-
-    output
-}
-
-fn sanitized_first_line(value: &str) -> String {
-    let mut output = String::new();
-    let mut characters = value.chars().peekable();
-
-    while let Some(character) = characters.next() {
-        if matches!(character, '\n' | '\r') {
-            break;
-        }
-        if character == '\u{1b}' {
-            match characters.peek() {
-                Some('[') => {
-                    characters.next();
-                    while let Some(sequence_character) = characters.next() {
-                        if ('@'..='~').contains(&sequence_character) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    characters.next();
-                    while let Some(sequence_character) = characters.next() {
-                        if sequence_character == '\u{7}'
-                            || (sequence_character == '\u{1b}' && characters.next() == Some('\\'))
-                        {
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    characters.next();
-                }
-            }
-            continue;
-        }
-        if !character.is_control() {
-            output.push(character);
-        }
     }
 
     output
@@ -594,7 +555,7 @@ fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
     .block(
         Block::default()
             .title(Span::styled(
-                format!(" Password for {ssid} "),
+                format!(" Password for {} ", sanitize(ssid)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -686,7 +647,8 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
                 }),
             ),
             Span::styled(
-                value.to_owned(),
+                // Typed or pasted. One character stays one, so the cursor still fits.
+                sanitize(value),
                 Style::default().fg(if disabled {
                     Color::DarkGray
                 } else {
@@ -706,7 +668,7 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
     .block(
         Block::default()
             .title(Span::styled(
-                format!(" Connection Profile: {} ", target.display_name()),
+                format!(" Connection Profile: {} ", sanitize(target.display_name())),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -1007,7 +969,9 @@ fn is_vpn_interface(interface_name: &str) -> bool {
         .any(|keyword| interface_name.contains(keyword))
 }
 
+/// Sanitizes `value` and cuts it to `width` characters.
 fn truncate_column(value: &str, width: usize) -> String {
+    let value = sanitize(value);
     let mut characters = value.chars();
     let truncated: String = characters.by_ref().take(width).collect();
     if characters.next().is_none() || width < 3 {
@@ -1078,10 +1042,10 @@ mod tests {
 
     #[test]
     fn truncates_and_sanitizes_footer_lines() {
-        assert_eq!(truncate_line("first\nsecond", 20), "first");
-        assert_eq!(truncate_line("first\rsecond", 20), "first");
+        assert_eq!(truncate_line("first\nsecond", 20), "first�second");
+        assert_eq!(truncate_line("first\rsecond", 20), "first�second");
         assert_eq!(truncate_line("a long status", 8), "a long s");
-        assert_eq!(truncate_line("\x1b[31mred\x1b[0m", 20), "red");
+        assert_eq!(truncate_line("\x1b[31mred\x1b[0m", 20), "�[31mred�[0m");
         assert_eq!(truncate_line("wide 界界", 7), "wide 界");
         assert_eq!(truncate_line("status", 0), "");
     }

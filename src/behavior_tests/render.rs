@@ -350,38 +350,117 @@ fn b6_a_long_error_is_cut_off_in_the_footer() {
     assert!(!screen.iter().any(|row| row.contains("the-reason")));
 }
 
-/// An SSID that would retitle the terminal window.
-const HOSTILE_SSID: &str = "evil\u{1b}]0;owned\u{7}";
+/// Retitles the window (OSC), clears the screen (CSI, also with a C1 introducer), breaks
+/// the line and reverses the text after it.
+const HOSTILE: &str = "a\u{1b}]0;x\u{7}\u{1b}[2J\u{9b}2J\r\n\u{202e}b";
+const HOSTILE_SHOWN: &str = "a�]0;x��[2J�2J���b";
+
+/// Checks the whole screen, because a sequence only has to get through once.
+fn assert_clean(screen: &[String]) {
+    for row in screen {
+        assert!(
+            !row.contains(|c: char| c.is_control() || c == '\u{202e}'),
+            "{row:?}"
+        );
+    }
+}
 
 #[test]
-fn s2_control_characters_in_an_ssid_reach_the_network_list() {
-    let mut harness = Harness::with_networks(vec![secured(HOSTILE_SSID, 80)]);
+fn hostile_names_are_sanitized_in_both_lists() {
+    let mut harness = Harness::with_networks(vec![secured(HOSTILE, 80)]);
+    harness.interfaces(vec![ethernet(HOSTILE)]);
 
     let screen = screen(&mut harness, 136, 8);
 
-    assert!(row_with(&screen, "[Wi-Fi]").contains('\u{1b}'));
+    assert_clean(&screen);
+    assert!(row_with(&screen, "[Wi-Fi]").contains(HOSTILE_SHOWN));
+    // The left pane has 20 columns for the name of the link, the right pane 12.
+    let ethernet_row = row_with(&screen, "[ETH]");
+    assert!(ethernet_row.contains(HOSTILE_SHOWN));
+    assert!(ethernet_row.contains("a�]0;x��[..."));
 }
 
 #[test]
-fn s2_control_characters_in_an_ssid_reach_the_dialog_titles() {
-    let mut password = Harness::with_networks(vec![secured(HOSTILE_SSID, 80)]);
+fn hostile_names_are_sanitized_in_the_dialogs_and_their_status_lines() {
+    let mut password = Harness::with_networks(vec![secured(HOSTILE, 80)]);
     password.press(KeyCode::Enter);
     let password_screen = screen(&mut password, 136, 12);
-    assert!(row_with(&password_screen, "Password for").contains('\u{1b}'));
+    assert_clean(&password_screen);
+    for text in ["Password for", "Enter password for"] {
+        row_with(&password_screen, &format!("{text} {HOSTILE_SHOWN}"));
+    }
 
-    let mut editor = Harness::with_networks(vec![secured(HOSTILE_SSID, 80)]);
-    editor.press(KeyCode::Char('e'));
-    let editor_screen = screen(&mut editor, 136, 14);
-    assert!(row_with(&editor_screen, "Connection Profile:").contains('\u{1b}'));
+    let mut wifi_editor = Harness::with_networks(vec![secured(HOSTILE, 80)]);
+    wifi_editor.press(KeyCode::Char('e'));
+    let mut ethernet_editor = Harness::new();
+    ethernet_editor.interfaces(vec![ethernet(HOSTILE)]);
+    ethernet_editor.press(KeyCode::Down);
+    ethernet_editor.press(KeyCode::Char('e'));
+    for editor in [&mut wifi_editor, &mut ethernet_editor] {
+        let editor_screen = screen(editor, 136, 14);
+        assert_clean(&editor_screen);
+        for text in ["Connection Profile:", "Configure profile for"] {
+            row_with(&editor_screen, &format!("{text} {HOSTILE_SHOWN}"));
+        }
+    }
 }
 
 #[test]
-fn the_footer_strips_control_characters_from_an_ssid() {
-    let mut harness = Harness::with_networks(vec![secured(HOSTILE_SSID, 80)]);
-    harness.press(KeyCode::Enter);
+fn hostile_text_in_a_profile_field_is_sanitized_and_keeps_the_cursor_in_place() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Char('e'));
+    harness.press(KeyCode::Down);
+    harness.type_text(HOSTILE);
 
-    let screen = screen(&mut harness, 136, 12);
+    let mut terminal = draw(&mut harness, 136, 14);
 
-    let footer = row_with(&screen, "Enter password for");
-    assert!(!footer.contains(char::is_control));
+    let editor_screen = lines(&terminal);
+    assert_clean(&editor_screen);
+    let row = row_with(&editor_screen, "DNS servers");
+    let end = row.find(HOSTILE_SHOWN).expect("field value") + HOSTILE_SHOWN.len();
+    let column = row[..end].chars().count() as u16;
+    assert_eq!(terminal.get_cursor_position().unwrap().x, column);
+}
+
+#[test]
+fn hostile_text_is_sanitized_in_every_kind_of_status_message() {
+    for event in [
+        BackendEvent::Error(HOSTILE.into()),
+        BackendEvent::ActionCompleted(Err(HOSTILE.into())),
+        BackendEvent::ActionCompleted(Ok(format!("Connected to {HOSTILE}"))),
+    ] {
+        let mut harness = Harness::new();
+        harness.apply(event);
+
+        let screen = screen(&mut harness, 136, 8);
+
+        assert_clean(&screen);
+        row_with(&screen, HOSTILE_SHOWN);
+    }
+}
+
+#[test]
+fn a_newline_in_a_name_does_not_hide_the_rest_of_the_message() {
+    let mut harness = Harness::new();
+    harness.apply(BackendEvent::Error("Wi-Fi network a\nb is gone".into()));
+
+    row_with(
+        &screen(&mut harness, 136, 8),
+        "Error: Wi-Fi network a�b is gone",
+    );
+}
+
+#[test]
+fn ordinary_non_ascii_names_are_drawn_unchanged() {
+    // Names of one-column characters, so that a row of cells reads like the name.
+    for name in ["Café Zürich", "Кофейня", "בית קפה", "İstanbul"] {
+        let mut harness = Harness::with_networks(vec![secured(name, 80)]);
+        row_with(&screen(&mut harness, 136, 8), name);
+
+        harness.press(KeyCode::Enter);
+        row_with(
+            &screen(&mut harness, 136, 12),
+            &format!("Password for {name} "),
+        );
+    }
 }

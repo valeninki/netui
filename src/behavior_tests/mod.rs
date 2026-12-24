@@ -1,6 +1,6 @@
 //! Tests that pin what netui does today, ahead of the refactor in `AUDIT.md`.
 //!
-//! A test whose name starts with a finding ID (`b1_`, `s2_`, ...) asserts behavior that
+//! A test whose name starts with a finding ID (`b1_`, `s1_`, ...) asserts behavior that
 //! the audit calls a bug. The commit that fixes the finding must change that test.
 
 mod config;

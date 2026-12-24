@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 
-use crate::backend::{Ipv4Method, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity};
+use crate::{
+    backend::{Ipv4Method, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity},
+    text::sanitize,
+};
 
 pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
@@ -61,6 +64,7 @@ pub enum ConfigTarget {
 }
 
 impl ConfigTarget {
+    /// The raw name. Sanitize it before drawing it.
     pub fn display_name(&self) -> &str {
         match self {
             Self::Ethernet { interface } => interface,
@@ -542,6 +546,7 @@ impl App {
         }
     }
 
+    /// May hold raw SSIDs and D-Bus errors. Sanitize it before drawing it.
     pub fn status_message(&self) -> &str {
         self.last_error.as_deref().unwrap_or(&self.status_message)
     }
@@ -550,8 +555,9 @@ impl App {
         self.last_error.is_some()
     }
 
+    /// Logs exist only to be read, so they are stored sanitized.
     pub fn add_log(&mut self, message: String) {
-        self.logs.push(message);
+        self.logs.push(sanitize(&message));
         if self.logs.len() > 5 {
             self.logs.remove(0);
         }
@@ -868,6 +874,21 @@ mod tests {
         assert!(app.wifi_networks().is_empty());
         assert!(!app.status_is_error());
         assert_eq!(app.status_message(), "Wi-Fi turned off");
+    }
+
+    #[test]
+    fn every_log_entry_is_sanitized() {
+        const HOSTILE: &str = "a\u{1b}]0;owned\u{7}\n\u{9b}2J\u{202e}b";
+        const SHOWN: &str = "a�]0;owned���2J�b";
+        let mut app = App::new();
+
+        app.apply_backend_event(BackendEvent::ActionCompleted(Ok(HOSTILE.into())));
+        app.apply_backend_event(BackendEvent::ActionCompleted(Err(HOSTILE.into())));
+        app.apply_backend_event(BackendEvent::Error(HOSTILE.into()));
+        app.apply_backend_event(BackendEvent::Log(HOSTILE.into()));
+
+        let error = format!("Error: {SHOWN}");
+        assert_eq!(app.logs, [SHOWN, &error, &error, SHOWN]);
     }
 
     #[test]
