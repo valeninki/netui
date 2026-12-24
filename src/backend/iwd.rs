@@ -1,18 +1,26 @@
 use std::{
-    fmt::Display,
+    future::Future,
+    pin::Pin,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::mpsc, task::JoinHandle};
-use zbus::{Connection, fdo::PropertiesProxy, interface, proxy, zvariant::OwnedObjectPath};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+use zbus::{
+    Connection, fdo::PropertiesProxy, interface, proxy, proxy::CacheProperties,
+    zvariant::OwnedObjectPath,
+};
 
 use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
-    no_saved_profile,
+    bus::{Cancel, Timeouts, within},
+    call_error, no_saved_profile, send_no_answer, unless_gone,
 };
 
 pub const IWD_SERVICE: &str = "net.connman.iwd";
@@ -25,6 +33,8 @@ const EMPTY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const SCAN_REQUEST_INTERVAL: Duration = Duration::from_secs(10);
 const SCAN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long to give iwd to end a canceled `Connect` before asking again.
+const STOP_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[proxy(
     interface = "net.connman.iwd.Station",
@@ -109,22 +119,29 @@ impl PasswordAgent {
     }
 }
 
+// Every proxy whose properties are read is built with `CacheProperties::No`. zbus applies the
+// connection's method timeout to a plain `Get`, but would fill the cache without any limit.
 #[derive(Clone)]
 pub struct IwdBackend {
     connection: Connection,
+    timeouts: Timeouts,
 }
 
 impl IwdBackend {
-    pub async fn connect_system() -> Result<Self, BackendError> {
-        let connection = Connection::system().await.map_err(dbus_error)?;
-        Ok(Self::from_connection(connection))
+    /// To connect to a network, the method timeout of `connection` has to be longer than
+    /// `timeouts.join` and `timeouts.cancel` together.
+    pub(crate) fn from_connection(connection: Connection, timeouts: Timeouts) -> Self {
+        Self {
+            connection,
+            timeouts,
+        }
     }
 
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
-    }
-
-    pub fn spawn_listener(&self, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
+    pub fn spawn_listener(
+        &self,
+        sender: mpsc::Sender<BackendEvent>,
+        mut actions_ended: watch::Receiver<u64>,
+    ) -> JoinHandle<()> {
         let backend = self.clone();
 
         tokio::spawn(async move {
@@ -147,6 +164,13 @@ impl IwdBackend {
                             return;
                         }
                         tokio::time::sleep(EMPTY_REFRESH_INTERVAL).await;
+                        continue;
+                    }
+                    Err(error) if error.is_timeout() => {
+                        if !send_no_answer(&sender, error).await {
+                            return;
+                        }
+                        tokio::time::sleep(RETRY_DELAY).await;
                         continue;
                     }
                     Err(error) => {
@@ -188,6 +212,13 @@ impl IwdBackend {
                             tokio::time::sleep(EMPTY_REFRESH_INTERVAL).await;
                             continue;
                         }
+                        Err(error) if error.is_timeout() => {
+                            if !send_no_answer(&sender, error).await {
+                                return;
+                            }
+                            tokio::time::sleep(RETRY_DELAY).await;
+                            continue;
+                        }
                         Err(error) => {
                             if sender
                                 .send(BackendEvent::Error(format!(
@@ -202,6 +233,7 @@ impl IwdBackend {
                     }
                 }
 
+                let actions_seen = *actions_ended.borrow_and_update();
                 let refresh_interval = match backend.get_networks().await {
                     Ok(networks) => {
                         let refresh_interval = if networks.is_empty() {
@@ -210,7 +242,10 @@ impl IwdBackend {
                             REFRESH_INTERVAL
                         };
                         if sender
-                            .send(BackendEvent::WifiNetworksUpdated(networks))
+                            .send(BackendEvent::WifiNetworksUpdated {
+                                networks,
+                                actions_seen,
+                            })
                             .await
                             .is_err()
                         {
@@ -224,6 +259,13 @@ impl IwdBackend {
                             return;
                         }
                         EMPTY_REFRESH_INTERVAL
+                    }
+                    Err(error) if error.is_timeout() => {
+                        if !send_no_answer(&sender, error).await {
+                            return;
+                        }
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
                     }
                     Err(error) => {
                         if sender
@@ -251,9 +293,14 @@ impl IwdBackend {
                     refresh_interval
                 };
 
-                match tokio::time::timeout(refresh_interval, backend.wait_for_station_change())
-                    .await
-                {
+                let change =
+                    tokio::time::timeout(refresh_interval, backend.wait_for_station_change());
+                let change = tokio::select! {
+                    change = change => change,
+                    // The list may have been read before the action took effect.
+                    _ = actions_ended.changed() => continue,
+                };
+                match change {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
                         if sender
@@ -277,7 +324,7 @@ impl IwdBackend {
         // iwd does not provide ObjectManager, so walk root -> adapter -> device.
         for adapter in child_nodes(&root) {
             let adapter_path = format!("{IWD_ROOT_PATH}/{adapter}");
-            let Ok(adapter_xml) = self.introspect(&adapter_path).await else {
+            let Some(adapter_xml) = unless_gone(self.introspect(&adapter_path).await)? else {
                 continue;
             };
 
@@ -288,7 +335,7 @@ impl IwdBackend {
 
             for device in child_nodes(&adapter_xml) {
                 let device_path = format!("{adapter_path}/{device}");
-                let Ok(device_xml) = self.introspect(&device_path).await else {
+                let Some(device_xml) = unless_gone(self.introspect(&device_path).await)? else {
                     continue;
                 };
 
@@ -320,6 +367,7 @@ impl IwdBackend {
         IwdStationProxy::builder(&self.connection)
             .path(path)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -369,6 +417,7 @@ impl IwdBackend {
         IwdNetworkProxy::builder(&self.connection)
             .path(path)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -399,7 +448,40 @@ impl IwdBackend {
         &self,
         target: &WifiNetwork,
         password: String,
+        cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
+        let prepare = within(
+            "iwd",
+            self.timeouts.call,
+            self.prepare_to_join(target, password),
+        );
+        let result = match cancel.before(prepare).await {
+            Ok((station, network)) => {
+                let result = self.join(target, &station, &network, cancel).await;
+                if !matches!(result, Err(BackendError::StopUnconfirmed { .. })) {
+                    // Not worth failing for: iwd also forgets the agent of a connection
+                    // that closes, and this one closes next.
+                    let _ = within("iwd", self.timeouts.call, self.unregister_agent()).await;
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<PasswordAgent, _>(PASSWORD_AGENT_PATH)
+            .await;
+        result
+    }
+
+    /// Everything that comes before `Connect`. None of it changes a connection.
+    async fn prepare_to_join<'a>(
+        &'a self,
+        target: &'a WifiNetwork,
+        password: String,
+    ) -> Result<(IwdStationProxy<'a>, IwdNetworkProxy<'a>), BackendError> {
         let station = self.station_proxy(&target.objects.adapter).await?;
         let listed = station.get_ordered_networks().await.map_err(dbus_error)?;
         if !listed
@@ -419,39 +501,89 @@ impl IwdBackend {
         }
 
         let network = self.network_proxy(target.objects.network.clone()).await?;
-        let agent_path = OwnedObjectPath::try_from(PASSWORD_AGENT_PATH).map_err(dbus_error)?;
-        let agent_manager = self.agent_manager_proxy().await?;
         self.connection
             .object_server()
             .at(PASSWORD_AGENT_PATH, PasswordAgent { password })
             .await
             .map_err(dbus_error)?;
+        self.agent_manager_proxy()
+            .await?
+            .register_agent(agent_path()?)
+            .await
+            .map_err(dbus_error)?;
 
-        if let Err(error) = agent_manager.register_agent(agent_path.clone()).await {
-            let _ = self
-                .connection
-                .object_server()
-                .remove::<PasswordAgent, _>(PASSWORD_AGENT_PATH)
-                .await;
-            return Err(dbus_error(error));
+        Ok((station, network))
+    }
+
+    async fn unregister_agent(&self) -> Result<(), BackendError> {
+        self.agent_manager_proxy()
+            .await?
+            .unregister_agent(agent_path()?)
+            .await
+            .map_err(dbus_error)
+    }
+
+    async fn join(
+        &self,
+        target: &WifiNetwork,
+        station: &IwdStationProxy<'_>,
+        network: &IwdNetworkProxy<'_>,
+        cancel: &mut Cancel,
+    ) -> Result<(), BackendError> {
+        // From here on, stopping disconnects the station, so do not even start.
+        if cancel.is_requested() {
+            return Err(BackendError::Canceled);
         }
 
-        let connect_result = network.connect().await.map_err(dbus_error);
-        let unregister_result = agent_manager
-            .unregister_agent(agent_path)
-            .await
-            .map_err(dbus_error);
-        let remove_result = self
-            .connection
-            .object_server()
-            .remove::<PasswordAgent, _>(PASSWORD_AGENT_PATH)
-            .await
-            .map(|_| ())
-            .map_err(dbus_error);
+        let limit = self.timeouts.join;
+        let mut attempt = std::pin::pin!(network.connect());
+        let reason = tokio::select! {
+            biased;
+            result = &mut attempt => return result.map_err(dbus_error),
+            () = cancel.requested() => BackendError::Canceled,
+            () = tokio::time::sleep(limit) => BackendError::Timeout(format!(
+                "no connection to {} after {} seconds",
+                target.ssid,
+                limit.as_secs()
+            )),
+        };
 
-        connect_result?;
-        unregister_result?;
-        remove_result
+        if self.stop_joining(station, attempt).await {
+            Err(reason)
+        } else {
+            Err(BackendError::StopUnconfirmed { service: "iwd" })
+        }
+    }
+
+    /// Ends a `Connect` that has not returned yet. Returns whether iwd confirmed it.
+    ///
+    /// `attempt` has to end as well, because `Disconnect` can come too early: while iwd is
+    /// still leaving the previous network it refuses, and while iwd waits for the
+    /// passphrase there is nothing to disconnect. Either way it would go on to connect.
+    async fn stop_joining(
+        &self,
+        station: &IwdStationProxy<'_>,
+        mut attempt: Pin<&mut (impl Future<Output = zbus::Result<()>> + Send)>,
+    ) -> bool {
+        let mut disconnected = false;
+        let stop = async {
+            loop {
+                disconnected = station.disconnect().await.is_ok();
+                tokio::select! {
+                    result = &mut attempt => {
+                        // Success means that it got through before the first `Disconnect`,
+                        // or in spite of it.
+                        return result.is_err() || station.disconnect().await.is_ok();
+                    }
+                    () = tokio::time::sleep(STOP_RETRY_DELAY) => disconnected = false,
+                }
+            }
+        };
+
+        // iwd never ends a `Connect` that it interrupts while it configures the address.
+        // `Disconnect` still works then, so its answer has to do.
+        let ended = tokio::time::timeout(self.timeouts.cancel, stop).await;
+        ended.unwrap_or(disconnected)
     }
 
     async fn wait_for_station_change(&self) -> Result<(), BackendError> {
@@ -523,25 +655,23 @@ impl WifiBackend for IwdBackend {
 
         for station_path in self.station_paths().await? {
             let adapter = OwnedObjectPath::try_from(station_path).map_err(dbus_error)?;
-            let Ok(station) = self.station_proxy(&adapter).await else {
-                continue;
-            };
-            let Ok(ordered_networks) = station.get_ordered_networks().await else {
+            let station = self.station_proxy(&adapter).await?;
+            let ordered_networks = station.get_ordered_networks().await.map_err(dbus_error);
+            let Some(ordered_networks) = unless_gone(ordered_networks)? else {
                 continue;
             };
             for (path, signal) in ordered_networks {
-                let Ok(network) = self.network_proxy(path.clone()).await else {
+                let network = self.network_proxy(path.clone()).await?;
+                let read = async {
+                    let ssid = network.name().await?;
+                    let network_type = network.network_type().await?;
+                    Ok((ssid, network_type, network.connected().await?))
+                };
+                let read = read.await.map_err(|error: zbus::Error| dbus_error(error));
+                let Some((ssid, network_type, connected)) = unless_gone(read)? else {
                     continue;
                 };
-                let Ok(ssid) = network.name().await else {
-                    continue;
-                };
-                let Ok(network_type) = network.network_type().await else {
-                    continue;
-                };
-                let Ok(connected) = network.connected().await else {
-                    continue;
-                };
+                let profile = unless_gone(network.known_network().await.map_err(dbus_error))?;
                 let security = iwd_security(&network_type);
 
                 add_network(
@@ -556,7 +686,7 @@ impl WifiBackend for IwdBackend {
                         objects: NetworkObjects {
                             adapter: adapter.clone(),
                             network: path,
-                            profile: network.known_network().await.ok(),
+                            profile,
                         },
                     },
                 );
@@ -570,8 +700,9 @@ impl WifiBackend for IwdBackend {
         &self,
         network: &WifiNetwork,
         password: String,
+        cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
-        self.connect_network(network, password).await
+        self.connect_network(network, password, cancel).await
     }
 
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
@@ -612,6 +743,7 @@ impl WifiBackend for IwdBackend {
         IwdDeviceProxy::builder(&self.connection)
             .path(network.objects.adapter.clone())
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)?
@@ -619,6 +751,10 @@ impl WifiBackend for IwdBackend {
             .await
             .map_err(dbus_error)
     }
+}
+
+fn agent_path() -> Result<OwnedObjectPath, BackendError> {
+    OwnedObjectPath::try_from(PASSWORD_AGENT_PATH).map_err(dbus_error)
 }
 
 fn child_nodes(xml: &str) -> Vec<&str> {
@@ -651,8 +787,8 @@ fn iwd_security(network_type: &str) -> WifiSecurity {
     }
 }
 
-fn dbus_error(error: impl Display) -> BackendError {
-    BackendError::Operation(error.to_string())
+fn dbus_error(error: impl Into<zbus::Error>) -> BackendError {
+    call_error("iwd", error)
 }
 
 fn scan_in_progress(error: &BackendError) -> bool {

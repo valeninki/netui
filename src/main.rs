@@ -5,28 +5,32 @@ mod behavior_tests;
 mod terminal;
 mod text;
 
-use std::{error::Error, net::IpAddr, time::Duration};
+use std::{error::Error, future::Future, io, net::IpAddr, time::Duration};
 
 use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction};
 use backend::{
-    DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, detect_wifi_backend,
-    disconnect_network, forget_network, initiate_connection,
+    BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity,
+    bus::Bus,
+    detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
     networkd::NetworkdDbus,
     resolved::{DnsPolicyUpdate, set_link_dns_over_tls},
     wifi_interface_name,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    Frame,
+    Frame, Terminal,
+    backend::Backend,
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
-use terminal::Tui;
 use text::sanitize;
-use tokio::time::MissedTickBehavior;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// How long to wait before trying again to reach the system bus.
+const START_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 struct KeyHint {
@@ -122,13 +126,42 @@ const NORMAL_KEY_HINTS: &[KeyHint] = &[
     },
 ];
 
+/// Without the keys that have to wait for the action to end.
+const ACTION_KEY_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: "Esc",
+        label: "Cancel",
+        drop_priority: 0,
+    },
+    KeyHint {
+        key: "q",
+        label: "Quit",
+        drop_priority: 0,
+    },
+    KeyHint {
+        key: "Tab",
+        label: "Pane",
+        drop_priority: 2,
+    },
+    KeyHint {
+        key: "↑↓/jk",
+        label: "Nav",
+        drop_priority: 3,
+    },
+    KeyHint {
+        key: "6",
+        label: "IPv6",
+        drop_priority: 1,
+    },
+];
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     terminal::handle_panics_and_signals()?;
     let (_restore_guard, mut terminal) = terminal::enter()?;
-    let app = App::new();
-    start_backends(&app).await;
-    let result = run_app(&mut terminal, app).await;
+    let app = App::new(Bus::default());
+    start_backends(&app);
+    let result = run_app(&mut terminal, app, next_terminal_event).await;
     let restore_result = terminal::restore();
 
     result?;
@@ -136,34 +169,61 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn start_backends(app: &App) {
-    let sender = app.backend_event_sender();
+/// Starts the backends without waiting for them. Each has its own task, so that one that
+/// hangs does not hold up the other.
+fn start_backends(app: &App) {
+    let (bus, sender, actions_ended) = (app.bus(), app.backend_event_sender(), app.actions_ended());
+    tokio::spawn(async move {
+        let detect = || detect_wifi_backend(&bus, bus.timeouts.call);
+        if let Some(Some(backend)) = retry(&sender, detect).await {
+            backend.spawn_listener(sender, actions_ended);
+        }
+    });
 
-    match detect_wifi_backend().await {
-        Ok(Some(backend)) => {
-            backend.spawn_listener(sender.clone());
+    let (bus, sender) = (app.bus(), app.backend_event_sender());
+    tokio::spawn(async move {
+        let connect = || bus.connect(bus.timeouts.call);
+        if let Some(connection) = retry(&sender, connect).await {
+            NetworkdDbus::from_connection(connection).spawn_listener(sender);
         }
-        Ok(None) => {}
-        Err(error) => {
-            let _ = sender
-                .send(app::BackendEvent::Error(error.to_string()))
-                .await;
-        }
-    }
+    });
+}
 
-    match NetworkdDbus::connect_system().await {
-        Ok(networkd) => {
-            networkd.spawn_listener(sender);
+/// Tries until it works, or returns `None` once netui is quitting. An error is reported
+/// only when it is a new one, so that it does not keep replacing the status.
+async fn retry<T, F>(sender: &mpsc::Sender<app::BackendEvent>, attempt: impl Fn() -> F) -> Option<T>
+where
+    F: Future<Output = Result<T, backend::BackendError>>,
+{
+    let mut reported = None;
+    loop {
+        let error = match attempt().await {
+            Ok(value) => return Some(value),
+            Err(error) => error.to_string(),
+        };
+        if reported.as_ref() != Some(&error) {
+            let event = app::BackendEvent::Error(error.clone());
+            sender.send(event).await.ok()?;
+            reported = Some(error);
         }
-        Err(error) => {
-            let _ = sender
-                .send(app::BackendEvent::Error(error.to_string()))
-                .await;
-        }
+        tokio::time::sleep(START_RETRY_DELAY).await;
     }
 }
 
-async fn run_app(terminal: &mut Tui, mut app: App) -> Result<(), Box<dyn Error>> {
+/// The next event that is already there, without waiting for one.
+fn next_terminal_event() -> io::Result<Option<Event>> {
+    if event::poll(Duration::ZERO)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+async fn run_app<B: Backend>(
+    terminal: &mut Terminal<B>,
+    mut app: App,
+    mut next_event: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -171,8 +231,8 @@ async fn run_app(terminal: &mut Tui, mut app: App) -> Result<(), Box<dyn Error>>
         tokio::select! {
             Some(event) = app.recv_backend_event() => app.apply_backend_event(event),
             _ = tick.tick() => {
-                while event::poll(Duration::ZERO)? {
-                    handle_terminal_event(&mut app, event::read()?);
+                while let Some(event) = next_event()? {
+                    handle_terminal_event(&mut app, event);
                 }
                 terminal.draw(|frame| render(frame, &mut app))?;
             }
@@ -217,6 +277,7 @@ fn handle_terminal_event(app: &mut App, event: Event) {
             handle_config_edit_event(app, key.code);
         } else {
             match key.code {
+                KeyCode::Esc if app.action_is_running() => app.cancel_action(),
                 KeyCode::Char('q') | KeyCode::Esc => app.quit(),
                 KeyCode::Tab => app.toggle_active_pane(),
                 KeyCode::Down | KeyCode::Char('j') => app.next_selection(),
@@ -293,57 +354,67 @@ fn submit_connection(app: &mut App) {
 }
 
 fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
-    if !app.begin_backend_action() {
+    let Some(mut cancel) = app.begin_backend_action() else {
         return;
-    }
-    let sender = app.backend_event_sender();
+    };
+    let (bus, sender) = (app.bus(), app.backend_event_sender());
     let config = app.wifi_config(&network);
+    let adapter = network.objects.adapter.clone();
 
-    tokio::spawn(async move {
-        let event = match initiate_connection(&network, password).await {
-            Ok(()) => {
-                let status = format!("Connected to {}", network.ssid);
-                tokio::spawn(apply_dns_policy_for_connection(
-                    sender.clone(),
-                    network,
-                    config,
-                ));
-                app::BackendEvent::ActionCompleted(Ok(status))
-            }
-            Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
+    let task = tokio::spawn(async move {
+        let result = initiate_connection(&bus, &network, password, &mut cancel).await;
+        let connected = result.is_ok();
+        let result = match result {
+            Ok(()) => Ok(format!("Connected to {}", network.ssid)),
+            Err(BackendError::Canceled) => Ok(format!("Connection to {} canceled", network.ssid)),
+            Err(error) => Err(error.to_string()),
         };
-        let _ = sender.send(event).await;
+        let _ = sender
+            .send(app::BackendEvent::ActionCompleted(result))
+            .await;
+        if connected {
+            apply_dns_policy_for_connection(&bus, sender, network, config).await;
+        }
     });
+    app.replace_adapter_task(adapter, task.abort_handle());
 }
 
 fn start_disconnection(app: &mut App, network: WifiNetwork) {
-    if !app.begin_backend_action() {
+    let Some(mut cancel) = app.begin_backend_action() else {
         return;
-    }
-    let sender = app.backend_event_sender();
+    };
+    let (bus, sender) = (app.bus(), app.backend_event_sender());
+    let adapter = network.objects.adapter.clone();
 
-    tokio::spawn(async move {
-        let event = match disconnect_network(&network).await {
-            Ok(()) => {
-                let status = format!("Disconnected from {}", network.ssid);
-                if network.ssid.eq_ignore_ascii_case("eduroam") {
-                    tokio::spawn(restore_dns_policy(sender.clone(), network));
-                }
-                app::BackendEvent::ActionCompleted(Ok(status))
-            }
-            Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
+    let task = tokio::spawn(async move {
+        let result = disconnect_network(&bus, &network, &mut cancel).await;
+        let disconnected = result.is_ok();
+        let result = match result {
+            Ok(()) => Ok(format!("Disconnected from {}", network.ssid)),
+            Err(BackendError::Canceled) => Ok(format!(
+                "Stopped waiting, {} may still disconnect",
+                network.ssid
+            )),
+            Err(error) => Err(error.to_string()),
         };
-        let _ = sender.send(event).await;
+        let _ = sender
+            .send(app::BackendEvent::ActionCompleted(result))
+            .await;
+        if disconnected && network.ssid.eq_ignore_ascii_case("eduroam") {
+            restore_dns_policy(&bus, sender, network).await;
+        }
     });
+    app.replace_adapter_task(adapter, task.abort_handle());
 }
 
 async fn apply_dns_policy_for_connection(
-    sender: tokio::sync::mpsc::Sender<app::BackendEvent>,
+    bus: &Bus,
+    sender: mpsc::Sender<app::BackendEvent>,
     network: WifiNetwork,
     config: backend::WifiConfig,
 ) {
     let policy = config.dns_over_tls;
-    let message = match set_dns_policy(&network, policy).await {
+    let message = match set_dns_policy(bus, &network, policy).await {
         Ok((_, DnsPolicyUpdate::SkippedUnavailable)) => {
             "[DNS] systemd-resolved unavailable; skipped DoT policy".into()
         }
@@ -363,19 +434,21 @@ async fn apply_dns_policy_for_connection(
 
 /// Sets the policy on the adapter that `network` belongs to, and returns its name.
 async fn set_dns_policy(
+    bus: &Bus,
     network: &WifiNetwork,
     policy: DnsOverTlsMode,
 ) -> Result<(String, DnsPolicyUpdate), backend::BackendError> {
-    let interface = wifi_interface_name(network).await?;
-    let update = set_link_dns_over_tls(&interface, policy).await?;
+    let interface = wifi_interface_name(bus, network).await?;
+    let update = set_link_dns_over_tls(bus, &interface, policy).await?;
     Ok((interface, update))
 }
 
 async fn restore_dns_policy(
-    sender: tokio::sync::mpsc::Sender<app::BackendEvent>,
+    bus: &Bus,
+    sender: mpsc::Sender<app::BackendEvent>,
     network: WifiNetwork,
 ) {
-    let message = match set_dns_policy(&network, DnsOverTlsMode::Default).await {
+    let message = match set_dns_policy(bus, &network, DnsOverTlsMode::Default).await {
         Ok((interface, DnsPolicyUpdate::Applied)) => {
             format!("[DNS] Restored DoT for {interface}")
         }
@@ -397,20 +470,23 @@ fn dns_error_message(error: backend::BackendError) -> String {
 }
 
 fn start_forgetting(app: &mut App, network: WifiNetwork) {
-    if !app.begin_backend_action() {
+    let Some(mut cancel) = app.begin_backend_action() else {
         return;
-    }
-    let sender = app.backend_event_sender();
+    };
+    let (bus, sender) = (app.bus(), app.backend_event_sender());
 
     tokio::spawn(async move {
-        let event = match forget_network(&network).await {
-            Ok(()) => app::BackendEvent::ActionCompleted(Ok(format!(
-                "Network {} forgotten",
+        let result = match forget_network(&bus, &network, &mut cancel).await {
+            Ok(()) => Ok(format!("Network {} forgotten", network.ssid)),
+            Err(BackendError::Canceled) => Ok(format!(
+                "Stopped waiting, {} may still be forgotten",
                 network.ssid
-            ))),
-            Err(error) => app::BackendEvent::ActionCompleted(Err(error.to_string())),
+            )),
+            Err(error) => Err(error.to_string()),
         };
-        let _ = sender.send(event).await;
+        let _ = sender
+            .send(app::BackendEvent::ActionCompleted(result))
+            .await;
     });
 }
 
@@ -451,6 +527,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         CONFIRM_KEY_HINTS
     } else if app.is_editing_config() {
         CONFIG_KEY_HINTS
+    } else if app.action_is_running() {
+        ACTION_KEY_HINTS
     } else {
         NORMAL_KEY_HINTS
     };

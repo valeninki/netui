@@ -1,7 +1,11 @@
 use tokio::fs;
-use zbus::{Connection, proxy};
+use zbus::proxy;
 
-use super::{BackendError, DnsOverTlsMode, dbus_service_error, service_has_owner};
+use super::{
+    BackendError, DnsOverTlsMode,
+    bus::{BUS, Bus, within},
+    dbus_service_error, service_has_owner,
+};
 
 const RESOLVED_SERVICE: &str = "org.freedesktop.resolve1";
 const RESOLVED_MANAGER_PATH: &str = "/org/freedesktop/resolve1";
@@ -22,11 +26,13 @@ pub enum DnsPolicyUpdate {
 }
 
 pub async fn set_link_dns_over_tls(
+    bus: &Bus,
     interface: &str,
     mode: DnsOverTlsMode,
 ) -> Result<DnsPolicyUpdate, BackendError> {
-    let connection = Connection::system().await.map_err(dbus_error)?;
-    if !service_has_owner(&connection, RESOLVED_SERVICE).await? {
+    let connection = bus.connect(bus.timeouts.authorize).await?;
+    let has_owner = service_has_owner(&connection, RESOLVED_SERVICE);
+    if !within(BUS, bus.timeouts.call, has_owner).await? {
         return Ok(DnsPolicyUpdate::SkippedUnavailable);
     }
 
@@ -61,10 +67,6 @@ pub async fn set_link_dns_over_tls(
 
 fn io_error(error: std::io::Error) -> BackendError {
     BackendError::Operation(error.to_string())
-}
-
-fn dbus_error(error: zbus::Error) -> BackendError {
-    dbus_service_error("D-Bus service", error)
 }
 
 fn resolved_error(error: zbus::Error) -> BackendError {

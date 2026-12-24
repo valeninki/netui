@@ -1,15 +1,21 @@
+pub mod bus;
 pub mod iwd;
 pub mod networkd;
 pub mod resolved;
 pub mod wpa_supplicant;
 
 use async_trait::async_trait;
-use std::{collections::BTreeMap, fmt::Display, net::IpAddr};
+use std::{collections::BTreeMap, fmt::Display, io, net::IpAddr, time::Duration};
 use thiserror::Error;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use zbus::{Connection, fdo::DBusProxy, names::BusName, zvariant::OwnedObjectPath};
 
 use crate::app::BackendEvent;
+
+use bus::{BUS, Bus, Cancel, Timeouts, within};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -218,11 +224,25 @@ pub enum BackendError {
     Unavailable(String),
     #[error("backend operation failed: {0}")]
     Operation(String),
+    #[error("timed out: {0}")]
+    Timeout(String),
+    #[error("canceled")]
+    Canceled,
+    #[error("{service} did not confirm that it stopped, so it may still connect")]
+    StopUnconfirmed { service: &'static str },
 }
 
 impl BackendError {
+    fn no_answer(service: &str) -> Self {
+        Self::Timeout(format!("{service} did not answer"))
+    }
+
     pub fn is_service_unavailable(&self) -> bool {
         matches!(self, Self::ServiceUnavailable { .. })
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
     }
 }
 
@@ -230,10 +250,13 @@ impl BackendError {
 pub trait WifiBackend: Send + Sync {
     async fn scan(&self) -> Result<(), BackendError>;
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError>;
+    /// Joins `network`. If the user cancels, or it takes too long, the service is told to
+    /// give up as well. Otherwise it could still connect later.
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
         password: String,
+        cancel: &mut Cancel,
     ) -> Result<(), BackendError>;
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
     async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
@@ -252,43 +275,86 @@ pub enum ActiveWifiBackend {
 }
 
 impl ActiveWifiBackend {
-    pub fn spawn_listener(&self, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
+    /// `actions_ended` is `App`'s count. See [`BackendEvent::WifiNetworksUpdated`].
+    pub fn spawn_listener(
+        &self,
+        sender: mpsc::Sender<BackendEvent>,
+        actions_ended: watch::Receiver<u64>,
+    ) -> JoinHandle<()> {
         match self {
-            Self::Iwd(backend) => backend.spawn_listener(sender),
-            Self::WpaSupplicant(backend) => backend.spawn_listener(sender),
+            Self::Iwd(backend) => backend.spawn_listener(sender, actions_ended),
+            Self::WpaSupplicant(backend) => backend.spawn_listener(sender, actions_ended),
         }
     }
 }
 
 pub async fn initiate_connection(
+    bus: &Bus,
     network: &WifiNetwork,
     password: String,
+    cancel: &mut Cancel,
 ) -> Result<(), BackendError> {
-    running_wifi_backend()
+    // The backend applies the shorter limits itself. This one only has to outlast them, so
+    // that the call that joins the network can still say how it ended.
+    let Timeouts {
+        call,
+        join,
+        cancel: stop,
+        ..
+    } = bus.timeouts;
+    let backend = cancel
+        .before(running_wifi_backend(bus, join + stop + call))
+        .await?;
+
+    backend.initiate_connection(network, password, cancel).await
+}
+
+/// If canceled, netui stops waiting. What the service was already asked to do may still
+/// happen. The same goes for [`forget_network`].
+pub async fn disconnect_network(
+    bus: &Bus,
+    network: &WifiNetwork,
+    cancel: &mut Cancel,
+) -> Result<(), BackendError> {
+    let disconnect = async {
+        running_wifi_backend(bus, bus.timeouts.call)
+            .await?
+            .disconnect_network(network)
+            .await
+    };
+    cancel.before(disconnect).await
+}
+
+pub async fn forget_network(
+    bus: &Bus,
+    network: &WifiNetwork,
+    cancel: &mut Cancel,
+) -> Result<(), BackendError> {
+    let forget = async {
+        running_wifi_backend(bus, bus.timeouts.call)
+            .await?
+            .forget_network(network)
+            .await
+    };
+    cancel.before(forget).await
+}
+
+pub async fn wifi_interface_name(bus: &Bus, network: &WifiNetwork) -> Result<String, BackendError> {
+    running_wifi_backend(bus, bus.timeouts.call)
         .await?
-        .initiate_connection(network, password)
+        .interface_name(network)
         .await
 }
 
-pub async fn disconnect_network(network: &WifiNetwork) -> Result<(), BackendError> {
-    running_wifi_backend()
+async fn running_wifi_backend(
+    bus: &Bus,
+    call_timeout: Duration,
+) -> Result<ActiveWifiBackend, BackendError> {
+    detect_wifi_backend(bus, call_timeout)
         .await?
-        .disconnect_network(network)
-        .await
-}
-
-pub async fn forget_network(network: &WifiNetwork) -> Result<(), BackendError> {
-    running_wifi_backend().await?.forget_network(network).await
-}
-
-pub async fn wifi_interface_name(network: &WifiNetwork) -> Result<String, BackendError> {
-    running_wifi_backend().await?.interface_name(network).await
-}
-
-async fn running_wifi_backend() -> Result<ActiveWifiBackend, BackendError> {
-    detect_wifi_backend().await?.ok_or_else(|| {
-        BackendError::Unavailable("neither iwd nor wpa_supplicant is running".into())
-    })
+        .ok_or_else(|| {
+            BackendError::Unavailable("neither iwd nor wpa_supplicant is running".into())
+        })
 }
 
 #[async_trait]
@@ -311,10 +377,13 @@ impl WifiBackend for ActiveWifiBackend {
         &self,
         network: &WifiNetwork,
         password: String,
+        cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         match self {
-            Self::Iwd(backend) => backend.initiate_connection(network, password).await,
-            Self::WpaSupplicant(backend) => backend.initiate_connection(network, password).await,
+            Self::Iwd(backend) => backend.initiate_connection(network, password, cancel).await,
+            Self::WpaSupplicant(backend) => {
+                backend.initiate_connection(network, password, cancel).await
+            }
         }
     }
 
@@ -340,25 +409,24 @@ impl WifiBackend for ActiveWifiBackend {
     }
 }
 
-pub async fn detect_wifi_backend() -> Result<Option<ActiveWifiBackend>, BackendError> {
-    let connection = Connection::system().await.map_err(dbus_error)?;
-    let dbus = DBusProxy::new(&connection).await.map_err(dbus_error)?;
+/// Finds the backend that is running. Calls on its connection fail after `call_timeout`.
+pub async fn detect_wifi_backend(
+    bus: &Bus,
+    call_timeout: Duration,
+) -> Result<Option<ActiveWifiBackend>, BackendError> {
+    let connection = bus.connect(call_timeout).await?;
+    let is_running = async |service| {
+        let answer = service_has_owner(&connection, service);
+        within(BUS, bus.timeouts.call, answer).await
+    };
 
-    if dbus
-        .name_has_owner(bus_name(iwd::IWD_SERVICE)?)
-        .await
-        .map_err(generic_error)?
-    {
+    if is_running(iwd::IWD_SERVICE).await? {
         return Ok(Some(ActiveWifiBackend::Iwd(
-            iwd::IwdBackend::from_connection(connection),
+            iwd::IwdBackend::from_connection(connection, bus.timeouts),
         )));
     }
 
-    if dbus
-        .name_has_owner(bus_name(wpa_supplicant::WPA_SUPPLICANT_SERVICE)?)
-        .await
-        .map_err(generic_error)?
-    {
+    if is_running(wpa_supplicant::WPA_SUPPLICANT_SERVICE).await? {
         return Ok(Some(ActiveWifiBackend::WpaSupplicant(
             wpa_supplicant::WpaSupplicantBackend::from_connection(connection),
         )));
@@ -378,7 +446,40 @@ pub(crate) async fn service_has_owner(
     let dbus = DBusProxy::new(connection).await.map_err(dbus_error)?;
     dbus.name_has_owner(bus_name(service)?)
         .await
-        .map_err(generic_error)
+        .map_err(|error| call_error(BUS, error))
+}
+
+/// The error of a call to `service`, which may be that it did not answer in time.
+pub(crate) fn call_error(service: &str, error: impl Into<zbus::Error>) -> BackendError {
+    match error.into() {
+        zbus::Error::InputOutput(error) if error.kind() == io::ErrorKind::TimedOut => {
+            BackendError::no_answer(service)
+        }
+        error => BackendError::Operation(error.to_string()),
+    }
+}
+
+/// `None` if reading an object failed, most likely because it has gone since it was listed.
+///
+/// A service that does not answer is still an error. Every object left to read would take
+/// as long again, and then be missing from the result although it exists.
+pub(crate) fn unless_gone<T>(result: Result<T, BackendError>) -> Result<Option<T>, BackendError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.is_timeout() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Reports that the service did not answer. That also ends a scan, because `App` lets no
+/// action start during one.
+async fn send_no_answer(sender: &mpsc::Sender<BackendEvent>, error: BackendError) -> bool {
+    let error = BackendEvent::Error(error.to_string());
+    sender.send(error).await.is_ok()
+        && sender
+            .send(BackendEvent::WifiScanStateChanged(false))
+            .await
+            .is_ok()
 }
 
 pub(crate) fn dbus_service_error(service: &'static str, error: zbus::Error) -> BackendError {
@@ -388,7 +489,7 @@ pub(crate) fn dbus_service_error(service: &'static str, error: zbus::Error) -> B
         };
     }
 
-    BackendError::Operation(error.to_string())
+    call_error(service, error)
 }
 
 fn is_service_unavailable_error(error: &zbus::Error) -> bool {
@@ -416,7 +517,7 @@ fn dbus_error(error: zbus::Error) -> BackendError {
         };
     }
 
-    BackendError::Operation(error.to_string())
+    call_error(BUS, error)
 }
 
 fn no_saved_profile(network: &WifiNetwork) -> BackendError {

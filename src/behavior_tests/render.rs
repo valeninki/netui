@@ -163,6 +163,21 @@ fn snapshot_with_the_interfaces_pane_active_and_ipv6_shown() {
 }
 
 #[test]
+fn the_footer_offers_to_cancel_only_while_an_action_runs() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    assert!(!row_with(&screen(&mut harness, 90, 12), "[q] Quit").contains("Cancel"));
+
+    harness.press(KeyCode::Enter);
+    let footer = row_with(&screen(&mut harness, 90, 12), "Connecting to home...");
+    assert!(footer.contains("[Esc] Cancel  [q] Quit"), "{footer}");
+    // Still there when little else fits.
+    row_with(&screen(&mut harness, 50, 12), "[Esc] Cancel  [q] Quit");
+
+    harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
+    row_with(&screen(&mut harness, 90, 12), "[↵] Action");
+}
+
+#[test]
 fn snapshot_of_the_password_dialog() {
     let mut harness = Harness::with_networks(vec![secured("home", 80)]);
     harness.press(KeyCode::Enter);

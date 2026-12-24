@@ -14,6 +14,7 @@ pub mod wpa_supplicant;
 use std::{
     future::Future,
     io::{BufRead, BufReader},
+    os::unix::net::UnixListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -23,8 +24,9 @@ use std::{
 use futures_util::StreamExt;
 use zbus::{Connection, Message, MessageStream, connection::Builder, message::Type};
 
-/// How long a netui call may wait for a mock, so that a broken mock fails a test instead
-/// of hanging it. netui itself sets no timeout (`AUDIT.md`, B5).
+use crate::backend::bus::{Bus, Timeouts};
+
+/// How long a test waits for a mock, so that a broken mock fails it instead of hanging it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A `dbus-daemon` of our own, with no service activation.
@@ -36,13 +38,7 @@ pub struct PrivateBus {
 
 impl PrivateBus {
     pub fn start() -> Self {
-        static STARTED: AtomicU32 = AtomicU32::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "netui-bus-{}-{}",
-            std::process::id(),
-            STARTED.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&directory).expect("bus directory");
+        let directory = new_directory();
 
         // No <servicedir>, so the daemon can never start a real service.
         let config = directory.join("bus.conf");
@@ -97,6 +93,16 @@ impl PrivateBus {
             .expect("private bus connection")
     }
 
+    /// How netui itself reaches this bus.
+    pub fn bus(&self, timeouts: Timeouts) -> Bus {
+        Bus::at(&self.address, timeouts)
+    }
+
+    /// Own `name` without ever answering a call.
+    pub async fn serve_silence(&self, name: &'static str) -> Connection {
+        self.serve(name, |_, _| async { Ok(()) }).await
+    }
+
     /// Own `name` on the bus and pass every method call sent to it to `handle`.
     pub async fn serve<H, F>(&self, name: &'static str, handle: H) -> Connection
     where
@@ -128,6 +134,57 @@ impl Drop for PrivateBus {
         let _ = self.daemon.wait();
         let _ = std::fs::remove_dir_all(&self.directory);
     }
+}
+
+/// A socket that takes connections and never says anything, like a bus that hangs.
+pub struct SilentBus {
+    _listener: UnixListener,
+    directory: PathBuf,
+}
+
+impl SilentBus {
+    pub fn start() -> Self {
+        let directory = new_directory();
+        let listener = UnixListener::bind(directory.join("bus")).expect("socket");
+        Self {
+            _listener: listener,
+            directory,
+        }
+    }
+
+    pub fn bus(&self, timeouts: Timeouts) -> Bus {
+        let address = format!("unix:path={}", self.directory.join("bus").display());
+        Bus::at(&address, timeouts)
+    }
+
+    /// The bus works from now on: its address leads to `other`.
+    pub fn becomes(&self, other: &PrivateBus) {
+        let path = other
+            .address
+            .strip_prefix("unix:path=")
+            .and_then(|rest| rest.split(',').next())
+            .expect("a socket path");
+        let socket = self.directory.join("bus");
+        std::fs::remove_file(&socket).expect("the silent socket");
+        std::os::unix::fs::symlink(path, socket).expect("link to the other bus");
+    }
+}
+
+impl Drop for SilentBus {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn new_directory() -> PathBuf {
+    static CREATED: AtomicU32 = AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "netui-bus-{}-{}",
+        std::process::id(),
+        CREATED.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).expect("bus directory");
+    directory
 }
 
 /// A D-Bus error reply: its name and message.

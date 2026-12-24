@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use zbus::{
@@ -98,6 +99,8 @@ struct State {
     /// Saved profiles by interface and number.
     profiles: BTreeMap<(u32, u32), Saved>,
     calls: Vec<String>,
+    /// How long `RemoveNetwork` takes to answer.
+    remove_delay: Duration,
 }
 
 struct Interface {
@@ -136,17 +139,21 @@ impl Interface {
         format!("wlan{}", self.index)
     }
 
-    fn remove_network(&self, network: OwnedObjectPath) -> fdo::Result<()> {
-        let mut state = self.state.lock().expect("mock state");
-        state.calls.push(format!("RemoveNetwork {network}"));
-        let index = self.index;
-        let before = state.profiles.len();
-        state.profiles.retain(|(interface, number), _| {
-            *interface != index || profile_path(index, *number) != network.as_str()
-        });
-        if state.profiles.len() == before {
-            return Err(fdo::Error::InvalidArgs(network.to_string()));
-        }
+    async fn remove_network(&self, network: OwnedObjectPath) -> fdo::Result<()> {
+        let delay = {
+            let mut state = self.state.lock().expect("mock state");
+            state.calls.push(format!("RemoveNetwork {network}"));
+            let index = self.index;
+            let before = state.profiles.len();
+            state.profiles.retain(|(interface, number), _| {
+                *interface != index || profile_path(index, *number) != network.as_str()
+            });
+            if state.profiles.len() == before {
+                return Err(fdo::Error::InvalidArgs(network.to_string()));
+            }
+            state.remove_delay
+        };
+        tokio::time::sleep(delay).await;
         Ok(())
     }
 
@@ -220,6 +227,10 @@ impl MockWpaSupplicant {
         server.at(path, Profile(saved)).await.expect("profile");
         let mut state = self.state.lock().expect("mock state");
         state.profiles.insert((interface, number), saved);
+    }
+
+    pub fn delay_removal(&self, delay: Duration) {
+        self.state.lock().expect("mock state").remove_delay = delay;
     }
 
     pub fn calls(&self) -> Vec<String> {

@@ -46,7 +46,7 @@ fn a_backend_error_is_shown_as_an_error() {
 #[test]
 fn busy_lasts_until_both_the_scan_and_the_action_end() {
     let mut harness = Harness::new();
-    assert!(harness.app.begin_backend_action());
+    assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiScanStateChanged(true));
 
     harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
@@ -64,7 +64,7 @@ fn wifi_turning_off_ends_a_scan_but_not_an_action() {
     assert!(!harness.app.wifi_scanning());
     assert!(!harness.app.is_busy());
 
-    assert!(harness.app.begin_backend_action());
+    assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiTurnedOff);
     assert!(harness.app.is_busy());
 }

@@ -1,10 +1,8 @@
 //! `IwdBackend` against the mock iwd on a private bus: list, connect, disconnect, forget.
-//!
-//! The free functions in `backend/mod.rs` that the key handlers call open the system bus
-//! themselves, so they are not reachable from here.
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use super::list_networks;
 use super::mock_bus::{
     PrivateBus,
     iwd::{MockIwd, RunningIwd, Station, known_path, network, network_path, station, station_path},
@@ -13,7 +11,9 @@ use super::mock_bus::{
 use crate::{
     app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, SelectedNetworkAction},
     backend::{
-        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity, iwd::IwdBackend,
+        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity,
+        bus::{Bus, Cancel, Timeouts},
+        iwd::IwdBackend,
     },
 };
 
@@ -24,7 +24,7 @@ async fn start(
 ) -> (PrivateBus, RunningIwd, IwdBackend) {
     let bus = PrivateBus::start();
     let iwd = MockIwd::start(&bus, stations, out_of_range).await;
-    let backend = IwdBackend::from_connection(bus.connect().await);
+    let backend = IwdBackend::from_connection(bus.connect().await, Timeouts::default());
     (bus, iwd, backend)
 }
 
@@ -48,7 +48,10 @@ async fn twins(backend: &IwdBackend) -> [WifiNetwork; 2] {
 
 async fn connect(backend: &IwdBackend, ssid: &str, password: &str) -> Result<(), BackendError> {
     let row = listed(backend, ssid).await;
-    backend.initiate_connection(&row, password.into()).await
+    let mut cancel = Cancel::never();
+    backend
+        .initiate_connection(&row, password.into(), &mut cancel)
+        .await
 }
 
 fn error(result: Result<(), BackendError>) -> String {
@@ -259,7 +262,8 @@ async fn a_network_that_has_gone_is_not_replaced_by_one_with_the_same_name() {
     let [_, secured] = twins(&backend).await;
     iwd.lose(&network_path(3, "Cafe", "psk"));
 
-    let result = backend.initiate_connection(&secured, "correct horse".into());
+    let mut cancel = Cancel::never();
+    let result = backend.initiate_connection(&secured, "correct horse".into(), &mut cancel);
 
     let message = error(result.await);
     assert!(message.contains("no longer available"), "{message}");
@@ -298,7 +302,7 @@ async fn connects_to_the_chosen_one_of_two_networks_with_the_same_name() {
         let rows = twins(&backend).await;
 
         backend
-            .initiate_connection(&rows[chosen], "correct horse".into())
+            .initiate_connection(&rows[chosen], "correct horse".into(), &mut Cancel::never())
             .await
             .unwrap();
 
@@ -457,10 +461,10 @@ async fn a_confirmation_survives_a_refresh_only_while_its_network_is_listed() {
     )
     .await;
     let [_, secured] = twins(&backend).await;
-    let mut app = App::new();
+    let mut app = App::new(Bus::default());
     let refresh = async |app: &mut App| {
         let rows = backend.get_networks().await.unwrap();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(rows));
+        list_networks(app, rows);
     };
     refresh(&mut app).await;
     app.next_selection();
@@ -596,9 +600,10 @@ async fn the_listener_scans_lists_and_follows_station_changes() {
     )
     .await;
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
-    let listener = backend.spawn_listener(sender);
+    let actions_ended = watch::Sender::new(0);
+    let listener = backend.spawn_listener(sender, actions_ended.subscribe());
     let networks = |event| match event {
-        BackendEvent::WifiNetworksUpdated(networks) => Some(networks),
+        BackendEvent::WifiNetworksUpdated { networks, .. } => Some(networks),
         _ => None,
     };
 
@@ -618,7 +623,8 @@ async fn the_listener_scans_lists_and_follows_station_changes() {
 async fn the_listener_reports_wifi_off_when_there_is_no_station() {
     let (_bus, _iwd, backend) = start(Vec::new(), Vec::new()).await;
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
-    let listener = backend.spawn_listener(sender);
+    let actions_ended = watch::Sender::new(0);
+    let listener = backend.spawn_listener(sender, actions_ended.subscribe());
 
     wait_for_event(
         &mut events,

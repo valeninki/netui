@@ -7,9 +7,13 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use zbus::{
     Connection, proxy,
+    proxy::CacheProperties,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -17,7 +21,7 @@ use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
-    no_saved_profile,
+    bus::Cancel, call_error, generic_error, no_saved_profile, send_no_answer, unless_gone,
 };
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
@@ -118,29 +122,38 @@ trait WpaNetwork {
     fn properties(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
 }
 
+// Every proxy whose properties are read is built with `CacheProperties::No`, as in `iwd.rs`.
 #[derive(Clone)]
 pub struct WpaSupplicantBackend {
     connection: Connection,
 }
 
 impl WpaSupplicantBackend {
-    pub async fn connect_system() -> Result<Self, BackendError> {
-        let connection = Connection::system().await.map_err(dbus_error)?;
-        Ok(Self::from_connection(connection))
-    }
-
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
 
-    pub fn spawn_listener(&self, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
+    pub fn spawn_listener(
+        &self,
+        sender: mpsc::Sender<BackendEvent>,
+        mut actions_ended: watch::Receiver<u64>,
+    ) -> JoinHandle<()> {
         let backend = self.clone();
 
         tokio::spawn(async move {
             let mut last_scan = None;
 
             loop {
-                let mut scan_active = backend.is_scan_running().await.unwrap_or(false);
+                let mut scan_active = match backend.is_scan_running().await {
+                    Err(error) if error.is_timeout() => {
+                        if !send_no_answer(&sender, error).await {
+                            return;
+                        }
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    scanning => scanning.unwrap_or(false),
+                };
                 let scan_due = last_scan
                     .map(|instant: Instant| instant.elapsed() >= SCAN_REQUEST_INTERVAL)
                     .unwrap_or(true);
@@ -158,6 +171,13 @@ impl WpaSupplicantBackend {
                     match backend.scan().await {
                         Ok(()) => scan_active = true,
                         Err(error) if scan_in_progress(&error) => scan_active = true,
+                        Err(error) if error.is_timeout() => {
+                            if !send_no_answer(&sender, error).await {
+                                return;
+                            }
+                            tokio::time::sleep(RETRY_DELAY).await;
+                            continue;
+                        }
                         Err(error) => {
                             if sender
                                 .send(BackendEvent::Error(format!(
@@ -172,6 +192,7 @@ impl WpaSupplicantBackend {
                     }
                 }
 
+                let actions_seen = *actions_ended.borrow_and_update();
                 let refresh_interval = match backend.get_networks().await {
                     Ok(networks) => {
                         let refresh_interval = if networks.is_empty() {
@@ -180,13 +201,23 @@ impl WpaSupplicantBackend {
                             REFRESH_INTERVAL
                         };
                         if sender
-                            .send(BackendEvent::WifiNetworksUpdated(networks))
+                            .send(BackendEvent::WifiNetworksUpdated {
+                                networks,
+                                actions_seen,
+                            })
                             .await
                             .is_err()
                         {
                             return;
                         }
                         refresh_interval
+                    }
+                    Err(error) if error.is_timeout() => {
+                        if !send_no_answer(&sender, error).await {
+                            return;
+                        }
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
                     }
                     Err(error) => {
                         if sender
@@ -214,7 +245,13 @@ impl WpaSupplicantBackend {
                     refresh_interval
                 };
 
-                match tokio::time::timeout(refresh_interval, backend.wait_for_change()).await {
+                let change = tokio::time::timeout(refresh_interval, backend.wait_for_change());
+                let change = tokio::select! {
+                    change = change => change,
+                    // The list may have been read before the action took effect.
+                    _ = actions_ended.changed() => continue,
+                };
+                match change {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
                         if sender
@@ -235,6 +272,7 @@ impl WpaSupplicantBackend {
         WpaSupplicantProxy::builder(&self.connection)
             .path(WPA_SUPPLICANT_PATH)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -247,6 +285,7 @@ impl WpaSupplicantBackend {
         WpaInterfaceProxy::builder(&self.connection)
             .path(path)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -256,6 +295,7 @@ impl WpaSupplicantBackend {
         WpaBssProxy::builder(&self.connection)
             .path(path)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -268,6 +308,7 @@ impl WpaSupplicantBackend {
         WpaNetworkProxy::builder(&self.connection)
             .path(path)
             .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(dbus_error)
@@ -298,10 +339,9 @@ impl WpaSupplicantBackend {
     ) -> Result<Vec<(OwnedObjectPath, Profile)>, BackendError> {
         let mut profiles = Vec::new();
         for path in interface.networks().await.map_err(dbus_error)? {
-            let Ok(network) = self.network_proxy(path.clone()).await else {
-                continue;
-            };
-            let Ok(properties) = network.properties().await else {
+            let network = self.network_proxy(path.clone()).await?;
+            let properties = network.properties().await.map_err(dbus_error);
+            let Some(properties) = unless_gone(properties)? else {
                 continue;
             };
             if let Some(profile) = Profile::from_properties(&properties) {
@@ -381,24 +421,28 @@ impl WifiBackend for WpaSupplicantBackend {
 
         for adapter in manager.interfaces().await.map_err(dbus_error)? {
             let interface = self.interface_proxy(adapter.clone()).await?;
-            let current_bss = interface.current_bss().await.ok();
-            let profiles = self.profiles(&interface).await.unwrap_or_default();
+            let current_bss = unless_gone(interface.current_bss().await.map_err(dbus_error))?;
+            let profiles = unless_gone(self.profiles(&interface).await)?.unwrap_or_default();
 
-            let Ok(bss_paths) = interface.bsses().await else {
+            let bss_paths = unless_gone(interface.bsses().await.map_err(dbus_error))?;
+            let Some(bss_paths) = bss_paths else {
                 continue;
             };
             for path in bss_paths {
                 let connected = current_bss.as_ref() == Some(&path);
-                let Ok(bss) = self.bss_proxy(path.clone()).await else {
-                    continue;
+                let bss = self.bss_proxy(path.clone()).await?;
+                let read = async {
+                    Ok((
+                        bss.wpa().await?,
+                        bss.rsn().await?,
+                        bss.privacy().await?,
+                        bss.ssid().await?,
+                        bss.signal().await?,
+                    ))
                 };
-                let (Ok(wpa), Ok(rsn), Ok(privacy), Ok(ssid), Ok(signal)) = (
-                    bss.wpa().await,
-                    bss.rsn().await,
-                    bss.privacy().await,
-                    bss.ssid().await,
-                    bss.signal().await,
-                ) else {
+                let Some((wpa, rsn, privacy, ssid, signal)) =
+                    unless_gone(read.await.map_err(dbus_error))?
+                else {
                     continue;
                 };
                 let security = wpa_security(&wpa, &rsn, privacy);
@@ -433,6 +477,7 @@ impl WifiBackend for WpaSupplicantBackend {
         &self,
         _network: &WifiNetwork,
         _password: String,
+        _cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         Err(BackendError::Unavailable(
             "wpa_supplicant connection requests are not implemented yet".into(),
@@ -463,8 +508,15 @@ impl WifiBackend for WpaSupplicantBackend {
             return Err(no_saved_profile(network));
         };
 
-        interface.remove_network(path).await.map_err(dbus_error)?;
-        interface.save_config().await.map_err(dbus_error)
+        // On its own task, so that canceling cannot end it between the two calls. The
+        // profile would then be gone, but back when wpa_supplicant starts again.
+        let (backend, adapter) = (self.clone(), network.objects.adapter.clone());
+        let remove = async move {
+            let interface = backend.interface_proxy(adapter).await?;
+            interface.remove_network(path).await.map_err(dbus_error)?;
+            interface.save_config().await.map_err(dbus_error)
+        };
+        tokio::spawn(remove).await.map_err(generic_error)?
     }
 
     async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
@@ -578,7 +630,7 @@ fn key_management_security(name: &str) -> WifiSecurity {
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
-    BackendError::Operation(error.to_string())
+    call_error("wpa_supplicant", error)
 }
 
 fn scan_in_progress(error: &BackendError) -> bool {

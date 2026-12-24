@@ -12,6 +12,7 @@ mod networkd_backend;
 mod render;
 mod selection;
 mod status;
+mod unresponsive;
 mod wpa_supplicant_backend;
 
 use std::net::IpAddr;
@@ -22,7 +23,9 @@ use zbus::zvariant::OwnedObjectPath;
 
 use crate::{
     app::{App, BackendEvent},
-    backend::{NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity},
+    backend::{
+        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
+    },
     handle_terminal_event,
 };
 
@@ -39,7 +42,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         Self {
-            app: App::new(),
+            app: App::new(Bus::default()),
             runtime: Builder::new_current_thread().build().expect("test runtime"),
         }
     }
@@ -75,7 +78,7 @@ impl Harness {
     }
 
     fn networks(&mut self, networks: Vec<WifiNetwork>) {
-        self.apply(BackendEvent::WifiNetworksUpdated(networks));
+        list_networks(&mut self.app, networks);
     }
 
     fn interfaces(&mut self, interfaces: Vec<NetworkInterface>) {
@@ -89,6 +92,15 @@ impl Harness {
     fn selected_interface_row(&mut self) -> Option<usize> {
         self.app.interface_list_state().selected()
     }
+}
+
+/// A list that was read after the last action.
+pub(crate) fn list_networks(app: &mut App, networks: Vec<WifiNetwork>) {
+    let actions_seen = *app.actions_ended().borrow();
+    app.apply_backend_event(BackendEvent::WifiNetworksUpdated {
+        networks,
+        actions_seen,
+    });
 }
 
 /// The path of a made-up object. No test here sends it to a bus.

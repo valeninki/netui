@@ -7,7 +7,7 @@ use zbus::{Connection, fdo::PropertiesProxy, proxy, zvariant::OwnedObjectPath};
 
 use crate::app::BackendEvent;
 
-use super::{BackendError, NetworkInterface, NetworkdManager, OperationalState};
+use super::{BackendError, NetworkInterface, NetworkdManager, OperationalState, call_error};
 
 const NETWORKD_SERVICE: &str = "org.freedesktop.network1";
 const NETWORKD_MANAGER_PATH: &str = "/org/freedesktop/network1";
@@ -30,12 +30,6 @@ pub struct NetworkdDbus {
 }
 
 impl NetworkdDbus {
-    pub async fn connect_system() -> Result<Self, BackendError> {
-        let connection = Connection::system().await.map_err(dbus_error)?;
-        Ok(Self { connection })
-    }
-
-    #[cfg(test)]
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self { connection }
     }
@@ -56,12 +50,19 @@ impl NetworkdDbus {
                         }
                     }
                     Err(error) => {
+                        let unanswered = error.is_timeout();
                         if sender
                             .send(BackendEvent::Error(error.to_string()))
                             .await
                             .is_err()
                         {
                             return;
+                        }
+                        // It may only be slow. Waiting for a link to change could take the
+                        // whole refresh interval.
+                        if unanswered {
+                            tokio::time::sleep(RETRY_DELAY).await;
+                            continue;
                         }
                     }
                 }
@@ -194,7 +195,7 @@ fn parse_operational_state(state: &str) -> OperationalState {
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
-    BackendError::Operation(error.to_string())
+    call_error("systemd-networkd", error)
 }
 
 fn json_error(error: serde_json::Error) -> BackendError {

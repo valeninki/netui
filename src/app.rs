@@ -4,10 +4,17 @@
 use std::collections::HashMap;
 
 use ratatui::widgets::ListState;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, watch},
+    task::AbortHandle,
+};
+use zbus::zvariant::OwnedObjectPath;
 
 use crate::{
-    backend::{Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity},
+    backend::{
+        Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity,
+        bus::{Bus, Cancel, CancelHandle},
+    },
     text::sanitize,
 };
 
@@ -17,8 +24,16 @@ pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 pub enum BackendEvent {
     WifiScanStateChanged(bool),
     WifiTurnedOff,
-    WifiNetworksUpdated(Vec<WifiNetwork>),
+    WifiNetworksUpdated {
+        networks: Vec<WifiNetwork>,
+        /// How many actions had ended when the backend began to read the list. If another
+        /// has ended since, the list may show what was true before it, and is ignored. The
+        /// backend then reads it again.
+        actions_seen: u64,
+    },
     InterfacesUpdated(Vec<NetworkInterface>),
+    /// Every action sends exactly one, and nothing else that changes the status, also when
+    /// it is canceled.
     ActionCompleted(Result<String, String>),
     Log(String),
     Error(String),
@@ -147,6 +162,7 @@ enum Connection<'a> {
 pub struct App {
     wifi_networks: Vec<WifiNetwork>,
     interfaces: Vec<NetworkInterface>,
+    bus: Bus,
     backend_event_tx: mpsc::Sender<BackendEvent>,
     backend_event_rx: mpsc::Receiver<BackendEvent>,
     /// Kept while its row is missing, so that the selection never passes to another row
@@ -161,7 +177,11 @@ pub struct App {
     wifi_scanning: bool,
     show_ipv6: bool,
     is_busy: bool,
-    action_in_flight: bool,
+    running_action: Option<CancelHandle>,
+    actions_ended: watch::Sender<u64>,
+    /// The last connection or disconnection on each adapter. After its action has ended,
+    /// it may still be setting the DNS policy.
+    adapter_tasks: HashMap<OwnedObjectPath, AbortHandle>,
     input_mode: InputMode,
     input_buffer: String,
     edit_config: WifiConfig,
@@ -173,12 +193,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(bus: Bus) -> Self {
         let (backend_event_tx, backend_event_rx) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
 
         Self {
             wifi_networks: Vec::new(),
             interfaces: Vec::new(),
+            bus,
             backend_event_tx,
             backend_event_rx,
             selected_connection: None,
@@ -189,7 +210,9 @@ impl App {
             wifi_scanning: false,
             show_ipv6: false,
             is_busy: false,
-            action_in_flight: false,
+            running_action: None,
+            actions_ended: watch::Sender::new(0),
+            adapter_tasks: HashMap::new(),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             edit_config: WifiConfig::default(),
@@ -199,6 +222,14 @@ impl App {
             last_error: None,
             logs: Vec::new(),
         }
+    }
+
+    pub fn bus(&self) -> Bus {
+        self.bus.clone()
+    }
+
+    pub fn actions_ended(&self) -> watch::Receiver<u64> {
+        self.actions_ended.subscribe()
     }
 
     pub fn backend_event_sender(&self) -> mpsc::Sender<BackendEvent> {
@@ -223,7 +254,13 @@ impl App {
                 self.last_error = None;
                 self.status_message = "Wi-Fi turned off".into();
             }
-            BackendEvent::WifiNetworksUpdated(networks) => {
+            BackendEvent::WifiNetworksUpdated {
+                networks,
+                actions_seen,
+            } => {
+                if actions_seen != *self.actions_ended.borrow() {
+                    return;
+                }
                 self.wifi_networks = networks;
                 self.sort_wifi_networks();
                 self.select_first_rows();
@@ -234,7 +271,8 @@ impl App {
                 self.select_first_rows();
             }
             BackendEvent::ActionCompleted(result) => {
-                self.action_in_flight = false;
+                self.running_action = None;
+                self.actions_ended.send_modify(|ended| *ended += 1);
                 self.update_busy_state();
 
                 match result {
@@ -649,15 +687,42 @@ impl App {
         self.is_busy
     }
 
-    pub fn begin_backend_action(&mut self) -> bool {
+    /// `None` if something else is still running. Otherwise the caller has to send exactly
+    /// one [`BackendEvent::ActionCompleted`].
+    pub fn begin_backend_action(&mut self) -> Option<Cancel> {
         if self.is_busy {
             self.show_wait_message();
-            return false;
+            return None;
         }
 
-        self.action_in_flight = true;
+        let (handle, cancel) = Cancel::new();
+        self.running_action = Some(handle);
         self.update_busy_state();
-        true
+        Some(cancel)
+    }
+
+    pub fn action_is_running(&self) -> bool {
+        self.running_action.is_some()
+    }
+
+    /// Asks the running action to stop. It goes on until it reports back, because a new one
+    /// could otherwise be hit by what is left of it.
+    pub fn cancel_action(&mut self) {
+        if let Some(action) = &self.running_action
+            && !action.is_canceled()
+        {
+            action.cancel();
+            self.last_error = None;
+            self.status_message = "Canceling...".into();
+        }
+    }
+
+    /// Ends what is left of the previous connection or disconnection on `adapter`, so that
+    /// its DNS policy cannot replace the one that `task` sets.
+    pub fn replace_adapter_task(&mut self, adapter: OwnedObjectPath, task: AbortHandle) {
+        if let Some(previous) = self.adapter_tasks.insert(adapter, task) {
+            previous.abort();
+        }
     }
 
     pub fn show_wait_message(&mut self) {
@@ -683,7 +748,7 @@ impl App {
     }
 
     fn update_busy_state(&mut self) {
-        self.is_busy = self.wifi_scanning || self.action_in_flight;
+        self.is_busy = self.wifi_scanning || self.running_action.is_some();
     }
 
     fn sort_wifi_networks(&mut self) {
@@ -840,8 +905,8 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 mod tests {
     use super::{App, BackendEvent, ConfigField, ConfigTarget};
     use crate::{
-        backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiSecurity},
-        behavior_tests::{known, open},
+        backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiSecurity, bus::Bus},
+        behavior_tests::{known, list_networks, open},
     };
 
     #[test]
@@ -884,8 +949,8 @@ mod tests {
 
     #[test]
     fn unknown_wifi_profiles_open_with_dhcp_defaults() {
-        let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![open("guest", 80)]));
+        let mut app = App::new(Bus::default());
+        list_networks(&mut app, vec![open("guest", 80)]);
 
         assert_eq!(
             app.begin_config_edit(),
@@ -901,8 +966,8 @@ mod tests {
 
     #[test]
     fn profile_edits_are_stored_in_the_session() {
-        let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![known("saved", 80)]));
+        let mut app = App::new(Bus::default());
+        list_networks(&mut app, vec![known("saved", 80)]);
 
         app.begin_config_edit();
         app.toggle_edit_method();
@@ -924,7 +989,7 @@ mod tests {
 
     #[test]
     fn eduroam_defaults_to_dhcp_with_dot_disabled() {
-        let app = App::new();
+        let app = App::new(Bus::default());
         let config = app.wifi_config(&known("EDUROAM", 80));
 
         assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
@@ -933,8 +998,8 @@ mod tests {
 
     #[test]
     fn wifi_turning_off_preserves_wired_connections_without_an_error() {
-        let mut app = App::new();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(vec![open("guest", 80)]));
+        let mut app = App::new(Bus::default());
+        list_networks(&mut app, vec![open("guest", 80)]);
 
         app.apply_backend_event(BackendEvent::WifiTurnedOff);
 
@@ -947,7 +1012,7 @@ mod tests {
     fn every_log_entry_is_sanitized() {
         const HOSTILE: &str = "a\u{1b}]0;owned\u{7}\n\u{9b}2J\u{202e}b";
         const SHOWN: &str = "a�]0;owned���2J�b";
-        let mut app = App::new();
+        let mut app = App::new(Bus::default());
 
         app.apply_backend_event(BackendEvent::ActionCompleted(Ok(HOSTILE.into())));
         app.apply_backend_event(BackendEvent::ActionCompleted(Err(HOSTILE.into())));
@@ -960,7 +1025,7 @@ mod tests {
 
     #[test]
     fn toggling_ipv6_updates_the_status_message() {
-        let mut app = App::new();
+        let mut app = App::new(Bus::default());
 
         assert!(!app.show_ipv6());
         app.toggle_show_ipv6();

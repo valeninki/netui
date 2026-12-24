@@ -483,11 +483,31 @@ fn a_running_action_blocks_further_actions() {
 }
 
 #[test]
-fn b5_escape_during_an_action_quits_instead_of_canceling_it() {
+fn escape_cancels_a_running_action_and_quits_only_after_it() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
     harness.press(KeyCode::Enter);
 
+    for _ in 0..2 {
+        harness.press(KeyCode::Esc);
+        assert!(!harness.app.should_quit());
+        assert_eq!(harness.app.status_message(), "Canceling...");
+    }
+    // It has not ended yet, so nothing else can start.
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.status_message(), "Please wait...");
+    assert_eq!(harness.spawned(), 1);
+
+    harness.apply(BackendEvent::ActionCompleted(Ok("canceled".into())));
     harness.press(KeyCode::Esc);
+    assert!(harness.app.should_quit());
+}
+
+#[test]
+fn q_quits_during_an_action() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.press(KeyCode::Enter);
+
+    harness.press(KeyCode::Char('q'));
 
     assert!(harness.app.should_quit());
 }

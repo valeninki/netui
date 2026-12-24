@@ -18,7 +18,7 @@ use signal_hook::{
     low_level::emulate_default_handler,
 };
 
-pub type Tui = Terminal<CrosstermBackend<io::Stdout>>;
+type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
 /// Set from the attempt to enter the alternate screen until it is left.
 static SCREEN_ENTERED: AtomicBool = AtomicBool::new(false);
@@ -49,8 +49,8 @@ pub fn handle_panics_and_signals() -> io::Result<()> {
     }));
 
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-    // A thread of its own, not the event loop: startup does not read events, and reading
-    // a terminal that has hung up never returns.
+    // A thread of its own, not the event loop, because reading a terminal that has hung up
+    // never returns.
     thread::Builder::new()
         .name("signals".into())
         .spawn(move || {

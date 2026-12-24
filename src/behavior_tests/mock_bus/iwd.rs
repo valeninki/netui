@@ -11,8 +11,10 @@
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
+use tokio::sync::Notify;
 use zbus::{
     Connection, Message,
     message::Header,
@@ -131,6 +133,17 @@ struct Known {
     passphrase: &'static str,
 }
 
+/// How long the parts of a connection take that are not D-Bus.
+#[derive(Clone, Copy, Default)]
+pub struct Radio {
+    /// Leaving the previous network. iwd refuses `Disconnect` meanwhile.
+    pub leaving: Duration,
+    pub joining: Duration,
+    /// Spend `joining` on DHCP. When that is interrupted, iwd 3.12 forgets to answer
+    /// `Connect`: only `station_connect_cb` does it, and by then it has run already.
+    pub joining_is_dhcp: bool,
+}
+
 #[derive(Default)]
 struct State {
     stations: Vec<Station>,
@@ -143,6 +156,13 @@ struct State {
     calls: Vec<String>,
     /// Each passphrase an agent returned, with the network it was asked for.
     passphrases: Vec<(String, String)>,
+    /// Calls that iwd never answers: a method name, or a property name for `Get`.
+    silent: BTreeSet<&'static str>,
+    /// How long iwd takes to answer a call, after it has done what the call asks.
+    delays: HashMap<&'static str, Duration>,
+    radio: Radio,
+    /// Tells the `Connect` that is running that `Disconnect` was called.
+    interrupt: Arc<Notify>,
 }
 
 impl State {
@@ -325,6 +345,16 @@ fn iwd_error(name: &'static str, message: &str) -> Failure {
     Failure(name, message.into())
 }
 
+/// The name that `RunningIwd::silence` and `delay` know a call by.
+fn call_name(call: &Message) -> Result<String, Failure> {
+    let member = call.header().member().map(|m| m.to_string());
+    if member.as_deref() == Some("Get") {
+        let property: (String, String) = call.body().deserialize().map_err(|_| not_found())?;
+        return Ok(property.1);
+    }
+    Ok(member.unwrap_or_default())
+}
+
 #[derive(Clone)]
 pub struct MockIwd {
     state: Arc<Mutex<State>>,
@@ -356,6 +386,32 @@ impl RunningIwd {
         let state = self.mock.lock();
         let station = state.stations.iter().find(|s| s.index == index);
         station.expect("station").state
+    }
+
+    pub fn set_radio(&self, radio: Radio) {
+        self.mock.lock().radio = radio;
+    }
+
+    /// From now on, never answer calls to `name`.
+    pub fn silence(&self, name: &'static str) {
+        self.mock.lock().silent.insert(name);
+    }
+
+    /// From now on, answer calls to `name` only after `delay`.
+    pub fn delay(&self, name: &'static str, delay: Duration) {
+        self.mock.lock().delays.insert(name, delay);
+    }
+
+    /// Wait until iwd has received a call.
+    pub async fn received(&self, call: &str) {
+        let waiting = async {
+            while !self.calls().iter().any(|received| received == call) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(super::CALL_TIMEOUT, waiting)
+            .await
+            .unwrap_or_else(|_| panic!("no call {call:?} in {:?}", self.calls()));
     }
 
     /// A network goes out of range. iwd removes its object and keeps a saved profile.
@@ -451,10 +507,22 @@ impl MockIwd {
 
     async fn dispatch(self, connection: Connection, call: Message) -> zbus::Result<()> {
         let header = call.header();
+        // `handle` replies itself unless it fails.
         match self.handle(&connection, &header, &call).await {
             Ok(()) => Ok(()),
             Err(Failure(name, message)) => connection.reply_error(&header, name, &message).await,
         }
+    }
+
+    /// Sends a reply, late if the test asked for that.
+    async fn answer(
+        &self,
+        name: &str,
+        reply: impl Future<Output = zbus::Result<()>>,
+    ) -> Result<(), Failure> {
+        let delay = self.lock().delays.get(name).copied();
+        tokio::time::sleep(delay.unwrap_or_default()).await;
+        reply.await.map_err(|_| not_found())
     }
 
     /// Replies itself on success, and returns the error to send otherwise.
@@ -470,6 +538,12 @@ impl MockIwd {
             .map(|i| i.to_string())
             .unwrap_or_default();
         let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+        let name = call_name(call)?;
+        let silent = self.lock().silent.contains(name.as_str());
+        if silent {
+            self.lock().calls.push(format!("{name} {path}"));
+            return Ok(());
+        }
         let body = call.body();
         let no_arguments = body.signature().to_string().is_empty();
         let sent = |result: zbus::Result<()>| result.map_err(|_| not_found());
@@ -477,13 +551,13 @@ impl MockIwd {
         match (interface.as_str(), member.as_str()) {
             (INTROSPECTABLE, "Introspect") if no_arguments => {
                 let xml = self.lock().introspect(&path);
-                sent(connection.reply(header, &xml).await)
+                self.answer(&name, connection.reply(header, &xml)).await
             }
             (PROPERTIES, "Get") => {
                 let (interface, property): (String, String) =
                     body.deserialize().map_err(|_| not_found())?;
                 let value = self.get(&path, &interface, &property)?;
-                sent(connection.reply(header, &value).await)
+                self.answer(&name, connection.reply(header, &value)).await
             }
             (PROPERTIES, "GetAll") => {
                 let interface: String = body.deserialize().map_err(|_| not_found())?;
@@ -494,7 +568,8 @@ impl MockIwd {
                     }
                     state.properties(&path, &interface)
                 };
-                sent(connection.reply(header, &properties).await)
+                self.answer(&name, connection.reply(header, &properties))
+                    .await
             }
             _ if !self.lock().interfaces(&path).contains(&interface.as_str()) => Err(not_found()),
             (STATION, "GetOrderedNetworks") if no_arguments => {
@@ -503,23 +578,41 @@ impl MockIwd {
                     let station = state.stations.iter().find(|s| s.path() == path);
                     state.ordered_networks(station.ok_or_else(not_found)?)
                 };
-                sent(connection.reply(header, &(networks,)).await)
+                self.answer(&name, connection.reply(header, &(networks,)))
+                    .await
             }
             (STATION, "Scan") if no_arguments => self.scan(connection, header, &path).await,
             (STATION, "Disconnect") if no_arguments => {
                 self.lock().calls.push(format!("Disconnect {path}"));
+                let state = {
+                    let mut state = self.lock();
+                    let station = state.stations.iter_mut().find(|s| s.path() == path);
+                    let station = station.ok_or_else(not_found)?;
+                    let before = station.state;
+                    if before == "connecting" {
+                        station.state = "disconnected";
+                        state.interrupt.notify_one();
+                    }
+                    before
+                };
+                if state == "disconnecting" {
+                    return Err(iwd_error(
+                        "net.connman.iwd.InProgress",
+                        "Operation already in progress",
+                    ));
+                }
                 self.drop_connection(connection, &path)
                     .await
                     .map_err(|_| not_found())?;
-                sent(connection.reply(header, &()).await)
+                self.answer(&name, connection.reply(header, &())).await
             }
             (NETWORK, "Connect") if no_arguments => {
                 self.connect(connection, header, &path).await?;
-                sent(connection.reply(header, &()).await)
+                self.answer(&name, connection.reply(header, &())).await
             }
             (KNOWN_NETWORK, "Forget") if no_arguments => {
                 self.lock().calls.push(format!("Forget {path}"));
-                sent(connection.reply(header, &()).await)?;
+                self.answer(&name, connection.reply(header, &())).await?;
                 // iwd answers first; its file watch then removes the object.
                 sent(self.remove_known(connection, &path).await)
             }
@@ -546,7 +639,7 @@ impl MockIwd {
                         }
                     }
                 }
-                sent(connection.reply(header, &()).await)
+                self.answer(&name, connection.reply(header, &())).await
             }
             _ => Err(not_found()),
         }
@@ -598,7 +691,7 @@ impl MockIwd {
         let announce = async {
             connection.reply(header, &()).await?;
             changed(connection, path, STATION, "Scanning", true.into()).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
             for station in &mut self.lock().stations {
                 if station.path() == path {
                     station.scanning = false;
@@ -672,6 +765,7 @@ impl MockIwd {
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
+        self.use_radio(connection, station).await?;
         let finish = async {
             self.drop_connection(connection, station).await?;
             {
@@ -694,6 +788,42 @@ impl MockIwd {
             changed(connection, path, NETWORK, "Connected", true.into()).await
         };
         finish.await.map_err(|_| not_found())
+    }
+
+    /// The part of `Connect` that `Disconnect` can interrupt.
+    async fn use_radio(&self, connection: &Connection, station: &str) -> Result<(), Failure> {
+        let set_state = |value| {
+            let mut state = self.lock();
+            let found = state.stations.iter_mut().find(|s| s.path() == station);
+            found.map(|found| std::mem::replace(&mut found.state, value))
+        };
+        let (radio, interrupt) = {
+            let state = self.lock();
+            (state.radio, state.interrupt.clone())
+        };
+
+        if !radio.leaving.is_zero() {
+            self.drop_connection(connection, station)
+                .await
+                .map_err(|_| not_found())?;
+            set_state("disconnecting");
+            tokio::time::sleep(radio.leaving).await;
+            set_state("disconnected");
+        }
+        if radio.joining.is_zero() {
+            return Ok(());
+        }
+
+        set_state("connecting");
+        tokio::select! {
+            () = tokio::time::sleep(radio.joining) => Ok(()),
+            () = interrupt.notified() => {
+                if radio.joining_is_dhcp {
+                    std::future::pending::<()>().await;
+                }
+                Err(iwd_error("net.connman.iwd.Aborted", "Operation aborted"))
+            }
+        }
     }
 
     async fn request_passphrase(

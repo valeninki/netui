@@ -1,13 +1,16 @@
 //! `WpaSupplicantBackend` against the mock on a private bus: list and forget. Connecting
 //! and disconnecting are not implemented in netui.
 
+use super::list_networks;
 use super::mock_bus::{
     PrivateBus,
     wpa_supplicant::{Bss, MockWpaSupplicant, profile_path},
 };
 use crate::{
-    app::{App, BackendEvent, InputMode, SelectedNetworkAction},
-    backend::{WifiBackend, WifiNetwork, WifiSecurity, wpa_supplicant::WpaSupplicantBackend},
+    app::{App, InputMode, SelectedNetworkAction},
+    backend::{
+        WifiBackend, WifiNetwork, WifiSecurity, bus::Bus, wpa_supplicant::WpaSupplicantBackend,
+    },
 };
 
 type Interfaces = Vec<(Vec<Bss>, Vec<(&'static str, &'static str)>)>;
@@ -162,10 +165,10 @@ async fn a_confirmation_survives_a_refresh_only_while_its_profile_exists() {
     )])
     .await;
     let home = row(&backend, "home", WifiSecurity::WpaPersonal).await;
-    let mut app = App::new();
+    let mut app = App::new(Bus::default());
     let refresh = async |app: &mut App| {
         let rows = backend.get_networks().await.unwrap();
-        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(rows));
+        list_networks(app, rows);
     };
     refresh(&mut app).await;
 
