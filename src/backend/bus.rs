@@ -1,7 +1,11 @@
 //! The connection to the system bus, how long to wait for an answer on it, and how to stop
 //! waiting.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use tokio::sync::watch;
 use zbus::{Connection, connection::Builder};
@@ -21,6 +25,8 @@ pub struct Timeouts {
     pub authorize: Duration,
     /// Getting a service to give up what the user canceled.
     pub cancel: Duration,
+    /// How long a setting has to last before it counts as being in use.
+    pub settle: Duration,
 }
 
 impl Default for Timeouts {
@@ -30,6 +36,7 @@ impl Default for Timeouts {
             join: Duration::from_secs(90),
             authorize: Duration::from_secs(120),
             cancel: Duration::from_secs(5),
+            settle: Duration::from_secs(1),
         }
     }
 }
@@ -39,22 +46,31 @@ impl Default for Timeouts {
 pub struct Bus {
     /// `None` for the real system bus.
     address: Option<String>,
+    /// `None` for the real links.
+    links: Option<PathBuf>,
     pub timeouts: Timeouts,
 }
 
 impl Bus {
     #[cfg(test)]
-    pub(crate) fn at(address: &str, timeouts: Timeouts) -> Self {
+    pub(crate) fn at(address: &str, links: PathBuf, timeouts: Timeouts) -> Self {
         Self {
             address: Some(address.into()),
+            links: Some(links),
             timeouts,
         }
+    }
+
+    /// The directory with one entry per network link.
+    pub fn links(&self) -> &Path {
+        self.links.as_deref().unwrap_or(Path::new("/sys/class/net"))
     }
 
     /// Opens a connection of its own. A call on it fails after `call_timeout`.
     ///
     /// zbus applies that limit to method calls only. It does not cover the property cache
-    /// of a proxy, so build every proxy that reads properties without one.
+    /// of a proxy, so build every proxy that reads properties without one. It does not cover
+    /// calls with flags such as `no_autostart` either, so put those in [`within`].
     pub async fn connect(&self, call_timeout: Duration) -> Result<Connection, BackendError> {
         let connect = async {
             match &self.address {

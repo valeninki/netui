@@ -21,9 +21,13 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
     default_service = "org.freedesktop.network1",
     default_path = "/org/freedesktop/network1"
 )]
-trait Network1Manager {
+pub(super) trait Network1Manager {
     fn list_links(&self) -> zbus::Result<Vec<(i32, String, OwnedObjectPath)>>;
     fn describe_link(&self, ifindex: i32) -> zbus::Result<String>;
+    /// Needs the polkit action `org.freedesktop.network1.set-dns-over-tls`. An empty `mode`
+    /// goes back to that of the `.network` file, or else to the global one.
+    #[zbus(name = "SetLinkDNSOverTLS", no_autostart, allow_interactive_auth)]
+    fn set_link_dns_over_tls(&self, ifindex: i32, mode: &str) -> zbus::Result<()>;
 }
 
 #[derive(Clone)]

@@ -226,6 +226,10 @@ pub enum BackendError {
     Operation(String),
     #[error("timed out: {0}")]
     Timeout(String),
+    #[error("{0}")]
+    NotAuthorized(&'static str),
+    #[error("systemd-resolved uses the mode \"{in_use}\" instead")]
+    OtherDnsOverTlsMode { in_use: String },
     #[error("canceled")]
     Canceled,
     #[error("{service} did not confirm that it stopped, so it may still connect")]

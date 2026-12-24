@@ -236,11 +236,21 @@ async fn a_passphrase_never_reaches_the_log() {
         .unwrap()
         .expect("a running backend");
     super::list_networks(&mut app, backend.get_networks().await.unwrap());
+    // Strict DNS-over-TLS, so that there is a DNS entry as well.
+    for code in [
+        KeyCode::Char('e'),
+        KeyCode::Up,
+        KeyCode::Left,
+        KeyCode::Enter,
+    ] {
+        let key = crossterm::event::KeyEvent::from(code);
+        handle_terminal_event(&mut app, crossterm::event::Event::Key(key));
+    }
 
     join(&mut app, "wrong battery").await;
     assert!(app.status_is_error());
     join(&mut app, "correct horse").await;
-    assert_eq!(app.status_message(), "Connected to home");
+    assert_eq!(app.status_message(), "DoT pending. Connected to home");
     // The DNS policy is set after the action has ended.
     while !app.logs().any(|entry| entry.starts_with("[DNS]")) {
         let event = app.recv_backend_event().await.expect("event");

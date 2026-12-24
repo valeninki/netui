@@ -41,6 +41,7 @@ const SHORT: Timeouts = Timeouts {
     join: Duration::from_secs(5),
     authorize: Duration::from_millis(500),
     cancel: Duration::from_millis(1500),
+    settle: Duration::from_millis(100),
 };
 
 fn millis(millis: u64) -> Duration {

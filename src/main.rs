@@ -13,8 +13,7 @@ use backend::{
     bus::Bus,
     detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
     networkd::NetworkdDbus,
-    resolved::{DnsPolicyUpdate, set_link_dns_over_tls},
-    wifi_interface_name,
+    resolved::{ChangedAdapters, set_dns_over_tls},
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -426,22 +425,26 @@ fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
         return;
     };
     let (bus, sender) = (app.bus(), app.backend_event_sender());
-    let config = app.wifi_config(&network);
+    let changed = app.changed_adapters();
+    let chosen = app.wifi_config(&network).dns_over_tls;
     let adapter = network.objects.adapter.clone();
 
     let task = tokio::spawn(async move {
         let result = initiate_connection(&bus, &network, password, &mut cancel).await;
         let connected = result.is_ok();
+        let outcome = format!("Connected to {}", network.ssid);
+        let mode = changed.mode_to_set(&network.objects.adapter, chosen);
         let result = match result {
-            Ok(()) => Ok(format!("Connected to {}", network.ssid)),
+            Ok(()) if mode.is_some() => Ok(dns_pending_message(&outcome)),
+            Ok(()) => Ok(outcome.clone()),
             Err(BackendError::Canceled) => Ok(format!("Connection to {} canceled", network.ssid)),
             Err(error) => Err(error.to_string()),
         };
         let _ = sender
             .send(app::BackendEvent::ActionCompleted(result))
             .await;
-        if connected {
-            apply_dns_policy_for_connection(&bus, sender, network, config).await;
+        if connected && let Some(mode) = mode {
+            set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await;
         }
     });
     app.replace_adapter_task(adapter, task.abort_handle());
@@ -452,13 +455,23 @@ fn start_disconnection(app: &mut App, network: WifiNetwork) {
         return;
     };
     let (bus, sender) = (app.bus(), app.backend_event_sender());
+    let changed = app.changed_adapters();
     let adapter = network.objects.adapter.clone();
 
     let task = tokio::spawn(async move {
         let result = disconnect_network(&bus, &network, &mut cancel).await;
         let disconnected = result.is_ok();
+        let outcome = format!("Disconnected from {}", network.ssid);
+        // iwd may join another network by itself, and that one should not go without DoT
+        // only because eduroam has to.
+        let mode = if network.ssid.eq_ignore_ascii_case("eduroam") {
+            changed.mode_to_set(&network.objects.adapter, DnsOverTlsMode::Default)
+        } else {
+            None
+        };
         let result = match result {
-            Ok(()) => Ok(format!("Disconnected from {}", network.ssid)),
+            Ok(()) if mode.is_some() => Ok(dns_pending_message(&outcome)),
+            Ok(()) => Ok(outcome.clone()),
             Err(BackendError::Canceled) => Ok(format!(
                 "Stopped waiting, {} may still disconnect",
                 network.ssid
@@ -468,72 +481,43 @@ fn start_disconnection(app: &mut App, network: WifiNetwork) {
         let _ = sender
             .send(app::BackendEvent::ActionCompleted(result))
             .await;
-        if disconnected && network.ssid.eq_ignore_ascii_case("eduroam") {
-            restore_dns_policy(&bus, sender, network).await;
+        if disconnected && let Some(mode) = mode {
+            set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await;
         }
     });
     app.replace_adapter_task(adapter, task.abort_handle());
 }
 
-async fn apply_dns_policy_for_connection(
-    bus: &Bus,
-    sender: mpsc::Sender<app::BackendEvent>,
-    network: WifiNetwork,
-    config: backend::WifiConfig,
-) {
-    let policy = config.dns_over_tls;
-    let message = match set_dns_policy(bus, &network, policy).await {
-        Ok((_, DnsPolicyUpdate::SkippedUnavailable)) => {
-            "[DNS] systemd-resolved unavailable; skipped DoT policy".into()
-        }
-        Ok((_, DnsPolicyUpdate::Applied))
-            if policy == DnsOverTlsMode::Off && network.ssid.eq_ignore_ascii_case("eduroam") =>
-        {
-            "[DNS] Disabled DoT for eduroam".into()
-        }
-        Ok((interface, DnsPolicyUpdate::Applied)) => format!(
-            "[DNS] Applied {} DoT policy for {interface}",
-            dot_mode_label(policy)
-        ),
-        Err(error) => dns_error_message(error),
-    };
-    let _ = sender.send(app::BackendEvent::Log(message)).await;
+/// The status while the mode is being set. It begins with what is missing, because narrow
+/// footers cut off the rest, and "Connected" alone would hide it.
+fn dns_pending_message(outcome: &str) -> String {
+    format!("DoT pending. {outcome}")
 }
 
-/// Sets the policy on the adapter that `network` belongs to, and returns its name.
+/// Sets `mode` on the adapter of `network`, after an action that ended with `outcome`.
 async fn set_dns_policy(
     bus: &Bus,
+    changed: &ChangedAdapters,
+    sender: &mpsc::Sender<app::BackendEvent>,
     network: &WifiNetwork,
-    policy: DnsOverTlsMode,
-) -> Result<(String, DnsPolicyUpdate), backend::BackendError> {
-    let interface = wifi_interface_name(bus, network).await?;
-    let update = set_link_dns_over_tls(bus, &interface, policy).await?;
-    Ok((interface, update))
-}
-
-async fn restore_dns_policy(
-    bus: &Bus,
-    sender: mpsc::Sender<app::BackendEvent>,
-    network: WifiNetwork,
+    mode: DnsOverTlsMode,
+    outcome: &str,
 ) {
-    let message = match set_dns_policy(bus, &network, DnsOverTlsMode::Default).await {
-        Ok((interface, DnsPolicyUpdate::Applied)) => {
-            format!("[DNS] Restored DoT for {interface}")
-        }
-        Ok((_, DnsPolicyUpdate::SkippedUnavailable)) => {
-            "[DNS] systemd-resolved unavailable; skipped DoT restore".into()
-        }
-        Err(error) => dns_error_message(error),
+    let change = match mode {
+        DnsOverTlsMode::Default => "reset to default",
+        DnsOverTlsMode::Off => "turned off",
+        DnsOverTlsMode::Strict => "set to strict",
     };
-    let _ = sender.send(app::BackendEvent::Log(message)).await;
-}
-
-fn dns_error_message(error: backend::BackendError) -> String {
-    if error.is_service_unavailable() {
-        "[DNS] Service unavailable, skipped DoT toggle".into()
-    } else {
-        format!("[DNS] DoT policy could not be applied: {error}")
-    }
+    let result = match set_dns_over_tls(bus, changed, network, mode).await {
+        Ok(interface) => Ok(format!("{outcome}, DoT {change} on {interface}")),
+        // It can still happen, if polkit is still asking.
+        Err(error) if error.is_timeout() => Err(format!("DoT not confirmed: {error}. {outcome}")),
+        Err(error) => Err(format!("DoT not {change}: {error}. {outcome}")),
+    };
+    let pending = dns_pending_message(outcome);
+    let _ = sender
+        .send(app::BackendEvent::DnsOverTlsSet { pending, result })
+        .await;
 }
 
 fn start_forgetting(app: &mut App, network: WifiNetwork) {
@@ -1302,10 +1286,7 @@ fn operational_state_label(state: OperationalState) -> &'static str {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{
-        NORMAL_KEY_HINTS, dns_error_message, key_hint_line, should_render_address, truncate_line,
-    };
-    use crate::backend::BackendError;
+    use super::{NORMAL_KEY_HINTS, key_hint_line, should_render_address, truncate_line};
 
     #[test]
     fn truncates_and_sanitizes_footer_lines() {
@@ -1315,16 +1296,6 @@ mod tests {
         assert_eq!(truncate_line("\x1b[31mred\x1b[0m", 20), "�[31mred�[0m");
         assert_eq!(truncate_line("wide 界界", 7), "wide 界");
         assert_eq!(truncate_line("status", 0), "");
-    }
-
-    #[test]
-    fn unavailable_resolver_is_a_concise_warning() {
-        assert_eq!(
-            dns_error_message(BackendError::ServiceUnavailable {
-                service: "org.freedesktop.resolve1".into()
-            }),
-            "[DNS] Service unavailable, skipped DoT toggle"
-        );
     }
 
     #[test]

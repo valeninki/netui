@@ -5,6 +5,7 @@
 
 mod config;
 mod confirm;
+mod dns_over_tls;
 mod iwd_backend;
 mod keys;
 mod log_view;

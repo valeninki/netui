@@ -1,12 +1,13 @@
-//! A private `dbus-daemon` with mock iwd and networkd services on it.
+//! A private `dbus-daemon` with mock network services on it.
 //!
 //! Nothing here opens the system or session bus. Every connection is built from the
-//! address that the private daemon prints.
+//! address that the private daemon prints, and links are looked up in a directory of its own.
 //!
 //! The iwd and networkd mocks answer raw messages. zbus's own object server cannot stand in for iwd:
 //! it describes a whole subtree when introspected, while iwd lists only the immediate
 //! children, and netui finds iwd's objects by reading that XML.
 
+pub mod dns;
 pub mod iwd;
 pub mod networkd;
 pub mod wpa_supplicant;
@@ -39,6 +40,13 @@ pub struct PrivateBus {
 impl PrivateBus {
     pub fn start() -> Self {
         let directory = new_directory();
+
+        // The adapters of the mock iwd's stations. They must not be found in /sys.
+        for ifindex in [3, 4] {
+            let link = directory.join(format!("net/wlan{ifindex}"));
+            std::fs::create_dir_all(&link).expect("link directory");
+            std::fs::write(link.join("ifindex"), format!("{ifindex}\n")).expect("ifindex");
+        }
 
         // No <servicedir>, so the daemon can never start a real service.
         let config = directory.join("bus.conf");
@@ -95,7 +103,7 @@ impl PrivateBus {
 
     /// How netui itself reaches this bus.
     pub fn bus(&self, timeouts: Timeouts) -> Bus {
-        Bus::at(&self.address, timeouts)
+        Bus::at(&self.address, self.directory.join("net"), timeouts)
     }
 
     /// Own `name` without ever answering a call.
@@ -154,7 +162,7 @@ impl SilentBus {
 
     pub fn bus(&self, timeouts: Timeouts) -> Bus {
         let address = format!("unix:path={}", self.directory.join("bus").display());
-        Bus::at(&address, timeouts)
+        Bus::at(&address, self.directory.join("net"), timeouts)
     }
 
     /// The bus works from now on: its address leads to `other`.

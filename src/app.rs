@@ -14,6 +14,7 @@ use crate::{
     backend::{
         Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity,
         bus::{Bus, Cancel, CancelHandle},
+        resolved::ChangedAdapters,
     },
     text::sanitize,
 };
@@ -64,8 +65,15 @@ pub enum BackendEvent {
     },
     InterfacesUpdated(Vec<NetworkInterface>),
     /// Every action sends exactly one, and nothing else that changes the status, also when
-    /// it is canceled.
+    /// it is canceled. The exception is [`BackendEvent::DnsOverTlsSet`].
     ActionCompleted(Result<String, String>),
+    /// How setting the DNS-over-TLS mode after an action has ended.
+    DnsOverTlsSet {
+        /// The status that the action completed with. A success only replaces this one. A
+        /// failure is always shown.
+        pending: String,
+        result: Result<String, String>,
+    },
     Log(String),
     /// Repeated for as long as it keeps failing.
     Failed {
@@ -224,6 +232,7 @@ pub struct App {
     /// The last connection or disconnection on each adapter. After its action has ended,
     /// it may still be setting the DNS policy.
     adapter_tasks: HashMap<OwnedObjectPath, AbortHandle>,
+    changed_adapters: ChangedAdapters,
     input_mode: InputMode,
     input_buffer: String,
     edit_config: WifiConfig,
@@ -262,6 +271,7 @@ impl App {
             running_action: None,
             actions_ended: watch::Sender::new(0),
             adapter_tasks: HashMap::new(),
+            changed_adapters: ChangedAdapters::default(),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             edit_config: WifiConfig::default(),
@@ -278,6 +288,10 @@ impl App {
 
     pub fn bus(&self) -> Bus {
         self.bus.clone()
+    }
+
+    pub fn changed_adapters(&self) -> ChangedAdapters {
+        self.changed_adapters.clone()
     }
 
     pub fn actions_ended(&self) -> watch::Receiver<u64> {
@@ -354,6 +368,22 @@ impl App {
                     }
                 }
             }
+            BackendEvent::DnsOverTlsSet { pending, result } => match result {
+                Ok(status) => {
+                    self.add_log(format!("[DNS] {status}"));
+                    if self
+                        .notice
+                        .as_ref()
+                        .is_some_and(|notice| notice.text == pending)
+                    {
+                        self.notify(status);
+                    }
+                }
+                Err(error) => {
+                    self.add_log(format!("[DNS] Error: {error}"));
+                    self.notify_error(error);
+                }
+            },
             BackendEvent::Log(message) => self.add_log(message),
             BackendEvent::Failed { source, error } => self.fail(source, error),
             BackendEvent::Recovered(source) => self.recover(source),
@@ -862,8 +892,12 @@ impl App {
     /// Ends what is left of the previous connection or disconnection on `adapter`, so that
     /// its DNS policy cannot replace the one that `task` sets.
     pub fn replace_adapter_task(&mut self, adapter: OwnedObjectPath, task: AbortHandle) {
-        if let Some(previous) = self.adapter_tasks.insert(adapter, task) {
+        // Its action has ended, or `task` could not have started. What is left is the policy.
+        if let Some(previous) = self.adapter_tasks.insert(adapter, task)
+            && !previous.is_finished()
+        {
             previous.abort();
+            self.add_log("[DNS] Stopped waiting for DoT because of a new action".into());
         }
     }
 

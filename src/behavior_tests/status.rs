@@ -5,8 +5,7 @@ use crossterm::event::KeyCode;
 use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
     app::{BackendEvent, SelectedNetworkAction, Source},
-    backend::{BackendError, Ipv4Method},
-    dns_error_message,
+    backend::Ipv4Method,
 };
 
 fn status(harness: &Harness) -> (&str, bool) {
@@ -249,19 +248,6 @@ fn the_log_drops_its_oldest_entries() {
     let logs = logs(&harness);
     assert_eq!(logs.len(), 200);
     assert_eq!((logs[0], logs[199]), ("50", "249"));
-}
-
-#[test]
-fn a_dns_error_keeps_its_reason() {
-    let message = dns_error_message(BackendError::Operation(
-        "org.freedesktop.resolve1.LinkBusy: Link eth0 is managed".into(),
-    ));
-
-    assert_eq!(
-        message,
-        "[DNS] DoT policy could not be applied: backend operation failed: \
-         org.freedesktop.resolve1.LinkBusy: Link eth0 is managed"
-    );
 }
 
 #[test]
