@@ -35,6 +35,11 @@ impl NetworkdDbus {
         Ok(Self { connection })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_connection(connection: Connection) -> Self {
+        Self { connection }
+    }
+
     pub fn spawn_listener(&self, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
         let manager = self.clone();
 

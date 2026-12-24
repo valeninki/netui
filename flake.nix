@@ -59,6 +59,8 @@
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
           netui = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
+            # The tests start a private dbus-daemon.
+            nativeCheckInputs = [ pkgs.dbus ];
           });
         in
         {

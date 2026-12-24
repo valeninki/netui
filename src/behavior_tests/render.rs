@@ -116,8 +116,8 @@ fn snapshot_of_empty_panes() {
 }
 
 #[test]
-fn snapshot_with_the_wifi_pane_active() {
-    // Not in AUDIT.md: the footer still says it is waiting although both lists arrived.
+fn b16_snapshot_with_the_wifi_pane_active() {
+    // The footer still says it is waiting although both lists arrived.
     let mut harness = populated();
 
     assert_eq!(

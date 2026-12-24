@@ -60,10 +60,10 @@ fn navigation_wraps_in_both_directions() {
     assert_eq!(harness.selected_wifi_row(), Some(0));
 }
 
-// Not in AUDIT.md: interface updates never select a row in the left pane, so with no
+// Interface updates never select a row in the left pane, so with no
 // Wi-Fi backend `e` does nothing there until an arrow key is pressed.
 #[test]
-fn ethernet_rows_alone_start_with_nothing_selected() {
+fn b15_ethernet_rows_alone_start_with_nothing_selected() {
     let mut harness = Harness::new();
     harness.interfaces(vec![ethernet("eth0")]);
 

@@ -4,7 +4,10 @@
 //! the audit calls a bug. The commit that fixes the finding must change that test.
 
 mod config;
+mod iwd_backend;
 mod keys;
+mod mock_bus;
+mod networkd_backend;
 mod render;
 mod selection;
 mod status;
