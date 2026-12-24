@@ -61,6 +61,9 @@ pub struct Setup {
     pub global_server: Option<i32>,
     /// `None` if resolved is too old to know delegates.
     pub delegates: Option<usize>,
+    /// The indexes with the domain `~.`: 0 for `resolved.conf`, or those of links.
+    pub every_name: &'static [i32],
+    pub delegates_claim_every_name: bool,
     /// The mode of `wlan4`, if that has a DNS server.
     pub other_link: Option<&'static str>,
     pub resolv_conf: &'static str,
@@ -81,6 +84,8 @@ impl Default for Setup {
             global_mode: "opportunistic",
             global_server: None,
             delegates: Some(0),
+            every_name: &[],
+            delegates_claim_every_name: false,
             other_link: None,
             resolv_conf: "stub",
         }
@@ -256,6 +261,18 @@ fn property(state: &State, path: &str, interface: &str, name: &str) -> Value<'st
         ("/org/freedesktop/resolve1", Some("Manager"), "DNSOverTLS") => setup.global_mode.into(),
         ("/org/freedesktop/resolve1", Some("Manager"), "ResolvConfMode") => {
             setup.resolv_conf.into()
+        }
+        ("/org/freedesktop/resolve1", Some("Manager"), "Domains") => {
+            // Only `.` covers every name.
+            let mut domains = vec![(0, "corp.example".to_owned(), true)];
+            let claimed = setup.every_name.iter();
+            domains.extend(claimed.map(|ifindex| (*ifindex, ".".to_owned(), true)));
+            domains.into()
+        }
+        (_, Some("DnsDelegate"), "Domains") => {
+            let claims = setup.delegates_claim_every_name;
+            let domain = if claims { "." } else { "corp.example" };
+            vec![(domain.to_owned(), true)].into()
         }
         ("/org/freedesktop/resolve1", Some("Manager"), "DNS") => {
             let mut servers = Vec::from_iter(setup.global_server);

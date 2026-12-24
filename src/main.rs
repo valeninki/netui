@@ -13,7 +13,7 @@ use backend::{
     bus::Bus,
     detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
     networkd::NetworkdDbus,
-    resolved::{ChangedAdapters, set_dns_over_tls},
+    resolved::{ChangedAdapters, find_bypass, set_dns_over_tls},
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -426,7 +426,11 @@ fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
     };
     let (bus, sender) = (app.bus(), app.backend_event_sender());
     let changed = app.changed_adapters();
-    let chosen = app.wifi_config(&network).dns_over_tls;
+    let config = app.wifi_config(&network);
+    let chosen = config.dns_over_tls;
+    let has_dns_servers = config
+        .dns_server_list()
+        .is_ok_and(|servers| !servers.is_empty());
     let adapter = network.objects.adapter.clone();
 
     let task = tokio::spawn(async move {
@@ -443,9 +447,32 @@ fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
         let _ = sender
             .send(app::BackendEvent::ActionCompleted(result))
             .await;
-        if connected && let Some(mode) = mode {
-            set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await;
+        if !connected {
+            return;
         }
+        if let Some(mode) = mode
+            && !set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await
+        {
+            return;
+        }
+        let what = match (mode, has_dns_servers) {
+            // Checked while it is set, or it is not said to be set.
+            (Some(DnsOverTlsMode::Strict), _) => return,
+            (Some(DnsOverTlsMode::Off), false) => "DoT mode",
+            (Some(DnsOverTlsMode::Off), true) => "DNS servers and DoT mode",
+            (_, true) => "DNS servers",
+            (_, false) => return,
+        };
+        let warning = match find_bypass(&bus, &network).await {
+            Ok((interface, Some(reason))) => app::BackendEvent::DnsWarning(format!(
+                "No effect: {what} of {interface}. {reason}. {outcome}"
+            )),
+            Ok((_, None)) => return,
+            Err(error) => {
+                app::BackendEvent::Log(format!("[DNS] Could not check where lookups go: {error}"))
+            }
+        };
+        let _ = sender.send(warning).await;
     });
     app.replace_adapter_task(adapter, task.abort_handle());
 }
@@ -495,6 +522,7 @@ fn dns_pending_message(outcome: &str) -> String {
 }
 
 /// Sets `mode` on the adapter of `network`, after an action that ended with `outcome`.
+/// Returns whether that worked.
 async fn set_dns_policy(
     bus: &Bus,
     changed: &ChangedAdapters,
@@ -502,7 +530,7 @@ async fn set_dns_policy(
     network: &WifiNetwork,
     mode: DnsOverTlsMode,
     outcome: &str,
-) {
+) -> bool {
     let change = match mode {
         DnsOverTlsMode::Default => "reset to default",
         DnsOverTlsMode::Off => "turned off",
@@ -516,9 +544,11 @@ async fn set_dns_policy(
         Err(error) => Err(format!("DoT not {change}: {error}. {outcome}")),
     };
     let pending = dns_pending_message(outcome);
+    let is_set = result.is_ok();
     let _ = sender
         .send(app::BackendEvent::DnsOverTlsSet { pending, result })
         .await;
+    is_set
 }
 
 fn start_forgetting(app: &mut App, network: WifiNetwork) {

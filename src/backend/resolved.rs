@@ -14,6 +14,8 @@
 //!   `ResetServerFeatures` makes it forget that. If the mode is set through resolved, it does
 //!   so by itself.
 //! - The mode of a link covers only the DNS servers of that link, and lookups can go to others.
+//!   With the domain `~.` elsewhere, as for a VPN, the ordinary ones all do. The DNS servers
+//!   and the mode of the link are then without effect.
 //!
 //! See `src/resolve/resolved-dns-server.c` and `dns_scope_good_domain` in systemd.
 
@@ -44,6 +46,9 @@ const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuth
 
 /// The mode of a link that uses plain DNS only.
 const OFF: &str = "no";
+
+/// The domain that every name is in. `~.` in the configuration.
+const EVERY_NAME: &str = ".";
 
 /// How often to look whether resolved has taken over the mode from networkd.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -76,6 +81,19 @@ trait ResolvedManager {
     /// Where `/etc/resolv.conf` leads.
     #[zbus(property)]
     fn resolv_conf_mode(&self) -> zbus::Result<String>;
+    /// The search and routing domains of `resolved.conf`, with the index 0, and of every
+    /// link, but not those of delegates.
+    #[zbus(property)]
+    fn domains(&self) -> zbus::Result<Vec<(i32, String, bool)>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.resolve1.DnsDelegate",
+    default_service = "org.freedesktop.resolve1"
+)]
+trait ResolvedDelegate {
+    #[zbus(property)]
+    fn domains(&self) -> zbus::Result<Vec<(String, bool)>>;
 }
 
 #[proxy(
@@ -119,7 +137,7 @@ impl ChangedAdapters {
 /// name.
 ///
 /// `Ok` for [`DnsOverTlsMode::Strict`] means that every lookup resolved sends to a DNS server
-/// is encrypted. If the mode was accepted, but netui cannot tell that much, the error is
+/// is encrypted, and that ordinary ones go to this link. If the mode was accepted, but netui cannot tell that much, the error is
 /// [`BackendError::is_unconfirmed`]. For `Off`, `Ok` means that resolved uses the mode, and for
 /// a reset, that it was accepted: there is no telling which mode should be in use after that.
 pub async fn set_dns_over_tls(
@@ -129,12 +147,7 @@ pub async fn set_dns_over_tls(
     mode: DnsOverTlsMode,
 ) -> Result<String, BackendError> {
     let adapter = &network.objects.adapter;
-    let interface = wifi_interface_name(bus, network).await?;
-    let link = DnsLink {
-        ifindex: ifindex(bus, &interface).await?,
-        connection: bus.connect(bus.timeouts.call).await?,
-        timeouts: bus.timeouts,
-    };
+    let (link, interface) = DnsLink::of(bus, network).await?;
 
     let previous = link.mode_in_use().await?;
 
@@ -182,6 +195,21 @@ pub async fn set_dns_over_tls(
     Ok(interface)
 }
 
+/// Why no ordinary lookup goes to the DNS servers of the adapter that `network` belongs to,
+/// so that they and its mode are without effect. `None` if some do. Also returns the
+/// adapter's kernel name. Changes nothing.
+pub async fn find_bypass(
+    bus: &Bus,
+    network: &WifiNetwork,
+) -> Result<(String, Option<String>), BackendError> {
+    let (link, interface) = DnsLink::of(bus, network).await?;
+    // DHCP comes after joining, and can bring domains for this link. If it brings no DNS
+    // server, what others claim still counts.
+    link.wait_for_servers().await?;
+    let lookups = within(RESOLVED, bus.timeouts.call, link.lookups(bus)).await?;
+    Ok((interface, lookups.bypass()))
+}
+
 async fn ifindex(bus: &Bus, interface: &str) -> Result<i32, BackendError> {
     let failed = |error: &dyn std::fmt::Display| {
         BackendError::Operation(format!("no interface index for {interface}: {error}"))
@@ -218,6 +246,42 @@ enum LinkManager {
     Nobody,
 }
 
+/// DNS servers that resolved could ask.
+struct Servers {
+    whose: String,
+    /// The DoT mode that covers them.
+    mode: String,
+    /// Whether they have the domain [`EVERY_NAME`].
+    claims_every_name: bool,
+}
+
+/// Where resolved can send lookups.
+struct Lookups {
+    /// Those of the link that is being set as well.
+    servers: Vec<Servers>,
+    link_claims_every_name: bool,
+}
+
+impl Lookups {
+    /// Why no ordinary lookup goes to the link, if that is so.
+    ///
+    /// resolved asks the servers whose domain matches a name best. Those without a matching
+    /// one are only asked if there are no such servers.
+    fn bypass(&self) -> Option<String> {
+        if self.link_claims_every_name {
+            return None;
+        }
+        let others: Vec<&str> = self
+            .servers
+            .iter()
+            .filter(|servers| servers.claims_every_name)
+            .map(|servers| servers.whose.as_str())
+            .collect();
+        (!others.is_empty())
+            .then(|| format!("Domains=~. sends all lookups to {}", others.join(" and ")))
+    }
+}
+
 struct DnsLink {
     connection: Connection,
     ifindex: i32,
@@ -225,6 +289,17 @@ struct DnsLink {
 }
 
 impl DnsLink {
+    /// The link of the adapter that `network` belongs to, and its kernel name.
+    async fn of(bus: &Bus, network: &WifiNetwork) -> Result<(Self, String), BackendError> {
+        let interface = wifi_interface_name(bus, network).await?;
+        let link = Self {
+            ifindex: ifindex(bus, &interface).await?,
+            connection: bus.connect(bus.timeouts.call).await?,
+            timeouts: bus.timeouts,
+        };
+        Ok((link, interface))
+    }
+
     async fn set(&self, mode: DnsOverTlsMode) -> Result<LinkManager, BackendError> {
         let mode = mode.resolved_mode();
         let resolved = self.resolved().await?;
@@ -330,7 +405,8 @@ impl DnsLink {
         self.reprobe_servers().await
     }
 
-    /// Fails unless every DNS server that resolved could ask is asked over TLS only.
+    /// Fails unless ordinary lookups go to this link, and every DNS server that resolved
+    /// could ask is asked over TLS only.
     ///
     /// Which one it asks depends on the name, and it can be several at once. So a server with a
     /// weaker mode counts, even if it is only used for some names.
@@ -373,46 +449,104 @@ impl DnsLink {
             )));
         }
 
-        let require_strict = |whose: &str, mode: String| {
-            if mode == DnsOverTlsMode::Strict.resolved_mode() {
-                return Ok(());
+        let lookups = self.lookups(bus).await?;
+        if let Some(reason) = lookups.bypass() {
+            return Err(BackendError::UnconfirmedDnsOverTls(reason));
+        }
+        for Servers { whose, mode, .. } in lookups.servers {
+            if mode != DnsOverTlsMode::Strict.resolved_mode() {
+                return Err(BackendError::UnconfirmedDnsOverTls(format!(
+                    "lookups can use {whose}, with the mode {mode:?}"
+                )));
             }
-            Err(BackendError::UnconfirmedDnsOverTls(format!(
-                "lookups can use {whose}, with the mode {mode:?}"
-            )))
+        }
+        Ok(())
+    }
+
+    async fn lookups(&self, bus: &Bus) -> Result<Lookups, BackendError> {
+        let resolved = self.resolved().await?;
+        let domains = resolved.domains().await.map_err(unreadable)?;
+        let claims_every_name = |ifindex: i32| {
+            domains
+                .iter()
+                .any(|(owner, domain, _)| *owner == ifindex && domain == EVERY_NAME)
         };
+
+        let mut servers = Vec::new();
         let mut on_links = 0;
         for (ifindex, name) in existing_links(bus).await? {
             // resolved does not know a link that is just appearing or vanishing.
             let Some(link) = self.link(ifindex).await? else {
                 continue;
             };
-            let servers = link.dns().await.map_err(unreadable)?.len();
-            if servers > 0 {
-                let mode = link.dns_over_tls().await.map_err(unreadable)?;
-                require_strict(&format!("the DNS servers of {name}"), mode)?;
+            let count = link.dns().await.map_err(unreadable)?.len();
+            if count > 0 {
+                servers.push(Servers {
+                    whose: format!("the DNS servers of {name}"),
+                    mode: link.dns_over_tls().await.map_err(unreadable)?,
+                    claims_every_name: claims_every_name(ifindex),
+                });
             }
-            on_links += servers;
+            on_links += count;
         }
 
         // The index in this list does not tell global servers apart, because those with a
         // link-local or loopback address have one too.
         let is_any_global = resolved.dns().await.map_err(unreadable)?.len() != on_links;
-        if is_any_global || self.has_delegates(&resolved).await? {
+        let delegates = self.delegates(&resolved).await?;
+        if is_any_global || !delegates.is_empty() {
             let mode = resolved.dns_over_tls().await.map_err(unreadable)?;
-            require_strict("global DNS servers", mode)?;
+            if is_any_global {
+                servers.push(Servers {
+                    whose: "global DNS servers".into(),
+                    mode: mode.clone(),
+                    claims_every_name: claims_every_name(0),
+                });
+            }
+            for path in delegates {
+                let delegate = ResolvedDelegateProxy::builder(&self.connection)
+                    .path(path)
+                    .map_err(unreadable)?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .map_err(unreadable)?;
+                let domains = delegate.domains().await.map_err(unreadable)?;
+                servers.push(Servers {
+                    whose: "delegated DNS servers".into(),
+                    mode: mode.clone(),
+                    claims_every_name: domains.iter().any(|(domain, _)| domain == EVERY_NAME),
+                });
+            }
         }
-        Ok(())
+        Ok(Lookups {
+            servers,
+            link_claims_every_name: claims_every_name(self.ifindex),
+        })
     }
 
-    async fn has_delegates(
+    async fn delegates(
         &self,
         resolved: &ResolvedManagerProxy<'_>,
-    ) -> Result<bool, BackendError> {
+    ) -> Result<Vec<OwnedObjectPath>, BackendError> {
         match resolved.list_delegates().await {
-            Ok(delegates) => Ok(!delegates.is_empty()),
-            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == UNKNOWN_METHOD => Ok(false),
+            Ok(delegates) => Ok(delegates.into_iter().map(|(_, path)| path).collect()),
+            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == UNKNOWN_METHOD => {
+                Ok(Vec::new())
+            }
             Err(error) => Err(unreadable(error)),
+        }
+    }
+
+    /// Waits for the link to have a DNS server, but not forever.
+    async fn wait_for_servers(&self) -> Result<(), BackendError> {
+        let started = Instant::now();
+        loop {
+            let servers = self.own_link().await?.dns().await;
+            if !servers.map_err(unreadable)?.is_empty() || started.elapsed() >= self.timeouts.call {
+                return Ok(());
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 

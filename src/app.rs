@@ -65,8 +65,11 @@ pub enum BackendEvent {
     },
     InterfacesUpdated(Vec<NetworkInterface>),
     /// Every action sends exactly one, and nothing else that changes the status, also when
-    /// it is canceled. The exception is [`BackendEvent::DnsOverTlsSet`].
+    /// it is canceled. The exceptions are [`BackendEvent::DnsOverTlsSet`] and
+    /// [`BackendEvent::DnsWarning`].
     ActionCompleted(Result<String, String>),
+    /// What the profile asks for has no effect. It is shown in place of any other status.
+    DnsWarning(String),
     /// How setting the DNS-over-TLS mode after an action has ended.
     DnsOverTlsSet {
         /// The status that the action completed with. A success only replaces this one. A
@@ -384,6 +387,10 @@ impl App {
                     self.notify_error(error);
                 }
             },
+            BackendEvent::DnsWarning(warning) => {
+                self.add_log(format!("[DNS] Warning: {warning}"));
+                self.notify_error(warning);
+            }
             BackendEvent::Log(message) => self.add_log(message),
             BackendEvent::Failed { source, error } => self.fail(source, error),
             BackendEvent::Recovered(source) => self.recover(source),

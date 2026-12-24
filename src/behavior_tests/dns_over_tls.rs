@@ -63,6 +63,12 @@ impl Session {
 
     /// With the mode Strict chosen for `home`.
     async fn with_strict_home(setup: Setup) -> Self {
+        let keys = [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Right];
+        Self::with_home(setup, &keys).await
+    }
+
+    /// With the profile of `home` changed by `keys` and saved.
+    async fn with_home(setup: Setup, keys: &[KeyCode]) -> Self {
         let mut session = Self::start(setup).await;
         while session
             .app
@@ -74,15 +80,10 @@ impl Session {
             session.press(KeyCode::Esc);
             session.press(KeyCode::Down);
         }
-        for key in [
-            KeyCode::Down,
-            KeyCode::Down,
-            KeyCode::Right,
-            KeyCode::Right,
-            KeyCode::Enter,
-        ] {
-            session.press(key);
+        for key in keys {
+            session.press(*key);
         }
+        session.press(KeyCode::Enter);
         session
     }
 
@@ -130,6 +131,18 @@ impl Session {
         if self.app.status_message().contains("DoT set to strict") {
             assert!(!self.dns.sends_plain_queries());
         }
+    }
+
+    async fn until_warned(&mut self) {
+        self.apply_until(|event| matches!(event, BackendEvent::DnsWarning(_)))
+            .await;
+    }
+
+    /// Longer than any check of the mocks takes.
+    async fn assert_no_more_events(&mut self) {
+        let next = self.app.recv_backend_event();
+        let next = tokio::time::timeout(Duration::from_secs(1), next).await;
+        assert!(next.is_err());
     }
 
     async fn connect(&mut self, ssid: &str) {
@@ -365,7 +378,7 @@ async fn strict_is_not_confirmed_if_lookups_can_go_elsewhere() {
                 delegates: Some(1),
                 ..Setup::default()
             },
-            GLOBAL,
+            "lookups can use delegated DNS servers, with the mode \"opportunistic\"",
         ),
         (
             Setup {
@@ -437,6 +450,151 @@ async fn strict_is_confirmed_if_every_other_server_is_strict_too() {
         let applied = "Connected to home, DoT set to strict on wlan3";
         assert_eq!(session.status(), (applied, false));
     }
+}
+
+#[tokio::test]
+async fn strict_is_not_confirmed_if_another_domain_takes_all_lookups() {
+    let global = Setup {
+        global_server: Some(0),
+        every_name: &[0],
+        ..Setup::default()
+    };
+    let cases = [
+        (global.clone(), "global DNS servers"),
+        // Encrypted as well, but not by what was set for the link.
+        (
+            Setup {
+                global_mode: "yes",
+                ..global
+            },
+            "global DNS servers",
+        ),
+        (
+            Setup {
+                other_link: Some("yes"),
+                every_name: &[IFINDEX + 1],
+                ..Setup::default()
+            },
+            "the DNS servers of wlan4",
+        ),
+        (
+            Setup {
+                delegates: Some(1),
+                delegates_claim_every_name: true,
+                global_mode: "yes",
+                ..Setup::default()
+            },
+            "delegated DNS servers",
+        ),
+    ];
+
+    for (setup, others) in cases {
+        for managed in [true, false] {
+            let setup = Setup {
+                managed,
+                ..setup.clone()
+            };
+            let mut session = Session::with_strict_home(setup).await;
+
+            session.connect("home").await;
+
+            let shown = format!(
+                "DoT not confirmed: Domains=~. sends all lookups to {others}. Connected to home"
+            );
+            assert_eq!(session.status(), (shown.as_str(), true));
+            for entry in session.app.logs() {
+                assert!(!entry.contains("DoT set to"), "{entry}");
+            }
+            // The reason is given once.
+            session.assert_no_more_events().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_is_confirmed_if_the_link_gets_lookups_despite_such_a_domain() {
+    let setups = [
+        // The link has the domain too, so it is asked as well.
+        Setup {
+            global_server: Some(0),
+            every_name: &[0, IFINDEX],
+            global_mode: "yes",
+            ..Setup::default()
+        },
+        // Without a server, the domain in `resolved.conf` claims nothing.
+        Setup {
+            every_name: &[0],
+            ..Setup::default()
+        },
+    ];
+
+    for setup in setups {
+        let mut session = Session::with_strict_home(setup).await;
+        session.connect("home").await;
+        let applied = "Connected to home, DoT set to strict on wlan3";
+        assert_eq!(session.status(), (applied, false));
+    }
+}
+
+/// `resolved.conf` sends every lookup to its own server.
+fn everything_goes_to_global_servers() -> Setup {
+    Setup {
+        global_server: Some(0),
+        every_name: &[0],
+        ..Setup::default()
+    }
+}
+
+/// Down to the DNS servers, one typed in.
+fn enter_a_dns_server() -> Vec<KeyCode> {
+    let mut keys = vec![KeyCode::Down];
+    keys.extend("9.9.9.9".chars().map(KeyCode::Char));
+    keys
+}
+
+#[tokio::test]
+async fn a_profile_without_effect_is_warned_about() {
+    const REASON: &str = "Domains=~. sends all lookups to global DNS servers";
+    // Choose Off, then go back up to the DNS servers.
+    let mut servers_and_off = vec![KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Up];
+    servers_and_off.extend("9.9.9.9".chars().map(KeyCode::Char));
+    let cases = [
+        (enter_a_dns_server(), "home", "DNS servers of wlan3"),
+        (servers_and_off, "home", "DNS servers and DoT mode of wlan3"),
+        // Off without a profile.
+        (Vec::new(), "eduroam", "DoT mode of wlan3"),
+    ];
+
+    for (keys, ssid, what) in cases {
+        let setup = everything_goes_to_global_servers();
+        let mut session = Session::with_home(setup, &keys).await;
+
+        session.connect(ssid).await;
+        session.until_warned().await;
+
+        let shown = format!("No effect: {what}. {REASON}. Connected to {ssid}");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.last_log(), format!("[DNS] Warning: {shown}"));
+        let footer = session.footer(80);
+        assert!(footer.contains("No effect: D"), "{footer}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_warned_about_while_the_profile_has_its_effect() {
+    // Nothing is asked for, so nothing is without effect.
+    let mut session = Session::start(everything_goes_to_global_servers()).await;
+    session.connect("cafe").await;
+    session.assert_no_more_events().await;
+    assert_eq!(session.status(), ("Connected to cafe", false));
+
+    // DNS servers that get their lookups.
+    let mut session = Session::with_home(Setup::default(), &enter_a_dns_server()).await;
+    session.connect("home").await;
+    session.assert_no_more_events().await;
+    assert_eq!(session.status(), ("Connected to home", false));
+    // Looking changes nothing.
+    assert!(session.dns.calls().is_empty());
 }
 
 #[tokio::test]
