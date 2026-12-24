@@ -124,9 +124,9 @@ fn b16_snapshot_with_the_wifi_pane_active() {
         screen(&mut harness, 136, 11),
         [
             "┌ Network Connections ──────────────────────────────────────┐┌ Network Interfaces ─────────────────────────────────────────────────────┐",
-            "│> [ETH]   eth0                Carrier: On    192.0.2.2     ││[LOOP]   lo          loopback    Carrier: On    127.0.0.1                │",
+            "│  [ETH]   eth0                Carrier: On    192.0.2.2     ││[LOOP]   lo          loopback    Carrier: On    127.0.0.1                │",
             "│  [ETH]   eth1                Carrier: Off   no address    ││[ETH]    eth0        routable    Carrier: On    192.0.2.2                │",
-            "│  [Wi-Fi] HomeNetwork           92% WPA-Personal connected ││[ETH]    eth1        no-carrier  Carrier: Off   no address               │",
+            "│> [Wi-Fi] HomeNetwork           92% WPA-Personal connected ││[ETH]    eth1        no-carrier  Carrier: Off   no address               │",
             "│  [Wi-Fi] Office                71% WPA-Personal           ││[Wi-Fi]  wlan0       routable    Carrier: On    192.0.2.77               │",
             "│  [Wi-Fi] campus                45% WPA-Enterprise         ││[VPN]    wg0         degraded    Carrier: On    no address               │",
             "│  [Wi-Fi] a-network-name-th...  20% open                   ││[Other]  dummy0      dormant     Carrier: Off   no address               │",
@@ -188,6 +188,88 @@ fn snapshot_of_the_password_dialog() {
 }
 
 #[test]
+fn snapshot_of_the_forget_dialog() {
+    let mut harness = Harness::with_networks(vec![connected("home", 80)]);
+    harness.press(KeyCode::Char('d'));
+
+    assert_eq!(
+        screen(&mut harness, 90, 14),
+        [
+            "┌ Network Connections ──────────────────┐┌ Network Interfaces ───────────────────────────┐",
+            "│> [Wi-Fi] home                  80% WPA││No interfaces reported by systemd-networkd     │",
+            "│     ┌ Forget this network? ──────────────────────────────────────────────────────┐     │",
+            "│     │Network  : \"home\"                                                           │     │",
+            "│     │Security : WPA-Personal                                                     │     │",
+            "│     │The saved profile and its passphrase are deleted.                           │     │",
+            "│     │You are connected to it now and will go offline.                            │     │",
+            "│     │y to confirm, n or Esc to cancel                                            │     │",
+            "│     └────────────────────────────────────────────────────────────────────────────┘     │",
+            "│                                       ││                                               │",
+            "└───────────────────────────────────────┘└───────────────────────────────────────────────┘",
+            "┌ Status ────────────────────────────────────────────────────────────────────────────────┐",
+            "│Forget home?                                                         [y] Yes  [n/Esc] No│",
+            "└────────────────────────────────────────────────────────────────────────────────────────┘",
+        ]
+    );
+}
+
+#[test]
+fn snapshot_of_the_disconnect_dialog() {
+    let mut harness = Harness::with_networks(vec![connected("home", 80)]);
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(
+        screen(&mut harness, 90, 14),
+        [
+            "┌ Network Connections ──────────────────┐┌ Network Interfaces ───────────────────────────┐",
+            "│> [Wi-Fi] home                  80% WPA││No interfaces reported by systemd-networkd     │",
+            "│                                       ││                                               │",
+            "│     ┌ Disconnect from this network? ─────────────────────────────────────────────┐     │",
+            "│     │Network  : \"home\"                                                           │     │",
+            "│     │Security : WPA-Personal                                                     │     │",
+            "│     │You are connected to it now and will go offline.                            │     │",
+            "│     │y to confirm, n or Esc to cancel                                            │     │",
+            "│     └────────────────────────────────────────────────────────────────────────────┘     │",
+            "│                                       ││                                               │",
+            "└───────────────────────────────────────┘└───────────────────────────────────────────────┘",
+            "┌ Status ────────────────────────────────────────────────────────────────────────────────┐",
+            "│Disconnect from home?                                                [y] Yes  [n/Esc] No│",
+            "└────────────────────────────────────────────────────────────────────────────────────────┘",
+        ]
+    );
+}
+
+#[test]
+fn the_confirmation_names_the_network_in_full() {
+    // The longest name there is. The list cuts it off after 17 characters.
+    let long = "a-name-of-thirty-two-characters.";
+    let mut harness = Harness::with_networks(vec![known(long, 80)]);
+    harness.press(KeyCode::Char('d'));
+
+    for width in [60, 136] {
+        row_with(&screen(&mut harness, width, 14), &format!("\"{long}\""));
+    }
+}
+
+#[test]
+fn the_confirmation_tells_names_apart_that_are_drawn_the_same() {
+    for (name, hex) in [("a\u{1}", "6101"), ("a\u{2}", "6102")] {
+        let mut harness = Harness::with_networks(vec![known(name, 80)]);
+        harness.press(KeyCode::Char('d'));
+        let screen = screen(&mut harness, 90, 14);
+
+        row_with(&screen, "Network  : \"a�\"");
+        row_with(&screen, &format!("Hex name : {hex} "));
+    }
+
+    let mut plain = Harness::with_networks(vec![known("Café ", 80)]);
+    plain.press(KeyCode::Char('d'));
+    let screen = screen(&mut plain, 90, 14);
+    row_with(&screen, "Network  : \"Café \"");
+    assert!(!screen.iter().any(|row| row.contains("Hex name")));
+}
+
+#[test]
 fn snapshot_of_the_profile_editor_with_dhcp() {
     let mut harness = Harness::with_networks(vec![secured("home", 80)]);
     harness.press(KeyCode::Char('e'));
@@ -217,7 +299,6 @@ fn snapshot_of_the_profile_editor_with_dhcp() {
 fn snapshot_of_the_profile_editor_with_a_static_ethernet_profile() {
     let mut harness = Harness::new();
     harness.interfaces(vec![ethernet("eth0")]);
-    harness.press(KeyCode::Down);
     harness.press(KeyCode::Char('e'));
     harness.press(KeyCode::Right);
     harness.press(KeyCode::Down);
@@ -394,8 +475,14 @@ fn hostile_names_are_sanitized_in_the_dialogs_and_their_status_lines() {
     wifi_editor.press(KeyCode::Char('e'));
     let mut ethernet_editor = Harness::new();
     ethernet_editor.interfaces(vec![ethernet(HOSTILE)]);
-    ethernet_editor.press(KeyCode::Down);
     ethernet_editor.press(KeyCode::Char('e'));
+    let mut question = Harness::with_networks(vec![known(HOSTILE, 80)]);
+    question.press(KeyCode::Char('d'));
+    let question_screen = screen(&mut question, 136, 12);
+    assert_clean(&question_screen);
+    row_with(&question_screen, &format!("Network  : \"{HOSTILE_SHOWN}\""));
+    row_with(&question_screen, &format!("Forget {HOSTILE_SHOWN}?"));
+
     for editor in [&mut wifi_editor, &mut ethernet_editor] {
         let editor_screen = screen(editor, 136, 14);
         assert_clean(&editor_screen);

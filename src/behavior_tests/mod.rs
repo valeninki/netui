@@ -4,6 +4,7 @@
 //! the audit calls a bug. The commit that fixes the finding must change that test.
 
 mod config;
+mod confirm;
 mod iwd_backend;
 mod keys;
 mod mock_bus;
@@ -100,6 +101,7 @@ fn test_path(kind: &str, name: &str) -> OwnedObjectPath {
 pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
     WifiNetwork {
         ssid: ssid.into(),
+        ssid_bytes: ssid.into(),
         signal_strength,
         security: WifiSecurity::WpaPersonal,
         secure: true,

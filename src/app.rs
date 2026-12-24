@@ -7,7 +7,7 @@ use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 
 use crate::{
-    backend::{Ipv4Method, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity},
+    backend::{Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity},
     text::sanitize,
 };
 
@@ -32,10 +32,41 @@ pub enum InputMode {
     Input {
         network: WifiNetwork,
     },
+    /// Asking before `action` is done to `network`, as it was when the question was asked.
+    /// Closes by itself if a refresh shows that this is no longer true.
+    Confirm {
+        action: ConfirmAction,
+        network: WifiNetwork,
+    },
     Edit {
         target: ConfigTarget,
         field: ConfigField,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    Disconnect,
+    Forget,
+}
+
+impl ConfirmAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnect => "Disconnect",
+            Self::Forget => "Forget",
+        }
+    }
+
+    /// Whether the action would still do to `now` what was asked about `asked`, which is
+    /// the same network in an older list.
+    fn still_applies(self, asked: &WifiNetwork, now: &WifiNetwork) -> bool {
+        asked.connected == now.connected
+            && match self {
+                Self::Disconnect => asked.objects.adapter == now.objects.adapter,
+                Self::Forget => asked.objects.profile == now.objects.profile,
+            }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +120,9 @@ pub enum SelectedNetworkAction {
     Disconnect {
         network: WifiNetwork,
     },
+    Forget {
+        network: WifiNetwork,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +131,30 @@ pub enum ActivePane {
     Interfaces,
 }
 
+/// What a row of the left pane stands for, whatever its position is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectionId {
+    Ethernet(String),
+    Wifi(NetworkId),
+}
+
+/// The row of the left pane that is selected.
+enum Connection<'a> {
+    Ethernet(&'a NetworkInterface),
+    Wifi(&'a WifiNetwork),
+}
+
 pub struct App {
     wifi_networks: Vec<WifiNetwork>,
     interfaces: Vec<NetworkInterface>,
     backend_event_tx: mpsc::Sender<BackendEvent>,
     backend_event_rx: mpsc::Receiver<BackendEvent>,
+    /// Kept while its row is missing, so that the selection never passes to another row
+    /// by itself, and is back when the row is.
+    selected_connection: Option<ConnectionId>,
+    /// The name of an interface. Kept like `selected_connection`.
+    selected_interface: Option<String>,
+    /// These hold the scroll position. Their row is worked out when they are read.
     wifi_list_state: ListState,
     interface_list_state: ListState,
     active_pane: ActivePane,
@@ -128,6 +181,8 @@ impl App {
             interfaces: Vec::new(),
             backend_event_tx,
             backend_event_rx,
+            selected_connection: None,
+            selected_interface: None,
             wifi_list_state: ListState::default(),
             interface_list_state: ListState::default(),
             active_pane: ActivePane::Wifi,
@@ -163,7 +218,7 @@ impl App {
             BackendEvent::WifiTurnedOff => {
                 self.wifi_scanning = false;
                 self.wifi_networks.clear();
-                self.normalize_wifi_selection();
+                self.cancel_outdated_confirmation();
                 self.update_busy_state();
                 self.last_error = None;
                 self.status_message = "Wi-Fi turned off".into();
@@ -171,11 +226,12 @@ impl App {
             BackendEvent::WifiNetworksUpdated(networks) => {
                 self.wifi_networks = networks;
                 self.sort_wifi_networks();
-                self.normalize_wifi_selection();
+                self.select_first_rows();
+                self.cancel_outdated_confirmation();
             }
             BackendEvent::InterfacesUpdated(interfaces) => {
                 self.interfaces = interfaces;
-                self.normalize_interface_selection();
+                self.select_first_rows();
             }
             BackendEvent::ActionCompleted(result) => {
                 self.action_in_flight = false;
@@ -229,10 +285,20 @@ impl App {
     }
 
     pub fn wifi_list_state(&mut self) -> &mut ListState {
+        let row = self
+            .connection_ids()
+            .iter()
+            .position(|id| Some(id) == self.selected_connection.as_ref());
+        self.wifi_list_state.select(row);
         &mut self.wifi_list_state
     }
 
     pub fn interface_list_state(&mut self) -> &mut ListState {
+        let row = self
+            .interfaces
+            .iter()
+            .position(|interface| Some(&interface.name) == self.selected_interface.as_ref());
+        self.interface_list_state.select(row);
         &mut self.interface_list_state
     }
 
@@ -252,92 +318,47 @@ impl App {
     }
 
     pub fn next_selection(&mut self) {
-        match self.active_pane {
-            ActivePane::Wifi => self.next_wifi_network(),
-            ActivePane::Interfaces => self.next_interface(),
-        }
+        self.move_selection(true);
     }
 
     pub fn previous_selection(&mut self) {
+        self.move_selection(false);
+    }
+
+    fn move_selection(&mut self, forwards: bool) {
         match self.active_pane {
-            ActivePane::Wifi => self.previous_wifi_network(),
-            ActivePane::Interfaces => self.previous_interface(),
+            ActivePane::Wifi => {
+                let rows = self.connection_ids();
+                step(&mut self.selected_connection, rows, forwards);
+            }
+            ActivePane::Interfaces => {
+                let rows = self.interface_names();
+                step(&mut self.selected_interface, rows, forwards);
+            }
         }
-    }
-
-    pub fn next_wifi_network(&mut self) {
-        let connection_count = self.connection_count();
-        if connection_count == 0 {
-            self.wifi_list_state.select(None);
-            return;
-        }
-
-        let next = match self.wifi_list_state.selected() {
-            Some(index) => (index + 1) % connection_count,
-            None => 0,
-        };
-        self.wifi_list_state.select(Some(next));
-    }
-
-    pub fn previous_wifi_network(&mut self) {
-        let connection_count = self.connection_count();
-        if connection_count == 0 {
-            self.wifi_list_state.select(None);
-            return;
-        }
-
-        let previous = match self.wifi_list_state.selected() {
-            Some(0) | None => connection_count - 1,
-            Some(index) => index - 1,
-        };
-        self.wifi_list_state.select(Some(previous));
-    }
-
-    pub fn next_interface(&mut self) {
-        if self.interfaces.is_empty() {
-            self.interface_list_state.select(None);
-            return;
-        }
-
-        let next = match self.interface_list_state.selected() {
-            Some(index) => (index + 1) % self.interfaces.len(),
-            None => 0,
-        };
-        self.interface_list_state.select(Some(next));
-    }
-
-    pub fn previous_interface(&mut self) {
-        if self.interfaces.is_empty() {
-            self.interface_list_state.select(None);
-            return;
-        }
-
-        let previous = match self.interface_list_state.selected() {
-            Some(0) | None => self.interfaces.len() - 1,
-            Some(index) => index - 1,
-        };
-        self.interface_list_state.select(Some(previous));
     }
 
     pub fn toggle_selected_network(&mut self) -> Option<SelectedNetworkAction> {
         self.last_error = None;
-        let Some(index) = self.wifi_list_state.selected() else {
-            self.status_message = "No network connection selected".into();
-            return None;
-        };
-        let wired_count = self.wired_interface_count();
-        if index < wired_count {
-            self.status_message = "Use e to configure the selected Ethernet interface".into();
-            return None;
-        }
-        let Some(network) = self.wifi_networks.get(index - wired_count).cloned() else {
-            self.status_message = "No Wi-Fi network selected".into();
-            return None;
+        let network = match self.selected_connection() {
+            Some(Connection::Wifi(network)) => network.clone(),
+            Some(Connection::Ethernet(_)) => {
+                self.status_message = "Use e to configure the selected Ethernet interface".into();
+                return None;
+            }
+            None => {
+                self.status_message = "No network connection selected".into();
+                return None;
+            }
         };
 
         if network.connected {
-            self.status_message = format!("Disconnecting from {}...", network.ssid);
-            return Some(SelectedNetworkAction::Disconnect { network });
+            self.status_message = format!("Disconnect from {}?", network.ssid);
+            self.input_mode = InputMode::Confirm {
+                action: ConfirmAction::Disconnect,
+                network,
+            };
+            return None;
         }
 
         if network.is_known() || !network.secure || matches!(network.security, WifiSecurity::Open) {
@@ -378,7 +399,7 @@ impl App {
                     value.push(character);
                 }
             }
-            InputMode::Normal => {}
+            InputMode::Normal | InputMode::Confirm { .. } => {}
         }
     }
 
@@ -392,7 +413,7 @@ impl App {
                     value.pop();
                 }
             }
-            InputMode::Normal => {}
+            InputMode::Normal | InputMode::Confirm { .. } => {}
         }
     }
 
@@ -418,24 +439,75 @@ impl App {
         }
     }
 
-    pub fn forget_selected_network(&mut self) -> Option<WifiNetwork> {
+    /// Asks whether to forget the selected network, if there is something to forget.
+    pub fn forget_selected_network(&mut self) {
         self.last_error = None;
-        let Some(index) = self.wifi_list_state.selected() else {
-            self.status_message = "No Wi-Fi network selected".into();
+        if self.active_pane != ActivePane::Wifi {
+            self.status_message = "d works only in the Network Connections pane".into();
+            return;
+        }
+
+        self.status_message = match self.selected_connection() {
+            Some(Connection::Wifi(network)) if network.is_known() => {
+                let network = network.clone();
+                let question = format!("Forget {}?", network.ssid);
+                self.input_mode = InputMode::Confirm {
+                    action: ConfirmAction::Forget,
+                    network,
+                };
+                question
+            }
+            Some(Connection::Wifi(network)) => format!("{} has no saved profile", network.ssid),
+            Some(Connection::Ethernet(_)) => {
+                "Ethernet interfaces do not have Wi-Fi profiles to forget".into()
+            }
+            None => "No Wi-Fi network selected".into(),
+        };
+    }
+
+    pub fn submit_confirmation(&mut self) -> Option<SelectedNetworkAction> {
+        let InputMode::Confirm { action, network } = &self.input_mode else {
             return None;
         };
-        let wired_count = self.wired_interface_count();
-        if index < wired_count {
-            self.status_message = "Ethernet interfaces do not have Wi-Fi profiles to forget".into();
-            return None;
+        let (action, network) = (*action, network.clone());
+
+        self.last_error = None;
+        self.input_mode = InputMode::Normal;
+        Some(match action {
+            ConfirmAction::Disconnect => {
+                self.status_message = format!("Disconnecting from {}...", network.ssid);
+                SelectedNetworkAction::Disconnect { network }
+            }
+            ConfirmAction::Forget => {
+                self.status_message = format!("Forgetting network {}...", network.ssid);
+                SelectedNetworkAction::Forget { network }
+            }
+        })
+    }
+
+    pub fn cancel_confirmation(&mut self) {
+        if let InputMode::Confirm { action, .. } = &self.input_mode {
+            self.status_message = format!("{} canceled", action.label());
+            self.input_mode = InputMode::Normal;
         }
-        let Some(network) = self.wifi_networks.get(index - wired_count).cloned() else {
-            self.status_message = "No Wi-Fi network selected".into();
-            return None;
+    }
+
+    /// Closes the confirmation if the list no longer shows the network it asks about, or
+    /// shows it in another state. The answer was meant for what the question said.
+    fn cancel_outdated_confirmation(&mut self) {
+        let InputMode::Confirm { action, network } = &self.input_mode else {
+            return;
+        };
+        let id = network.id();
+        let reason = match self.wifi_networks.iter().find(|now| now.id() == id) {
+            Some(now) if action.still_applies(network, now) => return,
+            Some(_) => "has changed",
+            None => "is no longer available",
         };
 
-        self.status_message = format!("Forgetting network {}...", network.ssid);
-        Some(network)
+        self.last_error = None;
+        self.status_message = format!("{} canceled: {} {reason}", action.label(), network.ssid);
+        self.input_mode = InputMode::Normal;
     }
 
     pub fn begin_config_edit(&mut self) -> Option<ConfigTarget> {
@@ -600,33 +672,14 @@ impl App {
         self.should_quit = true;
     }
 
-    fn normalize_wifi_selection(&mut self) {
-        let connection_count = self.connection_count();
-        if connection_count == 0 {
-            self.wifi_list_state.select(None);
-            return;
+    /// Gives each pane a selection as soon as it has rows. Later updates leave it alone.
+    fn select_first_rows(&mut self) {
+        if self.selected_connection.is_none() {
+            self.selected_connection = self.connection_ids().into_iter().next();
         }
-
-        let selected = self
-            .wifi_list_state
-            .selected()
-            .unwrap_or(0)
-            .min(connection_count - 1);
-        self.wifi_list_state.select(Some(selected));
-    }
-
-    fn normalize_interface_selection(&mut self) {
-        if self.interfaces.is_empty() {
-            self.interface_list_state.select(None);
-            return;
+        if self.selected_interface.is_none() {
+            self.selected_interface = self.interface_names().into_iter().next();
         }
-
-        let selected = self
-            .interface_list_state
-            .selected()
-            .unwrap_or(0)
-            .min(self.interfaces.len() - 1);
-        self.interface_list_state.select(Some(selected));
     }
 
     fn update_busy_state(&mut self) {
@@ -643,59 +696,67 @@ impl App {
         });
     }
 
-    fn connection_count(&self) -> usize {
-        self.wired_interface_count() + self.wifi_networks.len()
-    }
-
-    fn wired_interface_count(&self) -> usize {
-        self.interfaces
+    /// The rows of the left pane, in the order they are drawn.
+    fn connection_ids(&self) -> Vec<ConnectionId> {
+        let wired = self
+            .interfaces
             .iter()
             .filter(|interface| interface.is_wired)
-            .count()
+            .map(|interface| ConnectionId::Ethernet(interface.name.clone()));
+        let wifi = self
+            .wifi_networks
+            .iter()
+            .map(|network| ConnectionId::Wifi(network.id()));
+        wired.chain(wifi).collect()
+    }
+
+    /// The rows of the right pane, in the order they are drawn.
+    fn interface_names(&self) -> Vec<String> {
+        self.interfaces
+            .iter()
+            .map(|interface| interface.name.clone())
+            .collect()
+    }
+
+    /// `None` if the selected row is missing from the current list.
+    fn selected_connection(&self) -> Option<Connection<'_>> {
+        match self.selected_connection.as_ref()? {
+            ConnectionId::Ethernet(name) => self.wired_interface(name).map(Connection::Ethernet),
+            ConnectionId::Wifi(id) => self
+                .wifi_networks
+                .iter()
+                .find(|network| network.id() == *id)
+                .map(Connection::Wifi),
+        }
+    }
+
+    fn wired_interface(&self, name: &str) -> Option<&NetworkInterface> {
+        self.interfaces
+            .iter()
+            .find(|interface| interface.is_wired && interface.name == name)
     }
 
     fn selected_wired_interface(&self) -> Option<&NetworkInterface> {
         match self.active_pane {
-            ActivePane::Wifi => self.wifi_list_state.selected().and_then(|index| {
-                self.interfaces
-                    .iter()
-                    .filter(|interface| interface.is_wired)
-                    .nth(index)
-            }),
-            ActivePane::Interfaces => self
-                .interface_list_state
-                .selected()
-                .and_then(|index| self.interfaces.get(index))
-                .filter(|interface| interface.is_wired),
+            ActivePane::Wifi => match self.selected_connection()? {
+                Connection::Ethernet(interface) => Some(interface),
+                Connection::Wifi(_) => None,
+            },
+            ActivePane::Interfaces => self.wired_interface(self.selected_interface.as_ref()?),
         }
     }
 
     fn selected_config_target(&self) -> Option<ConfigTarget> {
-        match self.active_pane {
-            ActivePane::Wifi => {
-                let index = self.wifi_list_state.selected()?;
-                let wired_count = self.wired_interface_count();
-                if index < wired_count {
-                    self.interfaces
-                        .iter()
-                        .filter(|interface| interface.is_wired)
-                        .nth(index)
-                        .map(|interface| ConfigTarget::Ethernet {
-                            interface: interface.name.clone(),
-                        })
-                } else {
-                    self.wifi_networks
-                        .get(index - wired_count)
-                        .map(ConfigTarget::wifi)
-                }
-            }
-            ActivePane::Interfaces => {
-                self.selected_wired_interface()
-                    .map(|interface| ConfigTarget::Ethernet {
-                        interface: interface.name.clone(),
-                    })
-            }
+        if self.active_pane == ActivePane::Wifi
+            && let Some(Connection::Wifi(network)) = self.selected_connection()
+        {
+            return Some(ConfigTarget::wifi(network));
         }
+
+        self.selected_wired_interface()
+            .map(|interface| ConfigTarget::Ethernet {
+                interface: interface.name.clone(),
+            })
     }
 
     fn session_profile(&self, target: &ConfigTarget) -> WifiConfig {
@@ -736,6 +797,22 @@ impl ConfigTarget {
             security: network.security,
         }
     }
+}
+
+/// Moves the selection by one row, wrapping around. With no selected row in the list it
+/// starts at the end it comes from.
+fn step<T: PartialEq>(selected: &mut Option<T>, mut rows: Vec<T>, forwards: bool) {
+    let Some(last) = rows.len().checked_sub(1) else {
+        return;
+    };
+    let current = rows.iter().position(|row| Some(row) == selected.as_ref());
+    let next = match (current, forwards) {
+        (Some(row), true) if row < last => row + 1,
+        (_, true) => 0,
+        (Some(row), false) if row > 0 => row - 1,
+        (_, false) => last,
+    };
+    *selected = Some(rows.swap_remove(next));
 }
 
 fn next_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField {

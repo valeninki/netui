@@ -2,7 +2,7 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{Harness, connected, ethernet, known, loopback, open, secured};
+use super::{Harness, ethernet, known, loopback, open, secured};
 use crate::{
     app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
     backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity},
@@ -87,15 +87,16 @@ fn tab_switches_panes_and_navigation_follows_the_active_pane() {
     harness.interfaces(vec![loopback(), ethernet("eth0")]);
 
     assert_eq!(harness.app.active_pane(), ActivePane::Wifi);
-    harness.press(KeyCode::Char('j'));
     assert_eq!(harness.selected_wifi_row(), Some(1));
+    harness.press(KeyCode::Char('j'));
+    assert_eq!(harness.selected_wifi_row(), Some(2));
     assert_eq!(harness.selected_interface_row(), Some(0));
 
     harness.press(KeyCode::Tab);
     assert_eq!(harness.app.active_pane(), ActivePane::Interfaces);
     harness.press(KeyCode::Down);
     assert_eq!(harness.selected_interface_row(), Some(1));
-    assert_eq!(harness.selected_wifi_row(), Some(1));
+    assert_eq!(harness.selected_wifi_row(), Some(2));
     harness.press(KeyCode::Char('k'));
     assert_eq!(harness.selected_interface_row(), Some(0));
     harness.press(KeyCode::Up);
@@ -221,31 +222,7 @@ fn b11_an_unknown_enterprise_network_asks_for_a_password() {
 }
 
 #[test]
-fn r3_enter_on_the_connected_network_disconnects_without_confirmation() {
-    let mut harness = Harness::with_networks(vec![connected("home", 80)]);
-
-    harness.press(KeyCode::Enter);
-
-    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
-    assert_eq!(harness.app.status_message(), "Disconnecting from home...");
-    assert_eq!(harness.spawned(), 1);
-}
-
-#[test]
-fn b1_d_forgets_the_selected_network_without_confirmation() {
-    for code in [KeyCode::Char('d'), KeyCode::Char('D')] {
-        let mut harness = Harness::with_networks(vec![known("home", 80)]);
-
-        harness.press(code);
-
-        assert_eq!(harness.app.input_mode(), &InputMode::Normal);
-        assert_eq!(harness.app.status_message(), "Forgetting network home...");
-        assert_eq!(harness.spawned(), 1);
-    }
-}
-
-#[test]
-fn b1_d_in_the_interfaces_pane_forgets_the_wifi_selection() {
+fn d_in_the_interfaces_pane_leaves_wifi_networks_alone() {
     let mut harness = Harness::with_networks(vec![known("home", 90), known("work", 80)]);
     harness.interfaces(vec![loopback()]);
     harness.press(KeyCode::Down);
@@ -254,14 +231,32 @@ fn b1_d_in_the_interfaces_pane_forgets_the_wifi_selection() {
 
     harness.press(KeyCode::Char('d'));
 
-    assert_eq!(harness.app.status_message(), "Forgetting network work...");
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(
+        harness.app.status_message(),
+        "d works only in the Network Connections pane"
+    );
+    harness.press(KeyCode::Char('y'));
+    assert_eq!(harness.spawned(), 0);
+}
+
+#[test]
+fn d_on_an_unsaved_network_says_that_there_is_nothing_to_forget() {
+    let mut harness = Harness::with_networks(vec![secured("cafe", 80)]);
+
+    harness.press(KeyCode::Char('d'));
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "cafe has no saved profile");
+    assert!(!harness.app.status_is_error());
+    assert_eq!(harness.spawned(), 0);
 }
 
 #[test]
 fn d_on_an_ethernet_row_forgets_nothing() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
     harness.interfaces(vec![ethernet("eth0")]);
+    harness.press(KeyCode::Up);
 
     harness.press(KeyCode::Char('d'));
 
@@ -295,8 +290,6 @@ fn actions_with_nothing_listed_only_report_it() {
 fn enter_on_an_ethernet_row_points_to_the_editor() {
     let mut harness = Harness::new();
     harness.interfaces(vec![ethernet("eth0")]);
-    // The Wi-Fi pane only gets a selection once a Wi-Fi update or a key press sets it.
-    harness.press(KeyCode::Down);
 
     harness.press(KeyCode::Enter);
 
@@ -339,6 +332,7 @@ fn e_opens_the_editor_for_the_selected_row() {
 
     let mut wifi_pane = Harness::with_networks(vec![secured("home", 80)]);
     wifi_pane.interfaces(vec![ethernet("eth0")]);
+    wifi_pane.press(KeyCode::Up);
     wifi_pane.press(KeyCode::Char('e'));
     assert_eq!(
         editing(&wifi_pane),
@@ -484,6 +478,7 @@ fn a_running_action_blocks_further_actions() {
         Ok("Connected to home".into()),
     ));
     harness.press(KeyCode::Char('d'));
+    harness.press(KeyCode::Char('y'));
     assert_eq!(harness.spawned(), 2);
 }
 
@@ -528,4 +523,15 @@ fn b13_a_scan_blocks_submitting_an_open_dialog() {
     editor.press(KeyCode::Enter);
     assert!(editor.app.is_editing_config());
     assert_eq!(editor.app.status_message(), "Please wait...");
+
+    let mut question = Harness::with_networks(vec![known("home", 80)]);
+    question.press(KeyCode::Char('d'));
+    question.apply(BackendEvent::WifiScanStateChanged(true));
+    question.press(KeyCode::Char('y'));
+    assert!(matches!(
+        question.app.input_mode(),
+        InputMode::Confirm { .. }
+    ));
+    assert_eq!(question.app.status_message(), "Please wait...");
+    assert_eq!(question.spawned(), 0);
 }

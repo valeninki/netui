@@ -6,7 +6,7 @@ mod text;
 
 use std::{error::Error, io, net::IpAddr, time::Duration};
 
-use app::{ActivePane, App, ConfigField, InputMode, SelectedNetworkAction};
+use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction};
 use backend::{
     DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, detect_wifi_backend,
     disconnect_network, forget_network, initiate_connection,
@@ -25,7 +25,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use text::sanitize;
 use tokio::time::MissedTickBehavior;
@@ -49,6 +49,19 @@ const PASSWORD_KEY_HINTS: &[KeyHint] = &[
     KeyHint {
         key: "Esc",
         label: "Cancel",
+        drop_priority: 0,
+    },
+];
+
+const CONFIRM_KEY_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: "y",
+        label: "Yes",
+        drop_priority: 0,
+    },
+    KeyHint {
+        key: "n/Esc",
+        label: "No",
         drop_priority: 0,
     },
 ];
@@ -193,6 +206,17 @@ fn handle_terminal_event(app: &mut App, event: Event) {
                 KeyCode::Char(character) => app.push_input_character(character),
                 _ => {}
             }
+        } else if matches!(app.input_mode(), InputMode::Confirm { .. }) {
+            // Not Enter: it opens this dialog, so holding it down would also confirm it.
+            match key.code {
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => app.cancel_confirmation(),
+                KeyCode::Char('y' | 'Y') if app.is_busy() => app.show_wait_message(),
+                KeyCode::Char('y' | 'Y') => {
+                    let action = app.submit_confirmation();
+                    start_network_action(app, action);
+                }
+                _ => {}
+            }
         } else if app.is_editing_config() {
             handle_config_edit_event(app, key.code);
         } else {
@@ -206,7 +230,7 @@ fn handle_terminal_event(app: &mut App, event: Event) {
                 KeyCode::Char('e' | 'E') if app.is_busy() => app.show_wait_message(),
                 KeyCode::Char('e' | 'E') => begin_config_edit(app),
                 KeyCode::Char('d' | 'D') if app.is_busy() => app.show_wait_message(),
-                KeyCode::Char('d' | 'D') => forget_selected_network(app),
+                KeyCode::Char('d' | 'D') => app.forget_selected_network(),
                 KeyCode::Char('6') => app.toggle_show_ipv6(),
                 _ => {}
             }
@@ -245,17 +269,21 @@ fn begin_config_edit(app: &mut App) {
 
 fn toggle_selected_item(app: &mut App) {
     match app.active_pane() {
-        ActivePane::Wifi => toggle_selected_network(app),
+        ActivePane::Wifi => {
+            let action = app.toggle_selected_network();
+            start_network_action(app, action);
+        }
         ActivePane::Interfaces => app.show_wired_link_control_unavailable(),
     }
 }
 
-fn toggle_selected_network(app: &mut App) {
-    match app.toggle_selected_network() {
+fn start_network_action(app: &mut App, action: Option<SelectedNetworkAction>) {
+    match action {
         Some(SelectedNetworkAction::Connect { network, password }) => {
             start_connection(app, network, password);
         }
         Some(SelectedNetworkAction::Disconnect { network }) => start_disconnection(app, network),
+        Some(SelectedNetworkAction::Forget { network }) => start_forgetting(app, network),
         None => {}
     }
 }
@@ -372,10 +400,7 @@ fn dns_error_message(error: backend::BackendError) -> String {
     }
 }
 
-fn forget_selected_network(app: &mut App) {
-    let Some(network) = app.forget_selected_network() else {
-        return;
-    };
+fn start_forgetting(app: &mut App, network: WifiNetwork) {
     if !app.begin_backend_action() {
         return;
     }
@@ -407,6 +432,9 @@ fn render(frame: &mut Frame, app: &mut App) {
 
     match app.input_mode() {
         InputMode::Input { .. } => render_password_input(frame, app, content_area),
+        InputMode::Confirm { action, network } => {
+            render_confirmation(frame, *action, network, content_area);
+        }
         InputMode::Edit { .. } => render_config_input(frame, app, content_area),
         InputMode::Normal => {}
     }
@@ -423,6 +451,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let status_area = footer_area;
     let bindings = if matches!(app.input_mode(), InputMode::Input { .. }) {
         PASSWORD_KEY_HINTS
+    } else if matches!(app.input_mode(), InputMode::Confirm { .. }) {
+        CONFIRM_KEY_HINTS
     } else if app.is_editing_config() {
         CONFIG_KEY_HINTS
     } else {
@@ -534,7 +564,7 @@ fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
         return;
     };
 
-    let modal_area = password_modal_area(content_area);
+    let modal_area = modal_area(content_area, 60, 4);
     let masked_password = "*".repeat(app.input_buffer().chars().count());
     let input_line = format!("Password: {masked_password}");
     let modal = Paragraph::new(vec![
@@ -571,9 +601,76 @@ fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
     frame.set_cursor_position(Position::new(cursor_x, modal_area.y.saturating_add(1)));
 }
 
-fn password_modal_area(area: Rect) -> Rect {
-    let width = area.width.min(60);
-    let height = 4.min(area.height);
+/// Names the network in full, unlike the list, which cuts long names off.
+fn render_confirmation(
+    frame: &mut Frame,
+    action: ConfirmAction,
+    network: &WifiNetwork,
+    content_area: Rect,
+) {
+    let name = sanitize(&network.ssid);
+    let label = |text| Span::styled(text, Style::default().fg(Color::DarkGray));
+    let mut lines = vec![
+        // In quotes, because a name can start or end with a space.
+        Line::from(vec![
+            label("Network  : "),
+            Span::styled(
+                format!("\"{name}\""),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            label("Security : "),
+            Span::raw(wifi_security_label(network.security)),
+        ]),
+    ];
+    if name.as_bytes() != network.ssid_bytes {
+        // Other names can look the same once they are made safe to draw.
+        let bytes: String = network
+            .ssid_bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        lines.push(Line::from(vec![label("Hex name : "), Span::raw(bytes)]));
+    }
+    if action == ConfirmAction::Forget {
+        lines.push(Line::raw(
+            "The saved profile and its passphrase are deleted.",
+        ));
+    }
+    if network.connected {
+        lines.push(Line::raw(
+            "You are connected to it now and will go offline.",
+        ));
+    }
+    lines.push(Line::styled(
+        "y to confirm, n or Esc to cancel",
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    let modal_area = modal_area(content_area, 78, lines.len() as u16 + 2);
+    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title(Span::styled(
+                match action {
+                    ConfirmAction::Disconnect => " Disconnect from this network? ",
+                    ConfirmAction::Forget => " Forget this network? ",
+                },
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
+    frame.render_widget(Clear, modal_area);
+    frame.render_widget(modal, modal_area);
+}
+
+/// The place of a dialog: centered, near the bottom, and no larger than `area`.
+fn modal_area(area: Rect, width: u16, height: u16) -> Rect {
+    let width = area.width.min(width);
+    let height = area.height.min(height);
     let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
     let y = area
         .y
@@ -590,7 +687,7 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
         return;
     };
 
-    let modal_area = config_modal_area(content_area);
+    let modal_area = modal_area(content_area, 76, 9);
     let config = app.edit_config();
     let fields = [
         (ConfigField::Method, ipv4_method_label(config.ipv4_method)),
@@ -694,17 +791,6 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
         cursor_x,
         modal_area.y.saturating_add(1).saturating_add(row),
     ));
-}
-
-fn config_modal_area(area: Rect) -> Rect {
-    let width = area.width.min(76);
-    let height = 9.min(area.height);
-    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
-    let y = area
-        .y
-        .saturating_add(area.height.saturating_sub(height).saturating_sub(2));
-
-    Rect::new(x, y, width, height)
 }
 
 fn ipv4_method_label(method: backend::Ipv4Method) -> &'static str {

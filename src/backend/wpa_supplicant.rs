@@ -17,6 +17,7 @@ use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
+    no_saved_profile,
 };
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
@@ -408,9 +409,9 @@ impl WifiBackend for WpaSupplicantBackend {
 
                 add_network(
                     &mut rows,
-                    ssid.clone(),
                     WifiNetwork {
                         ssid: String::from_utf8_lossy(&ssid).into_owned(),
+                        ssid_bytes: ssid,
                         signal_strength: dbm_to_percentage(signal),
                         security,
                         secure: security.is_secure(),
@@ -456,14 +457,10 @@ impl WifiBackend for WpaSupplicantBackend {
             .into_iter()
             .find(|(path, profile)| {
                 Some(path) == network.objects.profile.as_ref()
-                    && String::from_utf8_lossy(&profile.ssid) == network.ssid
-                    && profile.security.contains(&network.security)
+                    && profile.belongs_to(&network.ssid_bytes, network.security)
             });
         let Some((path, _)) = profile else {
-            return Err(BackendError::Unavailable(format!(
-                "no saved profile exists for Wi-Fi network {:?}",
-                network.ssid
-            )));
+            return Err(no_saved_profile(network));
         };
 
         interface.remove_network(path).await.map_err(dbus_error)?;

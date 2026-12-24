@@ -162,6 +162,7 @@ fn r1_an_ethernet_profile_is_accepted_and_kept_for_the_session() {
 fn wifi_and_ethernet_profiles_with_one_name_stay_separate() {
     let mut harness = Harness::with_networks(vec![secured("eth0", 80)]);
     harness.interfaces(vec![ethernet("eth0")]);
+    harness.press(KeyCode::Up);
     harness.press(KeyCode::Char('e'));
     harness.press(KeyCode::Down);
     harness.type_text("1.1.1.1");

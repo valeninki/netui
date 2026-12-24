@@ -5,8 +5,9 @@ use super::mock_bus::{
     PrivateBus,
     wpa_supplicant::{Bss, MockWpaSupplicant, profile_path},
 };
-use crate::backend::{
-    WifiBackend, WifiNetwork, WifiSecurity, wpa_supplicant::WpaSupplicantBackend,
+use crate::{
+    app::{App, BackendEvent, InputMode, SelectedNetworkAction},
+    backend::{WifiBackend, WifiNetwork, WifiSecurity, wpa_supplicant::WpaSupplicantBackend},
 };
 
 type Interfaces = Vec<(Vec<Bss>, Vec<(&'static str, &'static str)>)>;
@@ -136,6 +137,50 @@ async fn a_reused_profile_number_does_not_forget_another_network() {
 
     assert!(backend.forget_network(&home).await.is_err());
     assert!(mock.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_reused_profile_number_does_not_forget_a_name_that_only_looks_the_same() {
+    let (_bus, mock, backend) = start(vec![(
+        vec![bss(b"x\xfe", -40, &["wpa-psk"])],
+        vec![("78fe", "WPA-PSK")],
+    )])
+    .await;
+    let [row] = backend.get_networks().await.unwrap().try_into().unwrap();
+
+    mock.save(0, 0, ("78ff", "WPA-PSK")).await;
+
+    assert!(backend.forget_network(&row).await.is_err());
+    assert!(mock.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_confirmation_survives_a_refresh_only_while_its_profile_exists() {
+    let (_bus, mock, backend) = start(vec![(
+        vec![bss(b"home", -40, &["wpa-psk"])],
+        vec![("\"home\"", "WPA-PSK")],
+    )])
+    .await;
+    let home = row(&backend, "home", WifiSecurity::WpaPersonal).await;
+    let mut app = App::new();
+    let refresh = async |app: &mut App| {
+        let rows = backend.get_networks().await.unwrap();
+        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(rows));
+    };
+    refresh(&mut app).await;
+
+    app.forget_selected_network();
+    refresh(&mut app).await;
+    assert_eq!(
+        app.submit_confirmation(),
+        Some(SelectedNetworkAction::Forget { network: home })
+    );
+
+    app.forget_selected_network();
+    mock.save(0, 0, ("\"work\"", "WPA-PSK")).await;
+    refresh(&mut app).await;
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert_eq!(app.submit_confirmation(), None);
 }
 
 #[tokio::test]

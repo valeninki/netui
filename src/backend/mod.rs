@@ -15,6 +15,8 @@ use crate::app::BackendEvent;
 pub struct WifiNetwork {
     /// For messages and display. Lossy if the name is not UTF-8.
     pub ssid: String,
+    /// The name as it was broadcast.
+    pub ssid_bytes: Vec<u8>,
     pub signal_strength: u8,
     pub security: WifiSecurity,
     pub secure: bool,
@@ -26,6 +28,23 @@ impl WifiNetwork {
     pub fn is_known(&self) -> bool {
         self.objects.profile.is_some()
     }
+
+    pub fn id(&self) -> NetworkId {
+        NetworkId {
+            ssid: self.ssid_bytes.clone(),
+            security: self.security,
+        }
+    }
+}
+
+/// What makes a network the same one in every refresh. Each has one row in the list.
+///
+/// The D-Bus objects cannot serve for this: they change when another adapter or access
+/// point becomes the better one for the same network.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NetworkId {
+    ssid: Vec<u8>,
+    security: WifiSecurity,
 }
 
 /// The D-Bus objects behind one row.
@@ -147,12 +166,12 @@ impl WifiSecurity {
     }
 }
 
-/// The rows of the network list: one per SSID, as raw bytes, and security type.
-pub(crate) type NetworkRows = BTreeMap<(Vec<u8>, WifiSecurity), WifiNetwork>;
+/// The rows of the network list.
+pub(crate) type NetworkRows = BTreeMap<NetworkId, WifiNetwork>;
 
 /// Adds a network to the list. If its row exists, the better of the two is kept whole, so
 /// that a row only shows what is true of the objects its actions use.
-pub(crate) fn add_network(rows: &mut NetworkRows, ssid: Vec<u8>, network: WifiNetwork) {
+pub(crate) fn add_network(rows: &mut NetworkRows, network: WifiNetwork) {
     let rank = |network: &WifiNetwork| {
         (
             network.connected,
@@ -161,7 +180,7 @@ pub(crate) fn add_network(rows: &mut NetworkRows, ssid: Vec<u8>, network: WifiNe
         )
     };
 
-    rows.entry((ssid, network.security))
+    rows.entry(network.id())
         .and_modify(|existing| {
             if rank(&network) > rank(existing) {
                 *existing = network.clone();
@@ -400,6 +419,13 @@ fn dbus_error(error: zbus::Error) -> BackendError {
     BackendError::Operation(error.to_string())
 }
 
+fn no_saved_profile(network: &WifiNetwork) -> BackendError {
+    BackendError::Unavailable(format!(
+        "no saved profile exists for Wi-Fi network {:?}",
+        network.ssid
+    ))
+}
+
 fn generic_error(error: impl Display) -> BackendError {
     BackendError::Operation(error.to_string())
 }
@@ -414,7 +440,7 @@ mod tests {
     fn rows(found: impl IntoIterator<Item = WifiNetwork>) -> Vec<WifiNetwork> {
         let mut rows = NetworkRows::new();
         for network in found {
-            add_network(&mut rows, network.ssid.clone().into_bytes(), network);
+            add_network(&mut rows, network);
         }
         rows.into_values().collect()
     }
@@ -466,8 +492,11 @@ mod tests {
     fn names_that_only_look_the_same_as_text_stay_separate() {
         let mut found = NetworkRows::new();
         for ssid in [b"caf\xe8", b"caf\xe9"] {
-            let shown = String::from_utf8_lossy(ssid);
-            add_network(&mut found, ssid.to_vec(), secured(&shown, 50));
+            let network = WifiNetwork {
+                ssid_bytes: ssid.to_vec(),
+                ..secured(&String::from_utf8_lossy(ssid), 50)
+            };
+            add_network(&mut found, network);
         }
 
         assert_eq!(found.len(), 2);

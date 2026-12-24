@@ -11,7 +11,7 @@ use super::mock_bus::{
     wait_for_event,
 };
 use crate::{
-    app::{BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent},
+    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, SelectedNetworkAction},
     backend::{
         BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity, iwd::IwdBackend,
     },
@@ -73,6 +73,7 @@ fn row(station: u32, ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetw
 
     WifiNetwork {
         ssid: ssid.into(),
+        ssid_bytes: ssid.into(),
         signal_strength: signal,
         security,
         secure: security.is_secure(),
@@ -422,21 +423,60 @@ async fn forgets_the_saved_profile_of_a_visible_network() {
 }
 
 #[tokio::test]
-async fn forgets_a_network_that_iwd_saved_after_it_was_listed() {
+async fn a_network_saved_after_it_was_listed_can_be_forgotten_once_it_is_listed_again() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("home", "psk", -4000)])],
         Vec::new(),
     )
     .await;
-    let home = listed(&backend, "home").await;
+    let before = listed(&backend, "home").await;
     connect(&backend, "home", "correct horse").await.unwrap();
 
-    backend.forget_network(&home).await.unwrap();
+    assert!(backend.forget_network(&before).await.is_err());
+    assert!(iwd.is_saved("home", "psk"));
 
+    let after = listed(&backend, "home").await;
+    backend.forget_network(&after).await.unwrap();
     assert_eq!(
         iwd.calls().last(),
         Some(&format!("Forget {}", known_path("home", "psk")))
     );
+}
+
+#[tokio::test]
+async fn a_confirmation_survives_a_refresh_only_while_its_network_is_listed() {
+    let (_bus, iwd, backend) = start(
+        vec![station(
+            3,
+            vec![
+                network("Cafe", "psk", -6000).known(),
+                network("Cafe", "open", -4000).known(),
+            ],
+        )],
+        Vec::new(),
+    )
+    .await;
+    let [_, secured] = twins(&backend).await;
+    let mut app = App::new();
+    let refresh = async |app: &mut App| {
+        let rows = backend.get_networks().await.unwrap();
+        app.apply_backend_event(BackendEvent::WifiNetworksUpdated(rows));
+    };
+    refresh(&mut app).await;
+    app.next_selection();
+
+    app.forget_selected_network();
+    refresh(&mut app).await;
+    assert_eq!(
+        app.submit_confirmation(),
+        Some(SelectedNetworkAction::Forget { network: secured })
+    );
+
+    app.forget_selected_network();
+    iwd.lose(&network_path(3, "Cafe", "psk"));
+    refresh(&mut app).await;
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert_eq!(app.submit_confirmation(), None);
 }
 
 #[tokio::test]
@@ -460,10 +500,8 @@ async fn forgetting_the_connected_network_takes_the_station_offline() {
     .expect("station stayed connected");
 }
 
-// iwd has no `KnownNetwork` property on an unsaved network, so netui reports the failed
-// property read instead of "no saved profile".
 #[tokio::test]
-async fn b17_forgetting_an_unsaved_network_reports_a_property_error() {
+async fn forgetting_an_unsaved_network_says_that_it_has_no_profile() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("cafe", "open", -4000)])],
         Vec::new(),
@@ -473,10 +511,7 @@ async fn b17_forgetting_an_unsaved_network_reports_a_property_error() {
     let cafe = listed(&backend, "cafe").await;
     let message = error(backend.forget_network(&cafe).await);
 
-    assert!(
-        message.contains("org.freedesktop.DBus.Error.Failed"),
-        "{message}"
-    );
+    assert!(message.contains("no saved profile"), "{message}");
     assert!(iwd.calls().is_empty());
 }
 

@@ -12,6 +12,7 @@ use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
+    no_saved_profile,
 };
 
 pub const IWD_SERVICE: &str = "net.connman.iwd";
@@ -545,8 +546,8 @@ impl WifiBackend for IwdBackend {
 
                 add_network(
                     &mut rows,
-                    ssid.clone().into_bytes(),
                     WifiNetwork {
+                        ssid_bytes: ssid.clone().into_bytes(),
                         ssid,
                         signal_strength: iwd_signal_to_percentage(signal),
                         security,
@@ -596,18 +597,11 @@ impl WifiBackend for IwdBackend {
     }
 
     async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
-        let profile = match &network.objects.profile {
-            Some(profile) => profile.clone(),
-            // iwd may have saved the network since the row was read.
-            None => self
-                .network_proxy(network.objects.network.clone())
-                .await?
-                .known_network()
-                .await
-                .map_err(dbus_error)?,
+        let Some(profile) = &network.objects.profile else {
+            return Err(no_saved_profile(network));
         };
 
-        self.known_network_proxy(profile)
+        self.known_network_proxy(profile.clone())
             .await?
             .forget()
             .await

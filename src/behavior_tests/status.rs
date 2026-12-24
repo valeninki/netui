@@ -160,11 +160,18 @@ fn actions_carry_the_raw_ssid() {
             password: String::new(),
         })
     );
-    assert_eq!(saved.app.forget_selected_network(), Some(known(RAW, 80)));
+    saved.app.forget_selected_network();
+    assert_eq!(
+        saved.app.submit_confirmation(),
+        Some(SelectedNetworkAction::Forget {
+            network: known(RAW, 80)
+        })
+    );
 
     let mut online = Harness::with_networks(vec![connected(RAW, 80)]);
+    assert_eq!(online.app.toggle_selected_network(), None);
     assert_eq!(
-        online.app.toggle_selected_network(),
+        online.app.submit_confirmation(),
         Some(SelectedNetworkAction::Disconnect {
             network: connected(RAW, 80)
         })
