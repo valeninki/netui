@@ -3,6 +3,7 @@ name = "netui"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+default-run = "netui"
 
 [workspace]
 members = ["netui-helper"]

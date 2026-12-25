@@ -20,6 +20,13 @@ pub enum Link {
     },
 }
 
+impl Link {
+    pub fn interface(&self) -> &InterfaceName {
+        let (Self::Ethernet { interface } | Self::Wifi { interface, .. }) = self;
+        interface
+    }
+}
+
 /// A kernel interface name that networkd accepts in `Name=` and takes literally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceName(String);

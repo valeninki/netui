@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[[bin]]
+name = "netui-helper"
+path = "src/main.rs"
+# It knows the real bus and directory, so no test is built from it.
+test = false
+
 [dependencies]
+futures-util = "0.3"
 rustix = { version = "1", features = ["fs", "process"] }
+serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

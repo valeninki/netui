@@ -49,9 +49,8 @@ const DEFAULT_ROUTE_METRIC: u32 = 1024;
 
 /// The text that applies `profile` to `link`.
 pub fn write(link: &Link, profile: &Profile, base: Base) -> String {
-    let (Link::Ethernet { interface } | Link::Wifi { interface, .. }) = link;
     // An empty value clears what the user's own file has set.
-    let mut text = format!("[Match]\nName=\nName={}\n", interface.as_str());
+    let mut text = format!("[Match]\nName=\nName={}\n", link.interface().as_str());
     if let Link::Wifi { ssid, .. } = link {
         text += &format!("SSID=\nSSID={}\n", quote_pattern(ssid.as_str()));
     }

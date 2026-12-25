@@ -4,16 +4,22 @@
 //! The types can only hold values that have passed their checks, so [`file::write`] cannot
 //! fail and needs no checks of its own.
 //!
-//! [`store`] is for the helper only. It puts the files into a directory that it is given.
-//! Nothing here knows the real one, so no test can reach it.
+//! The other modules are for the helper only: [`store`] writes the files, [`own_file`] finds
+//! the user's file that a profile is based on, and [`service`] takes the calls from netui. They
+//! are given the bus and the directories. Nothing here knows the real ones, so no test can
+//! reach them.
 
 mod dir;
 pub mod file;
 mod link;
 #[cfg(test)]
 mod networkd;
+pub mod own_file;
 mod profile;
+pub mod service;
 pub mod store;
+#[cfg(test)]
+mod test_directories;
 
 pub use link::{InterfaceName, Link, Ssid};
 pub use profile::{DnsOverTlsMode, DnsServers, Profile, StaticAddress};

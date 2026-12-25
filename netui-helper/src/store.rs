@@ -63,10 +63,16 @@ pub struct OwnFile {
 /// What [`Store::recover`] has found.
 #[derive(Debug)]
 pub struct Recovery {
-    /// networkd may have loaded something else than what is there now.
-    pub must_reload: bool,
+    /// Links for which networkd may have loaded something else than what is there now.
+    pub changed: Vec<Link>,
     /// Profiles that were left as they are. The others are fine.
     pub failures: Vec<Error>,
+}
+
+impl Recovery {
+    pub fn must_reload(&self) -> bool {
+        !self.changed.is_empty()
+    }
 }
 
 /// The names that belong to one profile.
@@ -175,6 +181,22 @@ impl Store {
         Ok(Self { directory })
     }
 
+    /// The user's own file that the profile with the file `name` is based on. `None` if
+    /// `name` is not one of netui's.
+    pub fn base_of(&self, name: &str) -> Result<Option<PathBuf>, Error> {
+        let Some(link) = Names::link_of(name) else {
+            return Ok(None);
+        };
+        let directory = Names::new(&link).directory;
+        match self.directory.subdirectory(&directory)? {
+            Some(version) => version.link_target(BASE).map(Some),
+            None => Err(Error::Untrusted {
+                name: name.into(),
+                reason: "it was removed. Run \"networkctl reload\"",
+            }),
+        }
+    }
+
     /// Puts a profile into use, for now. It has to be kept, or it is undone.
     ///
     /// If this fails, everything is as before.
@@ -280,12 +302,13 @@ impl Store {
     /// at the start, when nobody is left who could keep a change.
     pub fn recover(&mut self) -> Result<Recovery, Error> {
         let mut recovery = Recovery {
-            must_reload: false,
+            changed: Vec::new(),
             failures: Vec::new(),
         };
         for link in self.links()? {
             match self.settle(&Names::new(&link)) {
-                Ok(must_reload) => recovery.must_reload |= must_reload,
+                Ok(true) => recovery.changed.push(link),
+                Ok(false) => {}
                 Err(error) => recovery.failures.push(error),
             }
         }

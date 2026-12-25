@@ -506,8 +506,12 @@ dependencies = [
 name = "netui-helper"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "rustix 1.1.4",
+ "serde_json",
  "thiserror",
+ "tokio",
+ "zbus",
 ]
 
 [[package]]

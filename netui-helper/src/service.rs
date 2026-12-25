@@ -1,0 +1,539 @@
+//! The D-Bus service through which netui changes profiles.
+//!
+//! [`Interface`] takes the calls, several at a time. It checks the arguments and asks polkit,
+//! and passes on what is allowed to the one [`Worker`]. Only that one changes anything, one
+//! request after the other.
+//!
+//! A change is on trial until its caller keeps it. It is undone if the caller says so, leaves
+//! the bus or takes too long, and also if the helper is told to stop. If the helper crashes,
+//! or cannot undo a change, systemd starts it again, and [`Worker::recover`] does the rest.
+
+mod polkit;
+mod systemd;
+
+use std::{pin::pin, time::Duration};
+
+use futures_util::StreamExt;
+use thiserror::Error;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, sleep, timeout_at},
+};
+use zbus::{
+    Connection,
+    fdo::{self, DBusProxy, NameOwnerChangedStream},
+    interface,
+    message::Header,
+    names::OwnedUniqueName,
+};
+
+use crate::{
+    DnsOverTlsMode, DnsServers, InterfaceName, Invalid, Link, Profile, Ssid, StaticAddress,
+    own_file::{self, Directories},
+    store::{self, OwnFile, Store},
+};
+use polkit::Polkit;
+use systemd::Systemd;
+
+pub const NAME: &str = "dev.valentinus.netui1";
+pub const PATH: &str = "/dev/valentinus/netui1";
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// For networkd and resolved to answer.
+    pub answer: Duration,
+    /// For polkit to answer, which can mean that a person types a password.
+    pub authorize: Duration,
+    /// For a change to be kept. The caller is expected to be much faster, so this is only for
+    /// one that hangs.
+    pub trial: Duration,
+    /// How long the helper goes on running without anything to do.
+    pub idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            answer: Duration::from_secs(10),
+            authorize: Duration::from_secs(120),
+            trial: Duration::from_secs(180),
+            idle: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error(transparent)]
+    Invalid(#[from] Invalid),
+    #[error("{0}")]
+    Argument(&'static str),
+    #[error("Not authorized: {0}")]
+    NotAuthorized(String),
+    #[error("Not authorized: polkit has to ask for a password, but cannot")]
+    AuthorizationRequired,
+    #[error("Another change has not been kept or undone yet")]
+    Busy,
+    #[error("There is no change of yours to keep or undo")]
+    NoTrial,
+    #[error("The caller is gone")]
+    CallerLeft,
+    #[error("{given} is another name of {name}. A profile needs the main one")]
+    OtherName { given: String, name: String },
+    #[error("systemd-networkd does not manage {0}")]
+    NotManaged(String),
+    #[error("{interface} is of type {link_type:?}, which does not go with this profile")]
+    OtherType {
+        interface: String,
+        link_type: String,
+    },
+    #[error("{0} is not running")]
+    NotRunning(&'static str),
+    #[error("{0} did not finish in time")]
+    NoAnswer(&'static str),
+    #[error("{service}: {source}")]
+    Service {
+        service: &'static str,
+        source: zbus::Error,
+    },
+    #[error("D-Bus: {0}")]
+    Bus(#[from] zbus::Error),
+    #[error(transparent)]
+    Store(#[from] store::Error),
+    #[error(transparent)]
+    OwnFile(#[from] own_file::Error),
+    #[error("The helper is stopping. Try again")]
+    Stopping,
+}
+
+impl From<fdo::Error> for Error {
+    fn from(error: fdo::Error) -> Self {
+        Self::Bus(error.into())
+    }
+}
+
+impl From<Error> for fdo::Error {
+    fn from(error: Error) -> Self {
+        let message = error.to_string();
+        match error {
+            Error::Invalid(_) | Error::Argument(_) => Self::InvalidArgs(message),
+            Error::NotAuthorized(_) => Self::AccessDenied(message),
+            Error::AuthorizationRequired => Self::InteractiveAuthorizationRequired(message),
+            _ => Self::Failed(message),
+        }
+    }
+}
+
+/// Offers the service on `bus`, until there is nothing to do for a while or `stop` is ready.
+///
+/// If this fails, it has to be started again to finish what is left.
+pub async fn run(
+    bus: Connection,
+    directories: Directories,
+    limits: Limits,
+    stop: impl Future<Output = ()>,
+) -> Result<(), Error> {
+    let mut worker = Worker {
+        store: Store::open(&directories.netui)?,
+        directories,
+        systemd: Systemd::new(&bus, limits.answer).await?,
+        bus: bus.clone(),
+        limits,
+        trial: None,
+    };
+    // Before anyone can call: what a caller finds must not be a change that nobody kept.
+    worker.recover().await?;
+
+    let (sender, requests) = mpsc::channel(1);
+    let interface = Interface {
+        requests: sender,
+        polkit: Polkit::new(&bus, limits.authorize).await?,
+    };
+    bus.object_server().at(PATH, interface).await?;
+    bus.request_name(NAME).await?;
+    worker.work(requests, stop).await
+}
+
+enum Action {
+    Apply(Link, Profile),
+    Remove(Link),
+    Keep,
+    Revert,
+}
+
+struct Request {
+    action: Action,
+    caller: OwnedUniqueName,
+    answer: oneshot::Sender<fdo::Result<()>>,
+}
+
+struct Interface {
+    requests: mpsc::Sender<Request>,
+    polkit: Polkit,
+}
+
+/// An empty `ssid` stands for a wired link.
+#[interface(name = "dev.valentinus.netui1")]
+impl Interface {
+    /// Puts a profile into use. The caller has to keep it, or it is undone.
+    ///
+    /// `address`, `gateway` and each of `dns_servers` are the 4 bytes of an IPv4 address.
+    /// Without an address, the first two are empty and `prefix` is 0. `dns_over_tls` is 0 for
+    /// the default, 1 for off and 2 for strict.
+    #[expect(clippy::too_many_arguments)]
+    async fn apply(
+        &self,
+        interface: &str,
+        ssid: Vec<u8>,
+        address: Vec<u8>,
+        gateway: Vec<u8>,
+        prefix: u8,
+        dns_servers: Vec<Vec<u8>>,
+        dns_over_tls: u8,
+        #[zbus(header)] call: Header<'_>,
+    ) -> fdo::Result<()> {
+        let link = parse_link(interface, &ssid)?;
+        let profile = Profile {
+            address: parse_address(&address, prefix, &gateway)?,
+            dns_servers: parse_dns_servers(&dns_servers)?,
+            dns_over_tls: parse_dns_over_tls(dns_over_tls)?,
+        };
+        self.request(Action::Apply(link, profile), &call).await
+    }
+
+    /// Takes a profile out of use for good. This need not be kept.
+    async fn remove(
+        &self,
+        interface: &str,
+        ssid: Vec<u8>,
+        #[zbus(header)] call: Header<'_>,
+    ) -> fdo::Result<()> {
+        let link = parse_link(interface, &ssid)?;
+        self.request(Action::Remove(link), &call).await
+    }
+
+    /// Keeps the caller's last change.
+    async fn keep(&self, #[zbus(header)] call: Header<'_>) -> fdo::Result<()> {
+        self.request(Action::Keep, &call).await
+    }
+
+    /// Undoes the caller's last change.
+    async fn revert(&self, #[zbus(header)] call: Header<'_>) -> fdo::Result<()> {
+        self.request(Action::Revert, &call).await
+    }
+}
+
+impl Interface {
+    async fn request(&self, action: Action, call: &Header<'_>) -> fdo::Result<()> {
+        // The worker counts these to know whether a call is in progress.
+        let requests = self.requests.clone();
+        // The bus sets the sender, so it cannot be forged.
+        let caller = call.sender().ok_or(Error::CallerLeft)?.to_owned();
+        match action {
+            Action::Apply(..) | Action::Remove(_) => self.polkit.authorize(&caller, call).await?,
+            // The worker checks that it is the caller's own change.
+            Action::Keep | Action::Revert => {}
+        }
+
+        let (answer, answered) = oneshot::channel();
+        let request = Request {
+            action,
+            caller: caller.into(),
+            answer,
+        };
+        // If this fails, the request is dropped, and there is no answer either.
+        let _ = requests.send(request).await;
+        answered.await.map_err(|_| Error::Stopping)?
+    }
+}
+
+fn parse_link(interface: &str, ssid: &[u8]) -> Result<Link, Error> {
+    let interface = InterfaceName::new(interface)?;
+    Ok(if ssid.is_empty() {
+        Link::Ethernet { interface }
+    } else {
+        let ssid = Ssid::new(ssid)?;
+        Link::Wifi { interface, ssid }
+    })
+}
+
+fn parse_ip(bytes: &[u8]) -> Result<std::net::Ipv4Addr, Error> {
+    let bytes: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| Error::Argument("An IPv4 address must have 4 bytes"))?;
+    Ok(bytes.into())
+}
+
+fn parse_address(
+    address: &[u8],
+    prefix: u8,
+    gateway: &[u8],
+) -> Result<Option<StaticAddress>, Error> {
+    if address.is_empty() && gateway.is_empty() && prefix == 0 {
+        return Ok(None);
+    }
+    let address = StaticAddress::new(parse_ip(address)?, prefix, parse_ip(gateway)?)?;
+    Ok(Some(address))
+}
+
+fn parse_dns_servers(servers: &[Vec<u8>]) -> Result<DnsServers, Error> {
+    let servers: Result<_, Error> = servers.iter().map(|server| parse_ip(server)).collect();
+    Ok(DnsServers::new(servers?)?)
+}
+
+fn parse_dns_over_tls(mode: u8) -> Result<DnsOverTlsMode, Error> {
+    match mode {
+        0 => Ok(DnsOverTlsMode::Default),
+        1 => Ok(DnsOverTlsMode::Off),
+        2 => Ok(DnsOverTlsMode::Strict),
+        _ => Err(Error::Argument("The DNS-over-TLS mode must be 0, 1 or 2")),
+    }
+}
+
+/// A change that has not been kept yet.
+struct Trial {
+    link: Link,
+    caller: OwnedUniqueName,
+    /// Has an item once the caller has left the bus, and ends if the bus itself is gone.
+    caller_left: NameOwnerChangedStream,
+    deadline: Instant,
+}
+
+/// Returns when a change has to be undone. Never, if there is none.
+async fn overdue(trial: &mut Option<Trial>) {
+    match trial {
+        Some(trial) => {
+            let _ = timeout_at(trial.deadline, trial.caller_left.next()).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Why a request was not carried out.
+enum Failure {
+    /// What was asked for is not in use.
+    Refused(Error),
+    /// networkd may be using something else than the files say. The helper has to start over.
+    Unfinished(Error),
+}
+
+impl<E: Into<Error>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+struct Worker {
+    bus: Connection,
+    systemd: Systemd,
+    directories: Directories,
+    store: Store,
+    limits: Limits,
+    trial: Option<Trial>,
+}
+
+impl Worker {
+    /// Undoes what a helper before this one has left on trial, and has networkd load the
+    /// files if that one did not get to it.
+    async fn recover(&mut self) -> Result<(), Error> {
+        let recovery = self.store.recover()?;
+        for failure in &recovery.failures {
+            eprintln!("{failure}");
+        }
+        if recovery.must_reload() {
+            self.load(&recovery.changed).await?;
+        }
+        Ok(())
+    }
+
+    async fn work(
+        mut self,
+        mut requests: mpsc::Receiver<Request>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
+        let mut stop = pin!(stop);
+        loop {
+            tokio::select! {
+                Some(request) = requests.recv() => self.handle(request).await?,
+                () = overdue(&mut self.trial) => self.undo().await?,
+                () = sleep(self.limits.idle), if self.trial.is_none() => {
+                    if self.leave(&requests).await? {
+                        return Ok(());
+                    }
+                }
+                () = &mut stop => return self.undo().await,
+            }
+        }
+    }
+
+    async fn handle(&mut self, request: Request) -> Result<(), Error> {
+        let Request {
+            action,
+            caller,
+            answer,
+        } = request;
+        let result = match action {
+            Action::Apply(link, profile) => self.apply(link, &profile, caller).await,
+            Action::Remove(link) => self.remove(&link).await,
+            Action::Keep => self.keep(&caller),
+            Action::Revert => self.revert(&caller).await,
+        };
+
+        // Nobody may be waiting for the answer any more. If the caller itself is gone, its
+        // change is undone.
+        match result {
+            Ok(()) => {
+                let _ = answer.send(Ok(()));
+            }
+            Err(Failure::Refused(error)) => {
+                let _ = answer.send(Err(error.into()));
+            }
+            Err(Failure::Unfinished(error)) => {
+                let _ = answer.send(Err(fdo::Error::Failed(error.to_string())));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply(
+        &mut self,
+        link: Link,
+        profile: &Profile,
+        caller: OwnedUniqueName,
+    ) -> Result<(), Failure> {
+        if self.trial.is_some() {
+            return Err(Error::Busy.into());
+        }
+        let caller_left = self.watch(&caller).await?;
+        let own = self.own_file(&link, profile).await?;
+
+        self.store.apply(&link, profile, &own)?;
+        self.trial = Some(Trial {
+            link: link.clone(),
+            caller,
+            caller_left,
+            deadline: Instant::now() + self.limits.trial,
+        });
+
+        let loaded = async {
+            self.systemd.reload().await?;
+            self.systemd.renew_dns(link.interface()).await
+        };
+        if let Err(error) = loaded.await {
+            self.undo().await.map_err(Failure::Unfinished)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Notices when `caller` leaves the bus. Fails if it already has.
+    async fn watch(&self, caller: &OwnedUniqueName) -> Result<NameOwnerChangedStream, Error> {
+        let bus = DBusProxy::new(&self.bus).await?;
+        let left = bus
+            .receive_name_owner_changed_with_args(&[(0, caller.as_str())])
+            .await?;
+        // Only now, so that there is no moment at which it can leave unnoticed.
+        if bus.name_has_owner(caller.as_ref().into()).await? {
+            Ok(left)
+        } else {
+            Err(Error::CallerLeft)
+        }
+    }
+
+    async fn own_file(&self, link: &Link, profile: &Profile) -> Result<OwnFile, Error> {
+        let interface = link.interface();
+        let description = self.systemd.describe(interface).await?;
+        match (link, description.link_type.as_str()) {
+            (Link::Ethernet { .. }, "ether") | (Link::Wifi { .. }, "wlan") => {}
+            (_, link_type) => {
+                return Err(Error::OtherType {
+                    interface: interface.as_str().into(),
+                    link_type: link_type.into(),
+                });
+            }
+        }
+        let Some(file) = description.file else {
+            return Err(Error::NotManaged(interface.as_str().into()));
+        };
+        Ok(self.directories.find(&self.store, &file, profile)?)
+    }
+
+    async fn remove(&mut self, link: &Link) -> Result<(), Failure> {
+        if self.trial.is_some() {
+            return Err(Error::Busy.into());
+        }
+        if self.store.remove(link)? {
+            let changed = std::slice::from_ref(link);
+            self.load(changed).await.map_err(Failure::Unfinished)?;
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, caller: &OwnedUniqueName) -> Result<(), Failure> {
+        let link = self.trial_of(caller)?.link.clone();
+        self.store.keep(&link)?;
+        self.trial = None;
+        Ok(())
+    }
+
+    async fn revert(&mut self, caller: &OwnedUniqueName) -> Result<(), Failure> {
+        self.trial_of(caller)?;
+        self.undo().await.map_err(Failure::Unfinished)
+    }
+
+    fn trial_of(&self, caller: &OwnedUniqueName) -> Result<&Trial, Error> {
+        self.trial
+            .as_ref()
+            .filter(|trial| trial.caller == *caller)
+            .ok_or(Error::NoTrial)
+    }
+
+    /// Goes back to what was there before the change on trial, if there is one.
+    async fn undo(&mut self) -> Result<(), Error> {
+        let Some(trial) = self.trial.take() else {
+            return Ok(());
+        };
+        self.store.undo(&trial.link)?;
+        self.load(&[trial.link]).await
+    }
+
+    /// Makes networkd use the files as they are now, after going back to what was there for
+    /// the links in `changed`.
+    async fn load(&mut self, changed: &[Link]) -> Result<(), Error> {
+        self.systemd.reload().await?;
+        // Only now. Until networkd has loaded the files, what is left tells `recover` that it
+        // still has to.
+        if let Err(error) = self.store.clean_up() {
+            eprintln!("{error}");
+        }
+        for link in changed {
+            // There is nothing to go back to if this fails. An interface can also be gone.
+            if let Err(error) = self.systemd.renew_dns(link.interface()).await {
+                eprintln!("{error}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives up the name on the bus, so that the next call starts another helper. Returns
+    /// false if there is something to do after all.
+    async fn leave(&self, requests: &mpsc::Receiver<Request>) -> Result<bool, Error> {
+        // One is the interface's own.
+        let is_idle = || requests.sender_strong_count() == 1;
+        if !is_idle() {
+            return Ok(false);
+        }
+        self.bus.release_name(NAME).await?;
+        // The bus may have passed on a call just before that.
+        sleep(Duration::from_millis(100)).await;
+        if is_idle() {
+            return Ok(true);
+        }
+        self.bus.request_name(NAME).await?;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests;

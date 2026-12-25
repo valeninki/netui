@@ -365,7 +365,7 @@ fn a_change_that_fails_does_not_hide_a_removal_that_was_not_loaded() {
     assert!(store.apply(&home(), &new(), &twice).is_err());
 
     assert!(directories.loaded().is_empty());
-    assert!(store.recover().unwrap().must_reload);
+    assert!(store.recover().unwrap().must_reload());
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +528,7 @@ fn stop_and_recover(
         assert!(recovery.failures.is_empty(), "{context}");
         assert_eq!(&directories.loaded(), expected, "{context}");
         assert!(
-            recovery.must_reload || &networkd == expected,
+            recovery.must_reload() || &networkd == expected,
             "{context}: networkd is not told"
         );
 
@@ -540,7 +540,7 @@ fn stop_and_recover(
             assert_eq!(left, [HOME, HOME_DIRECTORY], "{context}");
         }
         assert!(!is_on_trial(&directories), "{context}");
-        assert!(!store.recover().unwrap().must_reload, "{context}");
+        assert!(!store.recover().unwrap().must_reload(), "{context}");
 
         if !is_recovery_stopped {
             return is_work_stopped;
@@ -579,7 +579,7 @@ fn recovery_covers_every_profile_and_nothing_else() {
 
     let mut store = directories.open();
     let recovery = store.recover().unwrap();
-    assert!(recovery.must_reload);
+    assert!(recovery.must_reload());
     assert!(recovery.failures.is_empty());
     store.clean_up().unwrap();
     assert_eq!(directories.tree(), before);
@@ -761,7 +761,7 @@ fn one_profile_that_cannot_be_recovered_does_not_stop_the_others() {
     fs::write(directories.at(HOME), "mine").unwrap();
 
     let recovery = store.recover().unwrap();
-    assert!(recovery.must_reload);
+    assert!(recovery.must_reload());
     assert_eq!(
         recovery.failures[0].to_string(),
         format!("{HOME} cannot be used: netui did not create it")

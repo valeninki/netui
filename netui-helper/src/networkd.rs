@@ -12,6 +12,14 @@ pub struct Match {
 }
 
 impl Match {
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.names.is_empty()
+            || self
+                .names
+                .iter()
+                .any(|pattern| fits(pattern.as_bytes(), name.as_bytes()))
+    }
+
     pub fn matches_ssid(&self, ssid: &str) -> bool {
         self.ssids.is_empty()
             || self.ssids.iter().any(|pattern| {
