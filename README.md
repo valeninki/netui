@@ -70,6 +70,46 @@ cargo build --release
 
 The binary is written to `target/release/netui`.
 
+### The helper
+
+netui runs as your own user. `netui-helper` is a small root service that will apply network
+profiles for it, through files for `systemd-networkd`. netui does not call it yet.
+
+D-Bus starts it when needed, and it asks polkit for an administrator before it changes
+anything. It needs `systemd-networkd`, `systemd-resolved` and polkit.
+
+**NixOS module.** The helper is installed if `programs.netui.enable` and
+`systemd.network.enable` are set. It turns on polkit.
+
+```nix
+{
+  imports = [ inputs.netui.nixosModules.default ];
+  programs.netui.enable = true;
+  # programs.netui.helper.enable = false; # netui without the helper
+}
+```
+
+**Other distributions.** Build as your own user, then install as root:
+
+```sh
+cargo build --release --workspace
+sudo ./dist/install.sh
+```
+
+The script installs only the helper, not netui:
+
+| File | Purpose |
+| --- | --- |
+| `/usr/local/libexec/netui-helper` | The program |
+| `/etc/systemd/system/netui-helper.service` | The unit and its sandbox |
+| `/usr/local/share/dbus-1/system-services/dev.valentinus.netui1.service` | Start on demand |
+| `/etc/dbus-1/system.d/dev.valentinus.netui1.conf` | Who may call it |
+| `/usr/share/polkit-1/actions/dev.valentinus.netui1.policy` | Who may change profiles |
+
+`sudo ./dist/install.sh --uninstall` removes them.
+
+`nix run`, Nix on another distribution and `cargo install` give you netui without the helper.
+
 ### Runtime prerequisites
 
 `netui` is intended for systems running:

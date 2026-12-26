@@ -21,6 +21,7 @@
         { config, lib, pkgs, ... }:
         let
           cfg = config.programs.netui;
+          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
         in
         {
           options.programs.netui = {
@@ -28,15 +29,41 @@
 
             package = lib.mkOption {
               type = lib.types.package;
-              default = self.packages.${pkgs.stdenv.hostPlatform.system}.netui;
+              default = packages.netui;
               defaultText = lib.literalExpression "inputs.netui.packages.\${pkgs.stdenv.hostPlatform.system}.netui";
               description = "The netui package to install.";
             };
+
+            helper = {
+              enable = lib.mkOption {
+                type = lib.types.bool;
+                default = config.systemd.network.enable;
+                defaultText = lib.literalExpression "config.systemd.network.enable";
+                description = ''
+                  Whether to install netui-helper, the root service that changes network
+                  profiles for netui. It also turns on polkit.
+                '';
+              };
+
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = packages.netui-helper;
+                defaultText = lib.literalExpression "inputs.netui.packages.\${pkgs.stdenv.hostPlatform.system}.netui-helper";
+                description = "The netui-helper package to install.";
+              };
+            };
           };
 
-          config = lib.mkIf cfg.enable {
-            environment.systemPackages = [ cfg.package ];
-          };
+          config = lib.mkIf cfg.enable (lib.mkMerge [
+            { environment.systemPackages = [ cfg.package ]; }
+            (lib.mkIf cfg.helper.enable {
+              security.polkit.enable = true;
+              # polkit finds its actions through the system packages.
+              environment.systemPackages = [ cfg.helper.package ];
+              services.dbus.packages = [ cfg.helper.package ];
+              systemd.packages = [ cfg.helper.package ];
+            })
+          ]);
         };
     in
     (flake-utils.lib.eachDefaultSystem
@@ -59,14 +86,39 @@
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
           netui = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
+            # netui only. The helper is of no use without the files of its own package.
+            cargoExtraArgs = "--locked --package netui";
+            cargoTestExtraArgs = "--workspace";
             # The tests start a private dbus-daemon.
             nativeCheckInputs = [ pkgs.dbus ];
+          });
+          netui-helper = craneLib.buildPackage (commonArgs // {
+            inherit cargoArtifacts;
+            pname = "netui-helper";
+            cargoExtraArgs = "--locked --package netui-helper";
+            nativeCheckInputs = [ pkgs.dbus ];
+            postInstall = ''
+              install -D $out/bin/netui-helper $out/libexec/netui-helper
+              rm -r $out/bin
+
+              install -D -m 0644 ${./dist/netui-helper.service} \
+                $out/lib/systemd/system/netui-helper.service
+              substituteInPlace $out/lib/systemd/system/netui-helper.service \
+                --replace-fail /usr/local/libexec $out/libexec
+              install -D -m 0644 ${./dist/dev.valentinus.netui1.service} \
+                $out/share/dbus-1/system-services/dev.valentinus.netui1.service
+              install -D -m 0644 ${./dist/dev.valentinus.netui1.conf} \
+                $out/share/dbus-1/system.d/dev.valentinus.netui1.conf
+              install -D -m 0644 ${./dist/dev.valentinus.netui1.policy} \
+                $out/share/polkit-1/actions/dev.valentinus.netui1.policy
+            '';
           });
         in
         {
           packages = {
             default = netui;
             netui = netui;
+            netui-helper = netui-helper;
           };
 
           devShells.default = craneLib.devShell {

@@ -1,0 +1,6 @@
+[D-BUS Service]
+Name=dev.valentinus.netui1
+# Never run: systemd starts the unit instead.
+Exec=/bin/false
+User=root
+SystemdService=netui-helper.service

@@ -1,0 +1,51 @@
+# D-Bus starts this on demand, and it exits when idle. There is nothing to enable.
+[Unit]
+Description=netui helper for network profiles
+# A change that could not be undone is finished by the next start, so never give up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=dbus
+BusName=dev.valentinus.netui1
+ExecStart=/usr/local/libexec/netui-helper
+Restart=on-failure
+RestartSec=1s
+# Waits longer each time, up to a minute.
+RestartSteps=6
+RestartMaxDelaySec=1min
+
+# networkd does not run as root and has to read what the helper writes.
+UMask=0022
+# The only place that can be written to. It has to outlive the helper.
+RuntimeDirectory=systemd/network
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+# Root without capabilities, no network, read-only system.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+# Not RestrictSUIDSGID=: it takes openat2 away, which the helper needs to open its directory.
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
