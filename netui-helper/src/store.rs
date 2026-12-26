@@ -17,8 +17,9 @@
 //! one is kept. `not-kept` travels with the new version, so after a crash it tells which of
 //! the two is which.
 //!
-//! What networkd has loaded can differ from the files while there is a `.swap` directory. It
-//! is therefore removed only after networkd has loaded them ([`Store::clean_up`]).
+//! What networkd has loaded can differ from the files while there is a `.swap` directory, and
+//! resolved may not have started over yet. It is therefore removed only after both are done
+//! ([`Store::clean_up`]).
 
 use std::{
     io,
@@ -168,7 +169,8 @@ struct Found {
 /// Holds networkd's directory open.
 ///
 /// After [`apply`](Self::apply), [`undo`](Self::undo) and [`remove`](Self::remove), networkd
-/// has to load the files, followed by [`clean_up`](Self::clean_up).
+/// has to load the files and resolved has to start over, followed by
+/// [`clean_up`](Self::clean_up).
 pub struct Store {
     directory: Dir,
 }
@@ -280,7 +282,8 @@ impl Store {
         Ok(found.is_linked || has_leftovers)
     }
 
-    /// Removes versions that are no longer in use, once networkd has loaded the others.
+    /// Removes versions that are no longer in use, once networkd has loaded the others and
+    /// resolved has started over. After that, [`recover`](Self::recover) finds nothing to do.
     pub fn clean_up(&mut self) -> Result<(), Error> {
         let mut result = Ok(());
         for link in self.links()? {

@@ -15,6 +15,7 @@ use std::{
 use serde_json::json;
 use zbus::{
     Connection, DBusError, interface,
+    message::Header,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
@@ -36,6 +37,8 @@ pub enum Failure {
     AlreadyReloading(String),
     #[zbus(name = "DBus.Error.AccessDenied")]
     AccessDenied(String),
+    #[zbus(name = "PolicyKit1.Error.Cancelled")]
+    Cancelled(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,19 @@ pub enum Answer {
     NeedsPerson,
     /// The person has not answered yet.
     Waits,
+}
+
+/// What does not get any further.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// networkd does not answer `Reload`.
+    Reload,
+    /// networkd does not answer `DescribeLink`.
+    DescribeLink,
+    /// resolved does not read what networkd has written.
+    ResolvedMode,
+    /// polkit does not answer `CancelCheckAuthorization`.
+    Cancel,
 }
 
 struct Link {
@@ -69,9 +85,17 @@ pub struct State {
     /// What networkd has loaded.
     networks: Vec<Network>,
     pub answer: Answer,
+    /// The person has not answered the questions of this caller yet.
+    pub waits_for: Option<String>,
+    /// The cancellation IDs of the questions that polkit is asking.
+    pub questions: Vec<String>,
+    /// Who has asked polkit last.
+    pub asked_by: Option<String>,
+    pub stuck: Option<Stuck>,
     /// `Reload` fails with these, the last one first.
     pub reload_failures: Vec<Failure>,
-    pub refuses_reset: bool,
+    /// That many times, `ResetServerFeatures` is refused.
+    pub reset_failures: usize,
     /// What was asked for, in this order.
     pub log: Vec<String>,
 }
@@ -169,8 +193,12 @@ impl System {
             ],
             networks: Vec::new(),
             answer: Answer::Yes,
+            waits_for: None,
+            questions: Vec::new(),
+            asked_by: None,
+            stuck: None,
             reload_failures: Vec::new(),
-            refuses_reset: false,
+            reset_failures: 0,
             log: Vec::new(),
         };
         state.load();
@@ -188,6 +216,18 @@ impl System {
         state.links[0].has_carrier = true;
     }
 
+    /// Takes `wlan0` out of the computer.
+    pub fn unplug(&self) {
+        self.state().links[0].name = "gone";
+    }
+
+    /// Returns once `call` is no longer stuck.
+    async fn wait_for(&self, call: Stuck) {
+        while self.state().stuck == Some(call) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The text that networkd uses for a link: that of the file and its drop-ins.
     pub fn text(&self, interface: &str) -> String {
         let state = self.state();
@@ -197,6 +237,13 @@ impl System {
 
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut self.state().log)
+    }
+
+    /// The same without the questions to polkit.
+    pub fn take_systemd_log(&self) -> Vec<String> {
+        let mut log = self.take_log();
+        log.retain(|entry| !entry.starts_with("system-bus-name"));
+        log
     }
 
     pub async fn start_networkd(&self, bus: &PrivateBus) -> Connection {
@@ -270,7 +317,8 @@ impl Networkd {
         Ok((i32::try_from(index).unwrap() + 1, link_path(index)))
     }
 
-    fn describe_link(&self, ifindex: i32) -> Result<String, Failure> {
+    async fn describe_link(&self, ifindex: i32) -> Result<String, Failure> {
+        self.0.wait_for(Stuck::DescribeLink).await;
         let state = self.0.state();
         let link = state.link_at(ifindex)?;
         let mut description = json!({
@@ -293,9 +341,10 @@ impl Networkd {
         Ok(description.to_string())
     }
 
-    fn reload(&self) -> Result<(), Failure> {
+    async fn reload(&self) -> Result<(), Failure> {
+        self.0.state().log.push("reload".into());
+        self.0.wait_for(Stuck::Reload).await;
         let mut state = self.0.state();
-        state.log.push("reload".into());
         if let Some(failure) = state.reload_failures.pop() {
             return Err(failure);
         }
@@ -315,7 +364,8 @@ impl Resolved {
 
     fn reset_server_features(&self) -> Result<(), Failure> {
         let mut state = self.0.state();
-        if state.refuses_reset {
+        if state.reset_failures > 0 {
+            state.reset_failures -= 1;
             return Err(Failure::AccessDenied("Access denied".into()));
         }
         let modes: Vec<_> = state.links[..2]
@@ -343,6 +393,9 @@ impl ResolvedLink {
     #[zbus(property, name = "DNSOverTLS")]
     fn dns_over_tls(&self) -> String {
         let mut state = self.system.state();
+        if state.stuck == Some(Stuck::ResolvedMode) {
+            return state.links[self.index].mode.clone();
+        }
         let next = state.mode(&state.links[self.index]);
         let next = next.unwrap_or_else(|| GLOBAL_MODE.into());
         std::mem::replace(&mut state.links[self.index].mode, next)
@@ -360,27 +413,43 @@ impl Polkit {
         details: HashMap<String, String>,
         flags: u32,
         cancellation_id: &str,
-    ) -> (bool, bool, HashMap<String, String>) {
+        #[zbus(header)] call: Header<'_>,
+    ) -> Result<(bool, bool, HashMap<String, String>), Failure> {
+        let (kind, subject) = subject;
+        let name: &str = subject["name"].downcast_ref().unwrap();
         {
-            let (kind, subject) = subject;
-            let name: &str = subject["name"].downcast_ref().unwrap();
             let mut state = self.0.state();
+            state.questions.push(cancellation_id.into());
+            state.asked_by = call.sender().map(ToString::to_string);
             state.log.push(format!(
                 "{kind} {name} wants {action}, flags {flags}, {} details, may cancel: {}",
                 details.len(),
                 !cancellation_id.is_empty(),
             ));
         }
-        while self.0.state().answer == Answer::Waits {
+        loop {
+            {
+                let mut state = self.0.state();
+                let mut questions = state.questions.iter();
+                let Some(question) = questions.position(|id| id == cancellation_id) else {
+                    return Err(Failure::Cancelled("Cancelled".into()));
+                };
+                let answer = state.answer;
+                if answer != Answer::Waits && state.waits_for.as_deref() != Some(name) {
+                    state.questions.remove(question);
+                    let is_challenge = answer == Answer::NeedsPerson;
+                    return Ok((answer == Answer::Yes, is_challenge, HashMap::new()));
+                }
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let answer = self.0.state().answer;
-        let is_challenge = answer == Answer::NeedsPerson;
-        (answer == Answer::Yes, is_challenge, HashMap::new())
     }
 
-    fn cancel_check_authorization(&self, cancellation_id: &str) {
+    async fn cancel_check_authorization(&self, cancellation_id: &str) {
+        self.0.wait_for(Stuck::Cancel).await;
         assert!(!cancellation_id.is_empty());
-        self.0.state().log.push("cancel".into());
+        let mut state = self.0.state();
+        state.questions.retain(|id| id != cancellation_id);
+        state.log.push("cancel".into());
     }
 }

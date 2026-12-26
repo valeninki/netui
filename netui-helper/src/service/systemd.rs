@@ -14,6 +14,7 @@ use crate::InterfaceName;
 const NETWORKD: &str = "systemd-networkd";
 const RESOLVED: &str = "systemd-resolved";
 const ALREADY_RELOADING: &str = "org.freedesktop.network1.AlreadyReloading";
+const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[proxy(
@@ -172,6 +173,15 @@ impl Systemd {
             result => result,
         }
     }
+}
+
+/// Whether networkd or resolved does not know the link. networkd uses the same name for this.
+pub fn is_link_gone(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Service { source: zbus::Error::MethodError(name, ..), .. }
+            if name.as_str() == NO_SUCH_LINK
+    )
 }
 
 /// Runs `work`, and drops it if `service` takes longer than `limit`. zbus itself would wait

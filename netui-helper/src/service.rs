@@ -7,8 +7,11 @@
 //! A change is on trial until its caller keeps it. It is undone if the caller says so, leaves
 //! the bus or takes too long, and also if the helper is told to stop. If the helper crashes,
 //! or cannot undo a change, systemd starts it again, and [`Worker::recover`] does the rest.
+//!
+//! Only one helper runs at a time. It has the name on the bus before it changes anything.
 
 mod polkit;
+mod questions;
 mod systemd;
 
 use std::{pin::pin, time::Duration};
@@ -21,7 +24,7 @@ use tokio::{
 };
 use zbus::{
     Connection,
-    fdo::{self, DBusProxy, NameOwnerChangedStream},
+    fdo::{self, DBusProxy, NameOwnerChangedStream, RequestNameFlags},
     interface,
     message::Header,
     names::OwnedUniqueName,
@@ -40,7 +43,7 @@ pub const PATH: &str = "/dev/valentinus/netui1";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// For networkd and resolved to answer.
+    /// For networkd and resolved to answer, and for polkit to take back a question.
     pub answer: Duration,
     /// For polkit to answer, which can mean that a person types a password.
     pub authorize: Duration,
@@ -72,6 +75,10 @@ pub enum Error {
     NotAuthorized(String),
     #[error("Not authorized: polkit has to ask for a password, but cannot")]
     AuthorizationRequired,
+    #[error("Too many requests are waiting for authorization")]
+    TooManyQuestions,
+    #[error("Canceled before it was authorized")]
+    Canceled,
     #[error("Another change has not been kept or undone yet")]
     Busy,
     #[error("There is no change of yours to keep or undo")]
@@ -96,6 +103,17 @@ pub enum Error {
         service: &'static str,
         source: zbus::Error,
     },
+    /// Only the last step is missing. It is tried again.
+    #[error(
+        "The previous settings of {interface} are back, but DNS queries may stay unencrypted: \
+         {source}"
+    )]
+    NotReset {
+        interface: String,
+        source: Box<Error>,
+    },
+    #[error("netui-helper is already running")]
+    AlreadyRunning,
     #[error("D-Bus: {0}")]
     Bus(#[from] zbus::Error),
     #[error(transparent)]
@@ -119,6 +137,7 @@ impl From<Error> for fdo::Error {
             Error::Invalid(_) | Error::Argument(_) => Self::InvalidArgs(message),
             Error::NotAuthorized(_) => Self::AccessDenied(message),
             Error::AuthorizationRequired => Self::InteractiveAuthorizationRequired(message),
+            Error::TooManyQuestions => Self::LimitsExceeded(message),
             _ => Self::Failed(message),
         }
     }
@@ -126,9 +145,12 @@ impl From<Error> for fdo::Error {
 
 /// Offers the service on `bus`, until there is nothing to do for a while or `stop` is ready.
 ///
+/// Only polkit is asked on `polkit_bus`, which has to be another connection.
+///
 /// If this fails, it has to be started again to finish what is left.
 pub async fn run(
     bus: Connection,
+    polkit_bus: Connection,
     directories: Directories,
     limits: Limits,
     stop: impl Future<Output = ()>,
@@ -140,25 +162,41 @@ pub async fn run(
         bus: bus.clone(),
         limits,
         trial: None,
+        not_reset: Vec::new(),
     };
-    // Before anyone can call: what a caller finds must not be a change that nobody kept.
-    worker.recover().await?;
 
     let (sender, requests) = mpsc::channel(1);
     let interface = Interface {
         requests: sender,
-        polkit: Polkit::new(&bus, limits.authorize).await?,
+        polkit: Polkit::new(&polkit_bus, limits).await?,
     };
     bus.object_server().at(PATH, interface).await?;
-    bus.request_name(NAME).await?;
+    // Before the recovery, which would undo what another helper has on trial. Calls can arrive
+    // from now on, but wait until the worker takes them.
+    take_name(&bus).await?;
+    worker.recover().await?;
     worker.work(requests, stop).await
+}
+
+/// Fails if another helper has the name. No other one can take it away later. zbus would allow
+/// both by default.
+async fn take_name(bus: &Connection) -> Result<(), Error> {
+    let flags = RequestNameFlags::DoNotQueue.into();
+    match bus.request_name_with_flags(NAME, flags).await {
+        Ok(_) => Ok(()),
+        Err(zbus::Error::NameTaken) => Err(Error::AlreadyRunning),
+        Err(error) => Err(error.into()),
+    }
 }
 
 enum Action {
     Apply(Link, Profile),
     Remove(Link),
     Keep,
-    Revert,
+    Revert {
+        /// Whether an `Apply` of the caller was canceled before it got here.
+        has_canceled: bool,
+    },
 }
 
 struct Request {
@@ -217,24 +255,29 @@ impl Interface {
         self.request(Action::Keep, &call).await
     }
 
-    /// Undoes the caller's last change.
+    /// Undoes the caller's last change, and cancels one that still waits for authorization.
     async fn revert(&self, #[zbus(header)] call: Header<'_>) -> fdo::Result<()> {
-        self.request(Action::Revert, &call).await
+        let has_canceled = false;
+        self.request(Action::Revert { has_canceled }, &call).await
     }
 }
 
 impl Interface {
-    async fn request(&self, action: Action, call: &Header<'_>) -> fdo::Result<()> {
+    async fn request(&self, mut action: Action, call: &Header<'_>) -> fdo::Result<()> {
         // The worker counts these to know whether a call is in progress.
         let requests = self.requests.clone();
         // The bus sets the sender, so it cannot be forged.
         let caller = call.sender().ok_or(Error::CallerLeft)?.to_owned();
-        match action {
-            Action::Apply(..) | Action::Remove(_) => self.polkit.authorize(&caller, call).await?,
+        match &mut action {
+            Action::Apply(..) => self.polkit.authorize(&caller, call, true).await?,
+            Action::Remove(_) => self.polkit.authorize(&caller, call, false).await?,
             // The worker checks that it is the caller's own change.
-            Action::Keep | Action::Revert => {}
+            Action::Keep => {}
+            Action::Revert { has_canceled } => *has_canceled = self.polkit.cancel(&caller).await,
         }
 
+        // An `Apply` can no longer be canceled. Nothing must be waited for before it is on its
+        // way to the worker, so that a `Revert` from now on gets there after it.
         let (answer, answered) = oneshot::channel();
         let request = Request {
             action,
@@ -311,10 +354,18 @@ async fn overdue(trial: &mut Option<Trial>) {
 
 /// Why a request was not carried out.
 enum Failure {
-    /// What was asked for is not in use.
+    /// The helper can go on. What was asked for is not in use, or it is [`Error::NotReset`].
     Refused(Error),
     /// networkd may be using something else than the files say. The helper has to start over.
     Unfinished(Error),
+}
+
+impl Failure {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Refused(error) | Self::Unfinished(error) => error,
+        }
+    }
 }
 
 impl<E: Into<Error>> From<E> for Failure {
@@ -330,18 +381,26 @@ struct Worker {
     store: Store,
     limits: Limits,
     trial: Option<Trial>,
+    /// Links that are back to what was there before, while resolved may still use plain DNS
+    /// for them. Their `.swap` directories stay, so that the next helper knows as well.
+    not_reset: Vec<Link>,
 }
 
 impl Worker {
     /// Undoes what a helper before this one has left on trial, and has networkd load the
-    /// files if that one did not get to it.
+    /// files and resolved start over if that one did not get to it.
     async fn recover(&mut self) -> Result<(), Error> {
         let recovery = self.store.recover()?;
         for failure in &recovery.failures {
             eprintln!("{failure}");
         }
         if recovery.must_reload() {
-            self.load(&recovery.changed).await?;
+            match self.load(&recovery.changed).await {
+                Ok(()) => {}
+                // Nobody can be told. It is tried again before the helper ends.
+                Err(Failure::Refused(error)) => eprintln!("{error}"),
+                Err(Failure::Unfinished(error)) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -355,13 +414,17 @@ impl Worker {
         loop {
             tokio::select! {
                 Some(request) = requests.recv() => self.handle(request).await?,
-                () = overdue(&mut self.trial) => self.undo().await?,
+                // Nobody waits for an answer, so the next helper can try again at once.
+                () = overdue(&mut self.trial) => self.undo().await.map_err(Failure::into_error)?,
                 () = sleep(self.limits.idle), if self.trial.is_none() => {
+                    if !self.not_reset.is_empty() {
+                        self.load(&[]).await.map_err(Failure::into_error)?;
+                    }
                     if self.leave(&requests).await? {
                         return Ok(());
                     }
                 }
-                () = &mut stop => return self.undo().await,
+                () = &mut stop => return self.undo().await.map_err(Failure::into_error),
             }
         }
     }
@@ -376,7 +439,7 @@ impl Worker {
             Action::Apply(link, profile) => self.apply(link, &profile, caller).await,
             Action::Remove(link) => self.remove(&link).await,
             Action::Keep => self.keep(&caller),
-            Action::Revert => self.revert(&caller).await,
+            Action::Revert { has_canceled } => self.revert(&caller, has_canceled).await,
         };
 
         // Nobody may be waiting for the answer any more. If the caller itself is gone, its
@@ -421,9 +484,15 @@ impl Worker {
             self.systemd.renew_dns(link.interface()).await
         };
         if let Err(error) = loaded.await {
-            self.undo().await.map_err(Failure::Unfinished)?;
+            if let Err(failure) = self.undo().await {
+                // The caller is told about the failure that is not over.
+                eprintln!("{error}");
+                return Err(failure);
+            }
             return Err(error.into());
         }
+        // This was for every link and server, but only this link is known to have its mode.
+        self.not_reset.retain(|other| *other != link);
         Ok(())
     }
 
@@ -465,7 +534,7 @@ impl Worker {
         }
         if self.store.remove(link)? {
             let changed = std::slice::from_ref(link);
-            self.load(changed).await.map_err(Failure::Unfinished)?;
+            self.load(changed).await?;
         }
         Ok(())
     }
@@ -477,9 +546,16 @@ impl Worker {
         Ok(())
     }
 
-    async fn revert(&mut self, caller: &OwnedUniqueName) -> Result<(), Failure> {
-        self.trial_of(caller)?;
-        self.undo().await.map_err(Failure::Unfinished)
+    async fn revert(
+        &mut self,
+        caller: &OwnedUniqueName,
+        has_canceled: bool,
+    ) -> Result<(), Failure> {
+        match self.trial_of(caller) {
+            Ok(_) => self.undo().await,
+            Err(_) if has_canceled => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn trial_of(&self, caller: &OwnedUniqueName) -> Result<&Trial, Error> {
@@ -490,30 +566,59 @@ impl Worker {
     }
 
     /// Goes back to what was there before the change on trial, if there is one.
-    async fn undo(&mut self) -> Result<(), Error> {
+    async fn undo(&mut self) -> Result<(), Failure> {
         let Some(trial) = self.trial.take() else {
             return Ok(());
         };
-        self.store.undo(&trial.link)?;
+        let undone = self.store.undo(&trial.link);
+        undone.map_err(|error| Failure::Unfinished(error.into()))?;
         self.load(&[trial.link]).await
     }
 
     /// Makes networkd use the files as they are now, after going back to what was there for
-    /// the links in `changed`.
-    async fn load(&mut self, changed: &[Link]) -> Result<(), Error> {
-        self.systemd.reload().await?;
-        // Only now. Until networkd has loaded the files, what is left tells `recover` that it
-        // still has to.
+    /// the links in `changed`, and makes resolved start over for these and earlier ones.
+    ///
+    /// If only resolved fails, that is an [`Error::NotReset`], and the helper can go on.
+    async fn load(&mut self, changed: &[Link]) -> Result<(), Failure> {
+        let reloaded = self.systemd.reload().await;
+        reloaded.map_err(Failure::Unfinished)?;
+
+        let mut links = std::mem::take(&mut self.not_reset);
+        for link in changed {
+            if !links.contains(link) {
+                links.push(link.clone());
+            }
+        }
+        let mut result = Ok(());
+        for link in links {
+            if let Err(error) = self.start_over(&link).await {
+                result = result.and(Err(error));
+                self.not_reset.push(link);
+            }
+        }
+        result?;
+
+        // Only now. Until networkd has loaded the files and resolved has started over, what is
+        // left tells `recover` that they still have to.
         if let Err(error) = self.store.clean_up() {
             eprintln!("{error}");
         }
-        for link in changed {
-            // There is nothing to go back to if this fails. An interface can also be gone.
-            if let Err(error) = self.systemd.renew_dns(link.interface()).await {
-                eprintln!("{error}");
-            }
-        }
         Ok(())
+    }
+
+    /// Makes resolved start over for a link that is back to what was there before.
+    async fn start_over(&self, link: &Link) -> Result<(), Error> {
+        let interface = link.interface();
+        match self.systemd.renew_dns(interface).await {
+            Ok(()) => Ok(()),
+            // There is no mode to wait for without networkd, or if the interface is gone.
+            Err(Error::NotRunning(_)) => Ok(()),
+            Err(error) if systemd::is_link_gone(&error) => Ok(()),
+            Err(error) => Err(Error::NotReset {
+                interface: interface.as_str().into(),
+                source: error.into(),
+            }),
+        }
     }
 
     /// Gives up the name on the bus, so that the next call starts another helper. Returns
@@ -530,7 +635,7 @@ impl Worker {
         if is_idle() {
             return Ok(true);
         }
-        self.bus.request_name(NAME).await?;
+        take_name(&self.bus).await?;
         Ok(false)
     }
 }

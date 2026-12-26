@@ -7,12 +7,19 @@ mod mocks;
 use std::{fs, future::Future, time::Duration};
 
 use tokio::{sync::oneshot, task::JoinHandle};
-use zbus::{Connection, fdo::DBusProxy, names::BusName, proxy};
+use zbus::{
+    Connection,
+    connection::Builder,
+    fdo::DBusProxy,
+    message::{Flags, Message},
+    names::BusName,
+    proxy,
+};
 
 use super::{Error, Limits, NAME, PATH, run};
 use crate::test_directories::TestDirectories;
 use daemon::{CALL_TIMEOUT, PrivateBus};
-use mocks::{Answer, Failure, System};
+use mocks::{Answer, Failure, Stuck, System};
 
 const OWN_WIFI: &str = "etc/20-wifi.network";
 const HOME: &str = "00-netui-wifi-486f6d65-wlan0.network";
@@ -118,6 +125,7 @@ impl Caller {
 struct RunningHelper {
     task: JoinHandle<Result<(), Error>>,
     connection: Connection,
+    polkit_connection: Connection,
     stop: oneshot::Sender<()>,
 }
 
@@ -129,6 +137,8 @@ struct Fixture {
     networkd: Connection,
     resolved: Connection,
 }
+
+const NO_TRIAL: &str = "There is no change of yours to keep or undo";
 
 const LIMITS: Limits = Limits {
     answer: Duration::from_secs(5),
@@ -172,15 +182,27 @@ impl Fixture {
     async fn start_with(&self, limits: Limits) -> RunningHelper {
         let helper = self.launch(limits).await;
         wait_until(|| self.is_running()).await;
+        // The helper answers its first call after the recovery.
+        let result = self.caller().await.helper.keep().await;
+        assert_eq!(message(result), NO_TRIAL);
         helper
+    }
+
+    /// Like the connections in `main`, these have no time limit for calls. So the tests notice
+    /// if the helper has none of its own.
+    async fn connect_helper(&self) -> Connection {
+        let address = self.bus.address.as_str();
+        Builder::address(address).unwrap().build().await.unwrap()
     }
 
     /// Does not wait until the helper can be called.
     async fn launch(&self, limits: Limits) -> RunningHelper {
-        let connection = self.bus.connect().await;
+        let connection = self.connect_helper().await;
+        let polkit_connection = self.connect_helper().await;
         let (stop, stopped) = oneshot::channel();
         let service = run(
             connection.clone(),
+            polkit_connection.clone(),
             self.directories.all(),
             limits,
             async move {
@@ -192,6 +214,7 @@ impl Fixture {
         RunningHelper {
             task: tokio::spawn(service),
             connection,
+            polkit_connection,
             stop,
         }
     }
@@ -241,6 +264,7 @@ impl RunningHelper {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
         self.connection.close().await.unwrap();
+        self.polkit_connection.close().await.unwrap();
         wait_until(|| async { !fixture.is_running().await }).await;
     }
 
@@ -250,6 +274,7 @@ impl RunningHelper {
         let result = result.expect("the helper is still running").unwrap();
         // The process ends, and with it the connection.
         self.connection.close().await.unwrap();
+        self.polkit_connection.close().await.unwrap();
         result
     }
 }
@@ -368,7 +393,7 @@ async fn undone_by(end: End, has_old: bool) {
         End::HelperCrashes => {
             helper.crash(&fixture).await;
             assert_eq!(fixture.dns(), ["149.112.112.112"], "{context}");
-            // Nobody can call the next one before it is done.
+            // The next one takes no calls before it is done.
             fixture.start().await;
             assert_eq!(fixture.system.text("wlan0"), before, "{context}");
         }
@@ -384,7 +409,7 @@ async fn only_the_caller_decides_about_its_change() {
     let fixture = Fixture::new().await;
     let _helper = fixture.start().await;
     let (caller, other) = (fixture.caller().await, fixture.caller().await);
-    let nothing = "There is no change of yours to keep or undo";
+    let nothing = NO_TRIAL;
     assert_eq!(message(caller.helper.keep().await), nothing);
     assert_eq!(message(caller.helper.revert().await), nothing);
 
@@ -443,6 +468,34 @@ async fn removing_a_profile_need_not_be_kept() {
     let caller = fixture.caller().await;
     caller.helper.remove("gone0", b"").await.unwrap();
     assert!(fixture.files().is_empty());
+}
+
+/// Nobody can keep a change alive by calling the helper again and again.
+#[tokio::test]
+async fn calls_do_not_postpone_the_undo() {
+    let fixture = Fixture::new().await;
+    let limits = Limits {
+        trial: Duration::from_millis(500),
+        ..LIMITS
+    };
+    let _helper = fixture.start_with(limits).await;
+    let (caller, other) = (fixture.caller().await, fixture.caller().await);
+    caller.apply_dns(NEW).await.unwrap();
+
+    let calls = tokio::spawn(async move {
+        loop {
+            assert_eq!(message(other.helper.keep().await), NO_TRIAL);
+        }
+    });
+    wait_until(|| async { !fixture.is_on_trial() }).await;
+    assert!(!calls.is_finished());
+    calls.abort();
+}
+
+/// The audit promises this one. The other tests set limits of their own.
+#[test]
+fn a_change_is_on_trial_for_three_minutes() {
+    assert_eq!(Limits::default().trial, Duration::from_secs(3 * 60));
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +737,193 @@ async fn a_caller_that_left_while_polkit_was_asking_changes_nothing() {
     assert_eq!(log.iter().filter(|entry| *entry == "reload").count(), 1);
 }
 
+const LIMIT: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+const TOO_MANY: &str = "Too many requests are waiting for authorization";
+
+/// Calls `Remove`, and tells the bus that no answer is needed. Such calls do not count for its
+/// limit on `connection`, only on the helper.
+async fn ask_to_remove(connection: &Connection) {
+    let call = Message::method_call(PATH, "Remove")
+        .unwrap()
+        .destination(NAME)
+        .unwrap()
+        .interface(NAME)
+        .unwrap()
+        .with_flags(Flags::AllowInteractiveAuth)
+        .unwrap()
+        .with_flags(Flags::NoReplyExpected)
+        .unwrap()
+        .build(&("wlan0", b"Home".as_slice()))
+        .unwrap();
+    connection.send(&call).await.unwrap();
+}
+
+/// Without a limit, these would use up the calls that the bus allows the helper.
+#[tokio::test]
+async fn one_connection_cannot_block_the_helper() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    let caller = fixture.caller().await;
+    caller.apply_dns(NEW).await.unwrap();
+
+    let attacker = fixture.caller().await;
+    let name = attacker.connection.unique_name().unwrap().to_string();
+    fixture.system.state().waits_for = Some(name.clone());
+    fixture.system.take_log();
+    for _ in 0..200 {
+        ask_to_remove(&attacker.connection).await;
+    }
+    assert_eq!(
+        error(attacker.helper.remove("wlan0", b"Home").await),
+        (LIMIT.to_owned(), TOO_MANY.to_owned())
+    );
+    let log = fixture.system.take_log();
+    assert_eq!(log.iter().filter(|entry| entry.contains(&name)).count(), 1);
+
+    caller.helper.revert().await.unwrap();
+    assert_eq!(fixture.system.text("wlan0"), before);
+    caller.apply_dns(NEW).await.unwrap();
+}
+
+/// See `questions::tests` for more than one user. The bus of the tests has only one.
+#[tokio::test]
+async fn a_user_can_have_four_questions_open_on_all_connections() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    fixture.system.state().answer = Answer::Waits;
+    let mut connections = Vec::new();
+    for expected in 1..=4 {
+        let connection = fixture.bus.connect().await;
+        ask_to_remove(&connection).await;
+        connections.push(connection);
+        wait_until(|| async { fixture.system.state().questions.len() == expected }).await;
+    }
+
+    let caller = fixture.caller().await;
+    let refused = (LIMIT.to_owned(), TOO_MANY.to_owned());
+    assert_eq!(error(caller.apply_dns(NEW).await), refused);
+    // Leaving the bus does not take a question back.
+    connections.pop().unwrap().close().await.unwrap();
+    assert_eq!(error(caller.apply_dns(NEW).await), refused);
+    assert_eq!(fixture.system.state().questions.len(), 4);
+
+    fixture.system.state().answer = Answer::Yes;
+    wait_until(|| async { caller.apply_dns(NEW).await.is_ok() }).await;
+}
+
+#[tokio::test]
+async fn polkit_has_a_connection_of_its_own() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    caller.helper.remove("wlan0", b"Home").await.unwrap();
+
+    let name = |connection: &Connection| connection.unique_name().unwrap().to_string();
+    let asked_by = fixture.system.state().asked_by.clone().unwrap();
+    assert_eq!(asked_by, name(&helper.polkit_connection));
+    assert_ne!(asked_by, name(&helper.connection));
+}
+
+#[tokio::test]
+async fn a_polkit_that_hangs_does_not_stop_the_helper() {
+    let fixture = Fixture::new().await;
+    let limits = Limits {
+        answer: Duration::from_millis(300),
+        authorize: Duration::from_millis(300),
+        idle: Duration::from_millis(300),
+        ..LIMITS
+    };
+    let helper = fixture.start_with(limits).await;
+    let caller = fixture.caller().await;
+    fixture.system.state().answer = Answer::Waits;
+    fixture.system.state().stuck = Some(Stuck::Cancel);
+
+    let result = tokio::time::timeout(CALL_TIMEOUT, caller.apply_dns(NEW)).await;
+    let result = result.expect("an answer");
+    let expected = "Not authorized: polkit did not finish in time";
+    assert_eq!(message(result), expected);
+    helper.ended().await.unwrap();
+}
+
+#[tokio::test]
+async fn revert_cancels_a_change_that_waits_for_polkit() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let (caller, other) = (fixture.caller().await, fixture.caller().await);
+    fixture.system.state().answer = Answer::Waits;
+    // Not affected by what `caller` does.
+    ask_to_remove(&other.connection).await;
+    wait_until(|| async { fixture.system.state().questions.len() == 1 }).await;
+    let others = fixture.system.state().questions.clone();
+
+    let apply = async {
+        let result = caller.apply_dns(NEW).await;
+        assert_eq!(message(result), "Canceled before it was authorized");
+    };
+    let revert = async {
+        wait_until(|| async { fixture.system.state().questions.len() == 2 }).await;
+        fixture.system.state().stuck = Some(Stuck::Cancel);
+        let revert = async {
+            caller.helper.revert().await.unwrap();
+            // The question is no longer on the screen, so the caller could ask again at once.
+            assert_eq!(fixture.system.state().questions, others);
+        };
+        let polkit_goes_on = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fixture.system.state().stuck = None;
+        };
+        tokio::join!(revert, polkit_goes_on);
+        assert_eq!(message(caller.helper.revert().await), NO_TRIAL);
+    };
+    tokio::join!(apply, revert);
+
+    fixture.system.state().answer = Answer::Yes;
+    wait_until(|| async { fixture.system.state().questions.is_empty() }).await;
+    assert!(!fixture.is_on_trial());
+    caller.apply_dns(NEW).await.unwrap();
+    assert!(fixture.is_on_trial());
+}
+
+/// A removal need not be kept, so it cannot be reverted either.
+#[tokio::test]
+async fn revert_does_not_cancel_a_removal() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    fixture.keep_old().await;
+    let caller = fixture.caller().await;
+    fixture.system.state().answer = Answer::Waits;
+    ask_to_remove(&caller.connection).await;
+    wait_until(|| async { !fixture.system.state().questions.is_empty() }).await;
+
+    assert_eq!(message(caller.helper.revert().await), NO_TRIAL);
+    assert_eq!(fixture.system.state().questions.len(), 1);
+    fixture.system.state().answer = Answer::Yes;
+    wait_until(|| async { fixture.files().is_empty() }).await;
+}
+
+/// Whatever the helper is doing with an `Apply`, a `Revert` right after it ends the change.
+#[tokio::test]
+async fn revert_right_after_a_change_ends_it() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    let caller = fixture.caller().await;
+    for delay in 0..40 {
+        let revert = async {
+            tokio::time::sleep(Duration::from_micros(delay * 250)).await;
+            caller.helper.revert().await
+        };
+        let (applied, reverted) = tokio::join!(caller.apply_dns(NEW), revert);
+        reverted.unwrap();
+        if let Err(zbus::Error::MethodError(_, message, _)) = applied {
+            assert_eq!(message.unwrap(), "Canceled before it was authorized");
+        }
+        assert_eq!(fixture.system.text("wlan0"), before);
+        assert!(fixture.files().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn invalid_arguments_are_refused_before_anyone_is_asked() {
     let fixture = Fixture::new().await;
@@ -874,6 +1114,111 @@ async fn an_undone_change_that_networkd_has_not_loaded_is_loaded_later() {
     assert_eq!(fixture.files(), files);
 }
 
+/// The change itself cannot be loaded, and neither can what was there before.
+#[tokio::test]
+async fn the_helper_starts_over_if_a_refused_change_cannot_be_undone() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    fixture.keep_old().await;
+    let (before, files) = (fixture.system.text("wlan0"), fixture.files());
+    let caller = fixture.caller().await;
+
+    for _ in 0..2 {
+        let failure = Failure::AccessDenied("Access denied".into());
+        fixture.system.state().reload_failures.push(failure);
+    }
+    assert!(caller.apply_dns(NEW).await.is_err());
+    assert!(helper.ended().await.is_err());
+    assert_eq!(fixture.files(), [HOME, HOME_DIRECTORY, HOME_SWAP]);
+
+    fixture.system.take_log();
+    let _helper = fixture.start().await;
+    assert_eq!(fixture.system.take_log()[0], "reload");
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert_eq!(fixture.files(), files);
+}
+
+/// Nobody waits for an answer in these cases.
+#[tokio::test]
+async fn the_helper_starts_over_if_an_undo_without_revert_fails() {
+    for end in [End::CallerLeaves, End::TimeRunsOut] {
+        let fixture = Fixture::new().await;
+        let trial = match end {
+            End::TimeRunsOut => Duration::from_millis(300),
+            _ => LIMITS.trial,
+        };
+        let helper = fixture.start_with(Limits { trial, ..LIMITS }).await;
+        let before = fixture.system.text("wlan0");
+        let caller = fixture.caller().await;
+        caller.apply_dns(NEW).await.unwrap();
+
+        let failure = Failure::AccessDenied("Access denied".into());
+        fixture.system.state().reload_failures.push(failure);
+        if let End::CallerLeaves = end {
+            caller.leave().await;
+        }
+        assert!(helper.ended().await.is_err(), "{end:?}");
+        assert_eq!(fixture.files(), [HOME_SWAP], "{end:?}");
+
+        let _helper = fixture.start().await;
+        assert_eq!(fixture.system.text("wlan0"), before, "{end:?}");
+        assert!(fixture.files().is_empty(), "{end:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_helper_starts_over_if_a_removal_cannot_be_loaded() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.keep_old().await;
+    let caller = fixture.caller().await;
+
+    let failure = Failure::AccessDenied("Access denied".into());
+    fixture.system.state().reload_failures.push(failure);
+    assert!(caller.helper.remove("wlan0", b"Home").await.is_err());
+    assert!(helper.ended().await.is_err());
+    assert_eq!(fixture.files(), [HOME_SWAP]);
+    assert_eq!(fixture.dns(), ["9.9.9.9"]);
+
+    let _helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert!(fixture.files().is_empty());
+}
+
+/// The time limits of the calls to networkd and resolved.
+#[tokio::test]
+async fn a_service_that_hangs_does_not_stop_the_helper() {
+    let limits = Limits {
+        answer: Duration::from_millis(300),
+        ..LIMITS
+    };
+    for (stuck, service, can_be_undone) in [
+        (Stuck::DescribeLink, "systemd-networkd", true),
+        // The undo needs it as well.
+        (Stuck::Reload, "systemd-networkd", false),
+        (Stuck::ResolvedMode, "systemd-resolved", true),
+    ] {
+        let fixture = Fixture::new().await;
+        let helper = fixture.start_with(limits).await;
+        let before = fixture.system.text("wlan0");
+        let caller = fixture.caller().await;
+        fixture.system.state().stuck = Some(stuck);
+
+        let expected = format!("{service} did not finish in time");
+        let result = tokio::time::timeout(CALL_TIMEOUT, caller.apply(STRICT)).await;
+        assert_eq!(message(result.expect("an answer")), expected);
+        if can_be_undone {
+            assert!(fixture.files().is_empty());
+        } else {
+            assert_eq!(helper.ended().await.unwrap_err().to_string(), expected);
+            fixture.system.state().stuck = None;
+            fixture.start().await;
+        }
+        assert_eq!(fixture.system.text("wlan0"), before);
+    }
+}
+
 #[tokio::test]
 async fn another_reload_is_waited_for() {
     let fixture = Fixture::new().await;
@@ -911,11 +1256,7 @@ async fn resolved_starts_over_once_it_has_the_new_mode() {
     let fixture = Fixture::new().await;
     let _helper = fixture.start().await;
     let caller = fixture.caller().await;
-    let calls = || {
-        let mut log = fixture.system.take_log();
-        log.retain(|entry| !entry.starts_with("system-bus-name"));
-        log
-    };
+    let calls = || fixture.system.take_systemd_log();
 
     caller.apply(STRICT).await.unwrap();
     let strict = ["reload", "reset with wlan0=yes eth0=opportunistic"];
@@ -970,11 +1311,125 @@ async fn a_change_is_undone_if_resolved_would_go_on_without_tls() {
     let fixture = Fixture::new().await;
     let _helper = fixture.start().await;
     let caller = fixture.caller().await;
-    fixture.system.state().refuses_reset = true;
-    assert_eq!(
-        message(caller.apply(STRICT).await),
-        "systemd-resolved: org.freedesktop.DBus.Error.AccessDenied: Access denied"
+    fixture.system.state().reset_failures = 1;
+    assert_eq!(message(caller.apply(STRICT).await), RESET_REFUSED);
+    assert!(fixture.files().is_empty());
+}
+
+const RESET_REFUSED: &str =
+    "systemd-resolved: org.freedesktop.DBus.Error.AccessDenied: Access denied";
+
+/// The way back to "Home" with DoT set to strict, after another profile was in use.
+async fn strict_with_off_on_trial(fixture: &Fixture) -> Caller {
+    let caller = fixture.caller().await;
+    caller.apply(STRICT).await.unwrap();
+    caller.helper.keep().await.unwrap();
+    let off = Change {
+        dns_over_tls: 1,
+        ..STRICT
+    };
+    caller.apply(off).await.unwrap();
+    fixture.system.take_log();
+    caller
+}
+
+/// Otherwise the caller would believe that queries are encrypted again.
+#[tokio::test]
+async fn the_caller_is_told_if_resolved_does_not_start_over_after_going_back() {
+    let told = format!(
+        "The previous settings of wlan0 are back, but DNS queries may stay unencrypted: \
+         {RESET_REFUSED}"
     );
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..LIMITS
+    };
+    for is_removal in [false, true] {
+        let fixture = Fixture::new().await;
+        let helper = fixture.start_with(limits).await;
+        let caller = strict_with_off_on_trial(&fixture).await;
+        if is_removal {
+            caller.helper.keep().await.unwrap();
+        }
+
+        fixture.system.state().reset_failures = 1;
+        let result = if is_removal {
+            caller.helper.remove("wlan0", b"Home").await
+        } else {
+            caller.helper.revert().await
+        };
+        assert_eq!(message(result), told, "removal: {is_removal}");
+        assert!(!fixture.is_on_trial());
+        assert!(fixture.files().contains(&HOME_SWAP.into()));
+
+        // The helper goes on, and tries again before it ends.
+        assert_eq!(message(caller.helper.keep().await), NO_TRIAL);
+        assert_eq!(fixture.system.take_systemd_log(), ["reload"]);
+        helper.ended().await.unwrap();
+        let mode = if is_removal { "opportunistic" } else { "yes" };
+        let reset = format!("reset with wlan0={mode} eth0=opportunistic");
+        assert_eq!(fixture.system.take_log(), ["reload", &reset]);
+        assert!(!fixture.files().contains(&HOME_SWAP.into()));
+    }
+}
+
+/// As long as resolved refuses, systemd has to start the helper again and again.
+#[tokio::test]
+async fn a_reset_that_keeps_failing_is_not_forgotten() {
+    let fixture = Fixture::new().await;
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..LIMITS
+    };
+    let helper = fixture.start_with(limits).await;
+    let caller = strict_with_off_on_trial(&fixture).await;
+    fixture.system.state().reset_failures = usize::MAX;
+    assert!(caller.helper.revert().await.is_err());
+    assert!(helper.ended().await.is_err());
+
+    // The next one takes calls all the same.
+    let helper = fixture.start_with(limits).await;
+    assert!(helper.ended().await.is_err());
+    assert!(fixture.files().contains(&HOME_SWAP.into()));
+
+    fixture.system.state().reset_failures = 0;
+    fixture.system.take_log();
+    let _helper = fixture.start().await;
+    let expected = ["reload", "reset with wlan0=yes eth0=opportunistic"];
+    assert_eq!(fixture.system.take_log(), expected);
+    assert_eq!(fixture.files(), [HOME, HOME_DIRECTORY]);
+}
+
+#[tokio::test]
+async fn a_crash_before_resolved_starts_over_does_not_lose_that() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let caller = strict_with_off_on_trial(&fixture).await;
+
+    fixture.system.state().stuck = Some(Stuck::ResolvedMode);
+    let revert = tokio::spawn(async move { caller.helper.revert().await });
+    // networkd has loaded the files, and the helper waits for resolved.
+    wait_until(|| async { fixture.system.text("wlan0").ends_with("DNSOverTLS=yes\n") }).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fixture.system.take_log(), ["reload"]);
+    helper.crash(&fixture).await;
+    assert!(revert.await.unwrap().is_err());
+    fixture.system.state().stuck = None;
+
+    let _helper = fixture.start().await;
+    let expected = ["reload", "reset with wlan0=yes eth0=opportunistic"];
+    assert_eq!(fixture.system.take_log(), expected);
+    assert_eq!(fixture.files(), [HOME, HOME_DIRECTORY]);
+}
+
+#[tokio::test]
+async fn a_change_can_be_undone_when_its_interface_is_gone() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    caller.apply(STRICT).await.unwrap();
+    fixture.system.unplug();
+    caller.helper.revert().await.unwrap();
     assert!(fixture.files().is_empty());
 }
 
@@ -1018,6 +1473,53 @@ async fn the_helper_ends_when_there_is_nothing_to_do() {
     helper.ended().await.unwrap();
     assert!(!fixture.is_running().await);
     assert_eq!(fixture.dns(), ["149.112.112.112"]);
+}
+
+/// Such as one that somebody starts by hand.
+#[tokio::test]
+async fn a_second_helper_does_not_touch_the_change_of_the_first() {
+    let fixture = Fixture::new().await;
+    let _first = fixture.start().await;
+    let caller = fixture.caller().await;
+    caller.apply_dns(NEW).await.unwrap();
+    fixture.system.take_log();
+
+    let second = fixture.launch(LIMITS).await;
+    let error = second.ended().await.unwrap_err();
+    assert_eq!(error.to_string(), "netui-helper is already running");
+    assert!(fixture.system.take_log().is_empty());
+    assert!(fixture.is_on_trial());
+
+    // By default, zbus asks to replace the owner.
+    let other = fixture.bus.connect().await;
+    let result = other.request_name(NAME).await;
+    assert!(matches!(result, Err(zbus::Error::NameTaken)));
+    caller.helper.keep().await.unwrap();
+    assert_eq!(fixture.dns(), ["149.112.112.112"]);
+}
+
+/// The call that starts the helper is there before the recovery is over.
+#[tokio::test]
+async fn calls_wait_for_the_recovery() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.caller().await.apply_dns(NEW).await.unwrap();
+    helper.crash(&fixture).await;
+
+    fixture.system.state().stuck = Some(Stuck::Reload);
+    let _helper = fixture.launch(LIMITS).await;
+    wait_until(|| fixture.is_running()).await;
+    let caller = fixture.caller().await;
+    let calls = tokio::spawn(async move {
+        caller.apply(STRICT).await.unwrap();
+        caller.helper.revert().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!calls.is_finished());
+    fixture.system.state().stuck = None;
+    calls.await.unwrap();
+    assert_eq!(fixture.system.text("wlan0"), before);
 }
 
 #[tokio::test]

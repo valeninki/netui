@@ -48,6 +48,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         netui: NETUI.into(),
     };
     let bus = zbus::Connection::system().await?;
-    service::run(bus, directories, Limits::default(), stop).await?;
+    let polkit_bus = zbus::Connection::system().await?;
+    service::run(bus, polkit_bus, directories, Limits::default(), stop).await?;
     Ok(())
 }

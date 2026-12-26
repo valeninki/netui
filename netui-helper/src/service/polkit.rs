@@ -1,16 +1,17 @@
 //! Asks polkit whether a caller may change profiles.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use zbus::{
     Connection,
+    fdo::{self, DBusProxy},
     message::{Flags, Header},
     names::UniqueName,
     proxy,
     zvariant::Value,
 };
 
-use super::{Error, systemd::within};
+use super::{Error, Limits, questions::Questions, systemd::within};
 
 const POLKIT: &str = "polkit";
 
@@ -43,21 +44,41 @@ trait Authority {
 }
 
 pub struct Polkit {
+    bus: DBusProxy<'static>,
     authority: AuthorityProxy<'static>,
-    /// For an answer that needs a person.
-    patience: Duration,
+    questions: Questions,
+    limits: Limits,
 }
 
 impl Polkit {
-    pub async fn new(bus: &Connection, patience: Duration) -> zbus::Result<Self> {
+    /// Nothing else should use `bus`. A bus can limit the number of unanswered calls of a
+    /// connection, and those to polkit can take long.
+    pub async fn new(bus: &Connection, limits: Limits) -> zbus::Result<Self> {
         Ok(Self {
+            bus: DBusProxy::new(bus).await?,
             authority: AuthorityProxy::new(bus).await?,
-            patience,
+            questions: Questions::default(),
+            limits,
         })
     }
 
     /// Fails unless polkit says that `caller` may do what it asks for in `call`.
-    pub async fn authorize(&self, caller: &UniqueName<'_>, call: &Header<'_>) -> Result<(), Error> {
+    ///
+    /// With `can_be_canceled`, [`cancel`](Self::cancel) makes this fail.
+    pub async fn authorize(
+        &self,
+        caller: &UniqueName<'_>,
+        call: &Header<'_>,
+        can_be_canceled: bool,
+    ) -> Result<(), Error> {
+        let mut question = self.questions.open(caller, can_be_canceled)?;
+        let user = self.bus.get_connection_unix_user(caller.as_ref().into());
+        let user = user.await.map_err(|error| match error {
+            fdo::Error::NameHasNoOwner(_) => Error::CallerLeft,
+            error => error.into(),
+        })?;
+        question.count_for(user)?;
+
         let call = call.primary();
         // The bus never gives the same name to another connection.
         let subject = (
@@ -75,17 +96,41 @@ impl Polkit {
             .authority
             .check_authorization(&subject, ACTION, &details, flags, &id);
 
-        match within(POLKIT, self.patience, check).await {
+        let answer = tokio::select! {
+            // If both are ready, the caller no longer wants it.
+            biased;
+            Ok(ended) = &mut question.canceled => {
+                self.withdraw(&id).await;
+                // In this order: whoever canceled it may ask the next question at once.
+                drop(question);
+                drop(ended);
+                return Err(Error::Canceled);
+            }
+            answer = within(POLKIT, self.limits.authorize, check) => answer,
+        };
+        match answer {
             Ok((true, ..)) => Ok(()),
             Ok((false, true, _)) => Err(Error::AuthorizationRequired),
             Ok((false, false, _)) => Err(Error::NotAuthorized("polkit does not allow it".into())),
             Err(error) => {
                 if matches!(error, Error::NoAnswer(_)) {
-                    // Otherwise the question stays on the screen, with nobody to answer to.
-                    let _ = self.authority.cancel_check_authorization(&id).await;
+                    self.withdraw(&id).await;
                 }
                 Err(Error::NotAuthorized(error.to_string()))
             }
         }
+    }
+
+    /// Makes an [`authorize`](Self::authorize) for `caller` that is still waiting fail, and
+    /// returns after that. Returns false if there is none that can be canceled.
+    pub async fn cancel(&self, caller: &UniqueName<'_>) -> bool {
+        self.questions.cancel(caller).await
+    }
+
+    /// Otherwise the question stays on the screen, with nobody to answer to.
+    async fn withdraw(&self, id: &str) {
+        let cancel = self.authority.cancel_check_authorization(id);
+        // A polkit that does not answer the question may not answer this either.
+        let _ = within(POLKIT, self.limits.answer, cancel).await;
     }
 }
