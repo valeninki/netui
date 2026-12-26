@@ -24,6 +24,7 @@ use zbus::{
 use super::{Failure, PrivateBus};
 
 const ROOT: &str = "/net/connman/iwd";
+const DAEMON: &str = "net.connman.iwd.Daemon";
 const DEVICE: &str = "net.connman.iwd.Device";
 const STATION: &str = "net.connman.iwd.Station";
 const NETWORK: &str = "net.connman.iwd.Network";
@@ -161,6 +162,8 @@ struct State {
     /// How long iwd takes to answer a call, after it has done what the call asks.
     delays: HashMap<&'static str, Duration>,
     radio: Radio,
+    /// `EnableNetworkConfiguration=` in `main.conf`. `None` if iwd does not report it.
+    configures_network: Option<bool>,
     /// Tells the `Connect` that is running that `Disconnect` was called.
     interrupt: Arc<Notify>,
 }
@@ -196,7 +199,7 @@ impl State {
 
     fn interfaces(&self, path: &str) -> Vec<&'static str> {
         if path == ROOT {
-            vec![AGENT_MANAGER]
+            vec![DAEMON, AGENT_MANAGER]
         } else if path == format!("{ROOT}/0") {
             vec!["net.connman.iwd.Adapter"]
         } else if self.stations.iter().any(|station| station.path() == path) {
@@ -388,6 +391,21 @@ impl RunningIwd {
         station.expect("station").state
     }
 
+    /// Tells which network a station is connected to.
+    pub fn joined(&self, index: u32) -> impl Fn() -> Option<&'static str> + Send + 'static {
+        let mock = self.mock.clone();
+        move || {
+            let state = mock.lock();
+            let station = state.stations.iter().find(|s| s.index == index)?;
+            let network = station.networks.iter().find(|network| network.connected);
+            network.map(|network| network.ssid)
+        }
+    }
+
+    pub fn set_configures_network(&self, enabled: Option<bool>) {
+        self.mock.lock().configures_network = enabled;
+    }
+
     pub fn set_radio(&self, radio: Radio) {
         self.mock.lock().radio = radio;
     }
@@ -466,7 +484,10 @@ impl MockIwd {
         stations: Vec<Station>,
         out_of_range: Vec<(&'static str, &'static str)>,
     ) -> RunningIwd {
-        let mut state = State::default();
+        let mut state = State {
+            configures_network: Some(false),
+            ..State::default()
+        };
         for network in stations.iter().flat_map(|station| &station.networks) {
             if let Some(passphrase) = network.saved
                 && state.known(network.ssid, network.kind).is_none()
@@ -580,6 +601,17 @@ impl MockIwd {
                 };
                 self.answer(&name, connection.reply(header, &(networks,)))
                     .await
+            }
+            (DAEMON, "GetInfo") if no_arguments => {
+                // `daemon_get_info` in `main.c`.
+                let mut info: HashMap<&str, Value<'_>> = HashMap::from([
+                    ("Version", "3.12".into()),
+                    ("StateDirectory", "/var/lib/iwd".into()),
+                ]);
+                if let Some(enabled) = self.lock().configures_network {
+                    info.insert("NetworkConfigurationEnabled", enabled.into());
+                }
+                self.answer(&name, connection.reply(header, &info)).await
             }
             (STATION, "Scan") if no_arguments => self.scan(connection, header, &path).await,
             (STATION, "Disconnect") if no_arguments => {

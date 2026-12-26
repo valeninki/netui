@@ -21,8 +21,8 @@ fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
 
 fn wifi_target(ssid: &str) -> ConfigTarget {
     ConfigTarget::Wifi {
+        interface: "wlan0".into(),
         ssid: ssid.into(),
-        security: WifiSecurity::WpaPersonal,
     }
 }
 
@@ -419,7 +419,11 @@ fn enter_saves_the_profile_and_escape_discards_edits() {
     harness.press(KeyCode::Enter);
 
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
-    assert_eq!(harness.app.status_message(), "Session profile updated");
+    // Nothing was applied yet, and nothing may sound like it.
+    assert_eq!(
+        harness.app.status_message(),
+        "Profile saved, not in use until you connect again"
+    );
     assert_eq!(
         harness.app.wifi_config(&secured("home", 80)).dns_servers,
         "1.1.1.1"

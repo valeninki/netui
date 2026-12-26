@@ -83,7 +83,7 @@ struct Names {
     swap: String,
 }
 
-const PREFIX: &str = "00-netui-";
+pub(crate) const PREFIX: &str = "00-netui-";
 const FILE: &str = ".network";
 const DIRECTORY: &str = ".network.d";
 const SWAP: &str = ".network.d.swap";
@@ -142,6 +142,11 @@ impl Names {
             .any(|known| known == name)
             .then_some(link)
     }
+}
+
+/// The name of the file that networkd reports for a link whose profile is in use.
+pub fn file_name(link: &Link) -> String {
+    Names::new(link).file
 }
 
 fn from_hex(digits: &str) -> Option<Vec<u8>> {

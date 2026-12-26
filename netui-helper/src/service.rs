@@ -9,7 +9,8 @@
 //! or cannot undo a change, systemd starts it again, and [`Worker::recover`] does the rest.
 //!
 //! Once the helper has decided to end, it changes nothing for the calls that are still there.
-//! They fail with [`Error::Stopping`], and [`close`] waits until they have that answer.
+//! They fail with [`Error::Stopping`], which has a name of its own on the bus, [`STOPPING`],
+//! and [`close`] waits until they have that answer.
 //!
 //! Only one helper runs at a time. It has the name on the bus before it changes anything.
 
@@ -26,11 +27,11 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 use zbus::{
-    Connection,
+    Connection, DBusError,
     fdo::{self, DBusProxy, NameOwnerChangedStream, RequestNameFlags},
     interface,
-    message::Header,
-    names::OwnedUniqueName,
+    message::{Header, Message},
+    names::{ErrorName, OwnedUniqueName},
 };
 
 use crate::{
@@ -43,6 +44,13 @@ use systemd::Systemd;
 
 pub const NAME: &str = "dev.valentinus.netui1";
 pub const PATH: &str = "/dev/valentinus/netui1";
+
+/// The name of the error for a call that came too late for this helper. It did nothing for the
+/// call, so an `Apply` or a `Remove` can simply be sent again, to the next helper.
+///
+/// After a `Keep` or a `Revert`, it means that the change is being undone. The next helper
+/// does not know about it any more, so there is nothing to send again.
+pub const STOPPING: &str = "dev.valentinus.netui1.Error.Stopping";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -133,15 +141,56 @@ impl From<fdo::Error> for Error {
     }
 }
 
-impl From<Error> for fdo::Error {
-    fn from(error: Error) -> Self {
+/// An [`Error`] as the caller gets it.
+#[derive(Debug, Error)]
+enum CallError {
+    #[error(transparent)]
+    Standard(#[from] fdo::Error),
+    /// With the name [`STOPPING`], so that a caller does not have to compare the text.
+    #[error("{0}")]
+    Stopping(String),
+}
+
+impl From<&Error> for CallError {
+    fn from(error: &Error) -> Self {
         let message = error.to_string();
-        match error {
-            Error::Invalid(_) | Error::Argument(_) => Self::InvalidArgs(message),
-            Error::NotAuthorized(_) => Self::AccessDenied(message),
-            Error::AuthorizationRequired => Self::InteractiveAuthorizationRequired(message),
-            Error::TooManyQuestions => Self::LimitsExceeded(message),
-            _ => Self::Failed(message),
+        Self::Standard(match error {
+            Error::Stopping => return Self::Stopping(message),
+            Error::Invalid(_) | Error::Argument(_) => fdo::Error::InvalidArgs(message),
+            Error::NotAuthorized(_) => fdo::Error::AccessDenied(message),
+            Error::AuthorizationRequired => fdo::Error::InteractiveAuthorizationRequired(message),
+            Error::TooManyQuestions => fdo::Error::LimitsExceeded(message),
+            _ => fdo::Error::Failed(message),
+        })
+    }
+}
+
+impl From<Error> for CallError {
+    fn from(error: Error) -> Self {
+        Self::from(&error)
+    }
+}
+
+/// By hand, because the derived one would give the standard errors another name.
+impl DBusError for CallError {
+    fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
+        match self {
+            Self::Standard(error) => error.create_reply(call),
+            Self::Stopping(message) => Message::error(call, self.name())?.build(message),
+        }
+    }
+
+    fn name(&self) -> ErrorName<'_> {
+        match self {
+            Self::Standard(error) => error.name(),
+            Self::Stopping(_) => ErrorName::from_static_str_unchecked(STOPPING),
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        match self {
+            Self::Standard(error) => error.description(),
+            Self::Stopping(message) => Some(message),
         }
     }
 }
@@ -223,7 +272,7 @@ enum Action {
 struct Request {
     action: Action,
     caller: OwnedUniqueName,
-    answer: oneshot::Sender<fdo::Result<()>>,
+    answer: oneshot::Sender<Result<(), CallError>>,
 }
 
 struct Interface {
@@ -250,7 +299,7 @@ impl Interface {
         dns_servers: Vec<Vec<u8>>,
         dns_over_tls: u8,
         #[zbus(header)] call: Header<'_>,
-    ) -> fdo::Result<()> {
+    ) -> Result<(), CallError> {
         let link = parse_link(interface, &ssid)?;
         let profile = Profile {
             address: parse_address(&address, prefix, &gateway)?,
@@ -266,25 +315,25 @@ impl Interface {
         interface: &str,
         ssid: Vec<u8>,
         #[zbus(header)] call: Header<'_>,
-    ) -> fdo::Result<()> {
+    ) -> Result<(), CallError> {
         let link = parse_link(interface, &ssid)?;
         self.request(Action::Remove(link), &call).await
     }
 
     /// Keeps the caller's last change.
-    async fn keep(&self, #[zbus(header)] call: Header<'_>) -> fdo::Result<()> {
+    async fn keep(&self, #[zbus(header)] call: Header<'_>) -> Result<(), CallError> {
         self.request(Action::Keep, &call).await
     }
 
     /// Undoes the caller's last change, and cancels one that still waits for authorization.
-    async fn revert(&self, #[zbus(header)] call: Header<'_>) -> fdo::Result<()> {
+    async fn revert(&self, #[zbus(header)] call: Header<'_>) -> Result<(), CallError> {
         let has_canceled = false;
         self.request(Action::Revert { has_canceled }, &call).await
     }
 }
 
 impl Interface {
-    async fn request(&self, mut action: Action, call: &Header<'_>) -> fdo::Result<()> {
+    async fn request(&self, mut action: Action, call: &Header<'_>) -> Result<(), CallError> {
         // The worker counts these to know whether a call is in progress.
         let requests = self.requests.clone();
         // The bus sets the sender, so it cannot be forged.
@@ -485,7 +534,7 @@ impl Worker {
                 let _ = answer.send(Err(error.into()));
             }
             Err(Failure::Unfinished(error)) => {
-                let _ = answer.send(Err(fdo::Error::Failed(error.to_string())));
+                let _ = answer.send(Err((&error).into()));
                 return Err(error);
             }
         }

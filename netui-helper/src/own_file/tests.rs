@@ -413,3 +413,46 @@ fn other_addresses_do_not_get_in_the_way() {
         base(text);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Files for certain networks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn files_for_certain_networks_are_noticed() {
+    let any = "[Match]\nName=wl*\n[Network]\nDHCP=yes\n";
+    let cases = [
+        ("etc/20-wifi.network", "[Match]\nSSID=Home\n", true),
+        (
+            "usr/20-wifi.network",
+            "[Match]\nBSSID=02:00:00:00:00:01\n",
+            true,
+        ),
+        ("etc/10-any.network.d/a.conf", "[Match]\nSSID=Home\n", true),
+        // Empty, or not a condition at all.
+        ("etc/20-wifi.network", "[Match]\nSSID=\n", false),
+        ("etc/20-wifi.network", "[Match]\n#SSID=Home\n", false),
+        ("etc/20-wifi.network", "[WLAN]\nSSID=Home\n", false),
+        // Not read by networkd: hidden by the file of the same name, or no `.network` file.
+        ("usr/10-any.network", "[Match]\nSSID=Home\n", false),
+        ("etc/20-wifi.netdev", "[Match]\nSSID=Home\n", false),
+    ];
+
+    for (name, text, expected) in cases {
+        let directories = TestDirectories::new();
+        directories.write("etc/10-any.network", any);
+        assert!(!directories.all().depend_on_network());
+        directories.write(name, text);
+        assert_eq!(directories.all().depend_on_network(), expected, "{name}");
+    }
+}
+
+/// They all have an `SSID=`, which says nothing about the user's files.
+#[test]
+fn profiles_of_netui_do_not_count_as_files_for_certain_networks() {
+    let directories = directories("[Match]\nName=wlan0\n");
+    apply(&directories, "Home", WIFI);
+    assert!(directories.path(HOME).exists());
+
+    assert!(!directories.all().depend_on_network());
+}

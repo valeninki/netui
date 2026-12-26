@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     time::{Duration, Instant},
@@ -11,8 +12,11 @@ use tokio::{
     task::JoinHandle,
 };
 use zbus::{
-    Connection, fdo::PropertiesProxy, interface, proxy, proxy::CacheProperties,
-    zvariant::OwnedObjectPath,
+    Connection,
+    fdo::PropertiesProxy,
+    interface, proxy,
+    proxy::CacheProperties,
+    zvariant::{OwnedObjectPath, OwnedValue},
 };
 
 use crate::app::{BackendEvent, Source};
@@ -89,6 +93,15 @@ trait IwdNetwork {
 )]
 trait IwdKnownNetwork {
     fn forget(&self) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "net.connman.iwd.Daemon",
+    default_service = "net.connman.iwd",
+    default_path = "/net/connman/iwd"
+)]
+trait IwdDaemon {
+    fn get_info(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
 }
 
 #[proxy(
@@ -581,6 +594,40 @@ impl IwdBackend {
         ended.unwrap_or(disconnected)
     }
 
+    /// The kernel's name for an adapter.
+    async fn device_name(&self, adapter: &OwnedObjectPath) -> Result<String, BackendError> {
+        IwdDeviceProxy::builder(&self.connection)
+            .path(adapter.clone())
+            .map_err(dbus_error)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(dbus_error)?
+            .name()
+            .await
+            .map_err(dbus_error)
+    }
+
+    /// Fails if iwd sets addresses, routes and DNS servers itself, or does not say whether it
+    /// does. Together with a profile, the link would have both. netui never changes that setting.
+    pub async fn require_no_own_addresses(&self) -> Result<(), BackendError> {
+        let daemon = IwdDaemonProxy::new(&self.connection)
+            .await
+            .map_err(dbus_error)?;
+        let info = daemon.get_info().await.map_err(dbus_error)?;
+        match info.get("NetworkConfigurationEnabled").map(bool::try_from) {
+            Some(Ok(false)) => Ok(()),
+            Some(Ok(true)) => Err(BackendError::Unavailable(
+                "iwd sets addresses and DNS servers itself (EnableNetworkConfiguration=true in \
+                 its main.conf), so the profile can only change DoT"
+                    .into(),
+            )),
+            _ => Err(BackendError::Unavailable(
+                "iwd does not say whether it sets addresses itself".into(),
+            )),
+        }
+    }
+
     async fn wait_for_station_change(&self) -> Result<(), BackendError> {
         let mut changes = FuturesUnordered::new();
 
@@ -650,6 +697,9 @@ impl WifiBackend for IwdBackend {
 
         for station_path in self.station_paths().await? {
             let adapter = OwnedObjectPath::try_from(station_path).map_err(dbus_error)?;
+            let Some(interface) = unless_gone(self.device_name(&adapter).await)? else {
+                continue;
+            };
             let station = self.station_proxy(&adapter).await?;
             let ordered_networks = station.get_ordered_networks().await.map_err(dbus_error);
             let Some(ordered_networks) = unless_gone(ordered_networks)? else {
@@ -680,6 +730,7 @@ impl WifiBackend for IwdBackend {
                         connected,
                         objects: NetworkObjects {
                             adapter: adapter.clone(),
+                            interface: interface.clone(),
                             network: path,
                             profile,
                         },
@@ -730,19 +781,6 @@ impl WifiBackend for IwdBackend {
         self.known_network_proxy(profile.clone())
             .await?
             .forget()
-            .await
-            .map_err(dbus_error)
-    }
-
-    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
-        IwdDeviceProxy::builder(&self.connection)
-            .path(network.objects.adapter.clone())
-            .map_err(dbus_error)?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await
-            .map_err(dbus_error)?
-            .name()
             .await
             .map_err(dbus_error)
     }

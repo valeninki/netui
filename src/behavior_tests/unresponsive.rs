@@ -27,7 +27,7 @@ use crate::{
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
         networkd::NetworkdDbus,
-        wifi_interface_name,
+        require_profile_support,
     },
     handle_terminal_event, run_app, start_backends,
 };
@@ -42,6 +42,8 @@ const SHORT: Timeouts = Timeouts {
     authorize: Duration::from_millis(500),
     cancel: Duration::from_millis(1500),
     settle: Duration::from_millis(100),
+    check: Duration::from_millis(500),
+    keep: Duration::from_millis(500),
 };
 
 fn millis(millis: u64) -> Duration {
@@ -226,7 +228,6 @@ async fn no_operation_waits_forever_for_a_silent_service() {
             [
                 backend.scan().await,
                 backend.get_networks().await.map(|_| ()),
-                wifi_interface_name(&bus, &home).await.map(|_| ()),
                 forget_network(&bus, &home, &mut Cancel::never()).await,
             ]
         })
@@ -243,6 +244,8 @@ async fn no_operation_waits_forever_for_a_silent_service() {
     let private = PrivateBus::start();
     let _iwd = private.serve_silence("net.connman.iwd").await;
     let bus = private.bus(SHORT);
+    let supported = soon(require_profile_support(&bus, true)).await;
+    assert!(supported.unwrap_err().is_timeout());
     let mut cancel = Cancel::never();
     let home = connected("home", 80);
     let connect = initiate_connection(&bus, &home, String::new(), &mut cancel);

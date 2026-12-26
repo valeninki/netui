@@ -2,19 +2,27 @@ mod app;
 mod backend;
 #[cfg(test)]
 mod behavior_tests;
+mod connect;
 mod terminal;
 mod text;
 
-use std::{error::Error, future::Future, io, net::IpAddr, time::Duration};
-
-use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction, Source};
-use backend::{
-    BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity,
-    bus::Bus,
-    detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
-    networkd::NetworkdDbus,
-    resolved::{ChangedAdapters, find_bypass, set_dns_over_tls},
+use std::{
+    error::Error,
+    future::Future,
+    io,
+    net::IpAddr,
+    time::{Duration, Instant},
 };
+
+use app::{
+    ActivePane, App, ConfigField, ConfigTarget, ConfirmAction, InputMode, KeepQuestion,
+    SelectedNetworkAction, Source,
+};
+use backend::{
+    BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
+    detect_wifi_backend, forget_network, networkd::NetworkdDbus,
+};
+use connect::{start_connection, start_disconnection};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -60,6 +68,19 @@ const CONFIRM_KEY_HINTS: &[KeyHint] = &[
     KeyHint {
         key: "n/Esc",
         label: "No",
+        drop_priority: 0,
+    },
+];
+
+const KEEP_KEY_HINTS: &[KeyHint] = &[
+    KeyHint {
+        key: "y",
+        label: "Keep",
+        drop_priority: 0,
+    },
+    KeyHint {
+        key: "n/Esc",
+        label: "Undo",
         drop_priority: 0,
     },
 ];
@@ -325,6 +346,13 @@ fn handle_terminal_event(app: &mut App, event: Event) {
                 }
                 _ => {}
             }
+        } else if matches!(app.input_mode(), InputMode::Keep { .. }) {
+            // Always possible, because the action that asks is what makes netui busy.
+            match key.code {
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => app.answer_keep_question(false),
+                KeyCode::Char('y' | 'Y') => app.answer_keep_question(true),
+                _ => {}
+            }
         } else if app.is_editing_config() {
             handle_config_edit_event(app, key.code);
         } else if matches!(app.input_mode(), InputMode::Log { .. }) {
@@ -420,137 +448,6 @@ fn submit_connection(app: &mut App) {
     start_connection(app, network, password);
 }
 
-fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
-    let (bus, sender) = (app.bus(), app.backend_event_sender());
-    let changed = app.changed_adapters();
-    let config = app.wifi_config(&network);
-    let chosen = config.dns_over_tls;
-    let has_dns_servers = config
-        .dns_server_list()
-        .is_ok_and(|servers| !servers.is_empty());
-    let adapter = network.objects.adapter.clone();
-
-    let task = tokio::spawn(async move {
-        let result = initiate_connection(&bus, &network, password, &mut cancel).await;
-        let connected = result.is_ok();
-        let outcome = format!("Connected to {}", network.ssid);
-        let mode = changed.mode_to_set(&network.objects.adapter, chosen);
-        let result = match result {
-            Ok(()) if mode.is_some() => Ok(dns_pending_message(&outcome)),
-            Ok(()) => Ok(outcome.clone()),
-            Err(BackendError::Canceled) => Ok(format!("Connection to {} canceled", network.ssid)),
-            Err(error) => Err(error.to_string()),
-        };
-        let _ = sender
-            .send(app::BackendEvent::ActionCompleted(result))
-            .await;
-        if !connected {
-            return;
-        }
-        if let Some(mode) = mode
-            && !set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await
-        {
-            return;
-        }
-        let what = match (mode, has_dns_servers) {
-            // Checked while it is set, or it is not said to be set.
-            (Some(DnsOverTlsMode::Strict), _) => return,
-            (Some(DnsOverTlsMode::Off), false) => "DoT mode",
-            (Some(DnsOverTlsMode::Off), true) => "DNS servers and DoT mode",
-            (_, true) => "DNS servers",
-            (_, false) => return,
-        };
-        let warning = match find_bypass(&bus, &network).await {
-            Ok((interface, Some(reason))) => app::BackendEvent::DnsWarning(format!(
-                "No effect: {what} of {interface}. {reason}. {outcome}"
-            )),
-            Ok((_, None)) => return,
-            Err(error) => {
-                app::BackendEvent::Log(format!("[DNS] Could not check where lookups go: {error}"))
-            }
-        };
-        let _ = sender.send(warning).await;
-    });
-    app.replace_adapter_task(adapter, task.abort_handle());
-}
-
-fn start_disconnection(app: &mut App, network: WifiNetwork) {
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
-    let (bus, sender) = (app.bus(), app.backend_event_sender());
-    let changed = app.changed_adapters();
-    let adapter = network.objects.adapter.clone();
-
-    let task = tokio::spawn(async move {
-        let result = disconnect_network(&bus, &network, &mut cancel).await;
-        let disconnected = result.is_ok();
-        let outcome = format!("Disconnected from {}", network.ssid);
-        // iwd may join another network by itself, and that one should not go without DoT
-        // only because eduroam has to.
-        let mode = if network.ssid.eq_ignore_ascii_case("eduroam") {
-            changed.mode_to_set(&network.objects.adapter, DnsOverTlsMode::Default)
-        } else {
-            None
-        };
-        let result = match result {
-            Ok(()) if mode.is_some() => Ok(dns_pending_message(&outcome)),
-            Ok(()) => Ok(outcome.clone()),
-            Err(BackendError::Canceled) => Ok(format!(
-                "Stopped waiting, {} may still disconnect",
-                network.ssid
-            )),
-            Err(error) => Err(error.to_string()),
-        };
-        let _ = sender
-            .send(app::BackendEvent::ActionCompleted(result))
-            .await;
-        if disconnected && let Some(mode) = mode {
-            set_dns_policy(&bus, &changed, &sender, &network, mode, &outcome).await;
-        }
-    });
-    app.replace_adapter_task(adapter, task.abort_handle());
-}
-
-/// The status while the mode is being set. It begins with what is missing, because narrow
-/// footers cut off the rest, and "Connected" alone would hide it.
-fn dns_pending_message(outcome: &str) -> String {
-    format!("DoT pending. {outcome}")
-}
-
-/// Sets `mode` on the adapter of `network`, after an action that ended with `outcome`.
-/// Returns whether that worked.
-async fn set_dns_policy(
-    bus: &Bus,
-    changed: &ChangedAdapters,
-    sender: &mpsc::Sender<app::BackendEvent>,
-    network: &WifiNetwork,
-    mode: DnsOverTlsMode,
-    outcome: &str,
-) -> bool {
-    let change = match mode {
-        DnsOverTlsMode::Default => "reset to default",
-        DnsOverTlsMode::Off => "turned off",
-        DnsOverTlsMode::Strict => "set to strict",
-    };
-    let result = match set_dns_over_tls(bus, changed, network, mode).await {
-        Ok(interface) => Ok(format!("{outcome}, DoT {change} on {interface}")),
-        Err(error) if error.is_unconfirmed() => {
-            Err(format!("DoT not confirmed: {error}. {outcome}"))
-        }
-        Err(error) => Err(format!("DoT not {change}: {error}. {outcome}")),
-    };
-    let pending = dns_pending_message(outcome);
-    let is_set = result.is_ok();
-    let _ = sender
-        .send(app::BackendEvent::DnsOverTlsSet { pending, result })
-        .await;
-    is_set
-}
-
 fn start_forgetting(app: &mut App, network: WifiNetwork) {
     let Some(mut cancel) = app.begin_backend_action() else {
         return;
@@ -589,6 +486,9 @@ fn render(frame: &mut Frame, app: &mut App) {
         InputMode::Confirm { action, network } => {
             render_confirmation(frame, *action, network, content_area);
         }
+        InputMode::Keep { question } => {
+            render_keep_question(frame, question, Instant::now(), content_area);
+        }
         InputMode::Edit { .. } => render_config_input(frame, app, content_area),
         InputMode::Log { .. } => render_log(frame, app, content_area),
         InputMode::Normal => {}
@@ -608,6 +508,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         PASSWORD_KEY_HINTS
     } else if matches!(app.input_mode(), InputMode::Confirm { .. }) {
         CONFIRM_KEY_HINTS
+    } else if matches!(app.input_mode(), InputMode::Keep { .. }) {
+        KEEP_KEY_HINTS
     } else if app.is_editing_config() {
         CONFIG_KEY_HINTS
     } else if matches!(app.input_mode(), InputMode::Log { .. }) {
@@ -826,6 +728,52 @@ fn render_confirmation(
     frame.render_widget(modal, modal_area);
 }
 
+/// What matters most comes first, because a small terminal cuts off the end.
+fn render_keep_question(
+    frame: &mut Frame,
+    question: &KeepQuestion,
+    now: Instant,
+    content_area: Rect,
+) {
+    let dimmed = Style::default().fg(Color::DarkGray);
+    let width = content_area.width.min(78);
+    let wrap = |text: &str, style: Style| {
+        let rows = wrap_entry(&sanitize(text), usize::from(width.saturating_sub(2)));
+        rows.into_iter().map(move |row| Line::styled(row, style))
+    };
+    let left = question.until.saturating_duration_since(now);
+    // Rounded up, so that it says 0 only when the time is over.
+    let seconds = left.as_millis().div_ceil(1000);
+
+    let settings = format!("Keep {} on {}?", question.settings, question.interface);
+    let mut lines: Vec<_> =
+        wrap(&settings, Style::default().add_modifier(Modifier::BOLD)).collect();
+    lines.push(Line::from(vec![
+        Span::raw(format!("Undone in {seconds} s. ")),
+        Span::styled("y to keep, n or Esc to undo", dimmed),
+    ]));
+    for doubt in &question.doubts {
+        lines.extend(wrap(doubt, Style::default().fg(Color::Red)));
+    }
+    // In quotes, because a name can start or end with a space.
+    lines.extend(wrap(&format!("Network: \"{}\"", question.ssid), dimmed));
+
+    let modal_area = modal_area(content_area, width, lines.len() as u16 + 2);
+    let modal = Paragraph::new(lines).block(
+        Block::default()
+            .title(Span::styled(
+                " Keep this profile? ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
+    frame.render_widget(Clear, modal_area);
+    frame.render_widget(modal, modal_area);
+}
+
 /// The log in place of both panes, newest last. Long entries are wrapped, not cut off.
 fn render_log(frame: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::default()
@@ -917,6 +865,13 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
         return;
     };
 
+    let name = sanitize(&target.display_name());
+    let name = match target {
+        ConfigTarget::Ethernet { .. } => name,
+        // The profile is only for this one.
+        ConfigTarget::Wifi { interface, .. } => format!("{name} on {}", sanitize(interface)),
+    };
+
     let modal_area = modal_area(content_area, 76, 9);
     let config = app.edit_config();
     let fields = [
@@ -987,7 +942,7 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
     .block(
         Block::default()
             .title(Span::styled(
-                format!(" Connection Profile: {} ", sanitize(target.display_name())),
+                format!(" Connection Profile: {name} "),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),

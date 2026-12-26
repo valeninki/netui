@@ -1,18 +1,20 @@
-//! Sets the DNS-over-TLS mode of a link, and checks that systemd-resolved uses it.
+//! What systemd-resolved does with the DNS servers and the DNS-over-TLS mode of a link.
 //!
-//! resolved takes the setting only for links that systemd-networkd does not manage. For the
-//! others it answers `LinkBusy`, and networkd has to be asked instead, as `resolvectl` does.
-//! networkd must not be asked first: it accepts the call for a link it does not manage, and
-//! then nothing happens.
+//! On a link that systemd-networkd manages, both belong into the link's profile, and netui only
+//! checks here that they are in use. resolved takes a mode over D-Bus only for the other links.
+//! Setting it through networkd instead, as `resolvectl` does, would work, but that outranks the
+//! profile until it is reverted.
 //!
-//! The setting belongs to the link, not to the Wi-Fi network. It outlives the connection.
+//! A mode that is set here belongs to the link, not to the Wi-Fi network. It outlives the
+//! connection.
 //!
 //! The mode that resolved reports is not proof that queries are encrypted, for two reasons:
 //!
 //! - resolved remembers for each DNS server whether to use TLS. If the mode changes through
 //!   networkd, it goes on using plain DNS for the servers it knows, for minutes or hours.
-//!   `ResetServerFeatures` makes it forget that. If the mode is set through resolved, it does
-//!   so by itself.
+//!   `ResetServerFeatures` makes it forget that. The helper calls it after a change, but cannot
+//!   know what happens until the network of the profile is joined. See [`ServerMemory`]. If the
+//!   mode is set through resolved, it forgets by itself.
 //! - The mode of a link covers only the DNS servers of that link, and lookups can go to others.
 //!   With the domain `~.` elsewhere, as for a VPN, the ordinary ones all do. The DNS servers
 //!   and the mode of the link are then without effect.
@@ -21,10 +23,13 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
+use netui_helper::Profile;
 use tokio::fs;
 use zbus::{Connection, proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
@@ -32,25 +37,21 @@ use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
     bus::{Bus, Timeouts, within},
     dbus_service_error,
-    networkd::Network1ManagerProxy,
-    wifi_interface_name,
 };
 
-const RESOLVED: &str = "systemd-resolved";
-const NETWORKD: &str = "systemd-networkd";
+pub(super) const RESOLVED: &str = "systemd-resolved";
 const LINK_BUSY: &str = "org.freedesktop.resolve1.LinkBusy";
 const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
 
-/// The mode of a link that uses plain DNS only.
-const OFF: &str = "no";
-
 /// The domain that every name is in. `~.` in the configuration.
 const EVERY_NAME: &str = ".";
 
-/// How often to look whether resolved has taken over the mode from networkd.
+const AF_INET: i32 = 2;
+
+/// How often to look whether something has changed.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[proxy(
@@ -111,21 +112,17 @@ trait ResolvedLink {
     fn default_route(&self) -> zbus::Result<bool>;
 }
 
-/// The adapters whose mode netui has changed and not reset since.
+/// The adapters whose mode netui has changed through resolved and not reset since.
 #[derive(Debug, Clone, Default)]
 pub struct ChangedAdapters(Arc<Mutex<HashSet<OwnedObjectPath>>>);
 
 impl ChangedAdapters {
-    /// What to set on `adapter` for a network with the mode `chosen`. `None` leaves the
-    /// adapter alone. Without a chosen mode, only what netui itself has set is reset, or the
-    /// mode of the previous network would go on applying to this one.
-    pub fn mode_to_set(
-        &self,
-        adapter: &OwnedObjectPath,
-        chosen: DnsOverTlsMode,
-    ) -> Option<DnsOverTlsMode> {
-        let is_needed = chosen != DnsOverTlsMode::Default || self.adapters().contains(adapter);
-        is_needed.then_some(chosen)
+    pub fn contains(&self, adapter: &OwnedObjectPath) -> bool {
+        self.adapters().contains(adapter)
+    }
+
+    pub fn insert(&self, adapter: &OwnedObjectPath) {
+        self.adapters().insert(adapter.clone());
     }
 
     fn adapters(&self) -> MutexGuard<'_, HashSet<OwnedObjectPath>> {
@@ -133,93 +130,167 @@ impl ChangedAdapters {
     }
 }
 
-/// Sets `mode` on the adapter that `network` belongs to, and returns the adapter's kernel
-/// name.
+/// The links that netui has last seen in the strict mode, with every lookup encrypted.
+///
+/// The mode alone does not say that, because resolved may have learned to use plain DNS before
+/// the link had it.
+#[derive(Debug, Clone, Default)]
+pub struct EncryptedLinks(Arc<Mutex<HashSet<String>>>);
+
+impl EncryptedLinks {
+    pub fn insert(&self, interface: &str) {
+        self.links().insert(interface.into());
+    }
+
+    /// Whether `interface` was one of them. It no longer is, because it is about to change.
+    pub fn take(&self, interface: &str) -> bool {
+        self.links().remove(interface)
+    }
+
+    fn links(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Sets `mode` on the adapter that `network` belongs to. Fails if networkd manages the link:
+/// the mode then belongs into the profile.
 ///
 /// `Ok` for [`DnsOverTlsMode::Strict`] means that every lookup resolved sends to a DNS server
-/// is encrypted, and that ordinary ones go to this link. If the mode was accepted, but netui cannot tell that much, the error is
-/// [`BackendError::is_unconfirmed`]. For `Off`, `Ok` means that resolved uses the mode, and for
-/// a reset, that it was accepted: there is no telling which mode should be in use after that.
+/// is encrypted, and that ordinary ones go to this link. If the mode was accepted, but netui
+/// cannot tell that much, the error is [`BackendError::is_unconfirmed`]. For `Off`, `Ok` means
+/// that resolved uses the mode, and for a reset, that it was accepted: there is no telling which
+/// mode should be in use after that.
 pub async fn set_dns_over_tls(
     bus: &Bus,
     changed: &ChangedAdapters,
     network: &WifiNetwork,
     mode: DnsOverTlsMode,
-) -> Result<String, BackendError> {
-    let adapter = &network.objects.adapter;
-    let (link, interface) = DnsLink::of(bus, network).await?;
-
-    let previous = link.mode_in_use().await?;
+) -> Result<(), BackendError> {
+    let (adapter, interface) = (&network.objects.adapter, &network.objects.interface);
+    let link = DnsLink::open(bus, interface).await?;
 
     // Before the call, because this task can be ended while polkit is still asking, and the
     // answer then still counts.
     let is_first_change = changed.adapters().insert(adapter.clone());
-    let mut manager = match link.set(mode).await {
-        Ok(manager) => manager,
+    match link.set(mode).await {
+        Ok(()) => {}
+        // networkd has taken over the link since, and resolved has dropped what it was told.
+        Err(BackendError::ManagedByNetworkd) if mode == DnsOverTlsMode::Default => {}
         Err(error) => {
             if is_first_change && !error.is_timeout() {
                 changed.adapters().remove(adapter);
             }
             return Err(error);
         }
-    };
+    }
     if mode == DnsOverTlsMode::Default {
         changed.adapters().remove(adapter);
-        if manager == LinkManager::Networkd && previous == OFF {
-            let reprobed = link.reprobe_unless_still_off().await;
-            reprobed.map_err(BackendError::into_unconfirmed)?;
-        }
-        return Ok(interface);
+        return Ok(());
     }
 
-    let mut in_use = link.settled_mode(mode, manager).await?;
-    if in_use != mode.resolved_mode() && manager == LinkManager::Nobody {
-        // networkd can take over a link only once it is connected, if its `.network` file
-        // matches the SSID. It then discards what resolved was told.
-        manager = link.set(mode).await?;
-        in_use = link.settled_mode(mode, manager).await?;
-    }
+    // It was accepted, so from here on it may be in use whatever goes wrong.
+    let in_use = link.settled_mode(mode).await;
+    let in_use = in_use.map_err(BackendError::into_unconfirmed)?;
     if in_use != mode.resolved_mode() {
         return Err(BackendError::OtherDnsOverTlsMode { in_use });
     }
-
     if mode == DnsOverTlsMode::Strict {
-        let encrypted = async {
-            if manager == LinkManager::Networkd {
-                link.reprobe_servers().await?;
-            }
-            link.require_encrypted_lookups(bus, &interface).await
-        };
-        encrypted.await.map_err(BackendError::into_unconfirmed)?;
+        // resolved starts over with the servers by itself.
+        let memory = ServerMemory::Empty;
+        let encrypted = link
+            .require_encrypted_lookups(bus, interface, &memory)
+            .await;
+        encrypted.map_err(BackendError::into_unconfirmed)?;
     }
-    Ok(interface)
+    Ok(())
 }
 
-/// Why no ordinary lookup goes to the DNS servers of the adapter that `network` belongs to,
-/// so that they and its mode are without effect. `None` if some do. Also returns the
-/// adapter's kernel name. Changes nothing.
-pub async fn find_bypass(
-    bus: &Bus,
-    network: &WifiNetwork,
-) -> Result<(String, Option<String>), BackendError> {
-    let (link, interface) = DnsLink::of(bus, network).await?;
+/// Why no ordinary lookup goes to the DNS servers of `interface`, so that they and its mode are
+/// without effect. `None` if some do. Changes nothing.
+pub async fn find_bypass(bus: &Bus, interface: &str) -> Result<Option<String>, BackendError> {
+    let link = DnsLink::open(bus, interface).await?;
     // DHCP comes after joining, and can bring domains for this link. If it brings no DNS
     // server, what others claim still counts.
     link.wait_for_servers().await?;
     let lookups = within(RESOLVED, bus.timeouts.call, link.lookups(bus)).await?;
-    Ok((interface, lookups.bypass()))
+    Ok(lookups.bypass())
 }
 
-async fn ifindex(bus: &Bus, interface: &str) -> Result<i32, BackendError> {
-    let failed = |error: &dyn std::fmt::Display| {
-        BackendError::Operation(format!("no interface index for {interface}: {error}"))
-    };
-    fs::read_to_string(bus.links().join(interface).join("ifindex"))
-        .await
-        .map_err(|error| failed(&error))?
-        .trim()
-        .parse()
-        .map_err(|error| failed(&error))
+/// The address family and the address of a DNS server.
+type Server = (i32, Vec<u8>);
+
+/// Which DNS servers of a link resolved may have learned to use without TLS.
+///
+/// resolved goes on with that for a server for as long as the link has it, also if the link
+/// joins another network with the same server and a stricter mode in between.
+pub enum ServerMemory {
+    /// It has not, or was told to try again.
+    Empty,
+    Some {
+        link: DnsLink,
+        servers: Vec<Server>,
+    },
+    /// It could not be read.
+    Unknown,
+}
+
+impl ServerMemory {
+    /// As it is now, before `interface` joins another network. `was_encrypted` is what
+    /// [`EncryptedLinks`] says about it.
+    pub async fn read(bus: &Bus, interface: &str, was_encrypted: bool) -> Self {
+        let read = async {
+            let link = DnsLink::open(bus, interface).await?;
+            // As long as it stays strict, resolved cannot learn to use plain DNS.
+            let is_strict = link.mode_in_use().await? == DnsOverTlsMode::Strict.resolved_mode();
+            let servers = if was_encrypted && is_strict {
+                Vec::new()
+            } else {
+                link.servers().await?
+            };
+            Ok((link, servers))
+        };
+        match read.await {
+            Ok((_, servers)) if servers.is_empty() => Self::Empty,
+            Ok((link, servers)) => Self::Some { link, servers },
+            Err(error) if BackendError::is_service_unavailable(&error) => Self::Empty,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// Does `work`, and notices if the link is without all of the servers meanwhile. resolved
+    /// has then forgotten them.
+    pub async fn watch_during<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let Self::Some { link, servers } = self else {
+            return work.await;
+        };
+        let forgotten = async {
+            loop {
+                if let Ok(now) = link.servers().await
+                    && !now.iter().any(|server| servers.contains(server))
+                {
+                    return;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        };
+        let mut work = pin!(work);
+        tokio::select! {
+            result = &mut work => return result,
+            () = forgotten => {}
+        }
+        *self = Self::Empty;
+        work.await
+    }
+
+    fn may_have_one_of(&self, servers: &[Server]) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Some { servers: known, .. } => {
+                servers.iter().any(|server| known.contains(server))
+            }
+            Self::Unknown => true,
+        }
+    }
 }
 
 /// The links that exist now, with their index and name.
@@ -232,18 +303,11 @@ async fn existing_links(bus: &Bus) -> Result<Vec<(i32, String)>, BackendError> {
     while let Some(entry) = entries.next_entry().await.map_err(failed)? {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Not everything there is a link, and a link can vanish at any time.
-        if let Ok(ifindex) = ifindex(bus, &name).await {
+        if let Ok(ifindex) = bus.ifindex(&name).await {
             links.push((ifindex, name));
         }
     }
     Ok(links)
-}
-
-/// Who manages a link, as far as resolved knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkManager {
-    Networkd,
-    Nobody,
 }
 
 /// DNS servers that resolved could ask.
@@ -282,79 +346,82 @@ impl Lookups {
     }
 }
 
-struct DnsLink {
+/// One link, as resolved knows it.
+pub struct DnsLink {
     connection: Connection,
     ifindex: i32,
     timeouts: Timeouts,
 }
 
 impl DnsLink {
-    /// The link of the adapter that `network` belongs to, and its kernel name.
-    async fn of(bus: &Bus, network: &WifiNetwork) -> Result<(Self, String), BackendError> {
-        let interface = wifi_interface_name(bus, network).await?;
-        let link = Self {
-            ifindex: ifindex(bus, &interface).await?,
+    pub async fn open(bus: &Bus, interface: &str) -> Result<Self, BackendError> {
+        Ok(Self {
+            ifindex: bus.ifindex(interface).await?,
             connection: bus.connect(bus.timeouts.call).await?,
             timeouts: bus.timeouts,
-        };
-        Ok((link, interface))
+        })
     }
 
-    async fn set(&self, mode: DnsOverTlsMode) -> Result<LinkManager, BackendError> {
-        let mode = mode.resolved_mode();
+    async fn set(&self, mode: DnsOverTlsMode) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
         let call = async {
+            let mode = mode.resolved_mode();
             match resolved.set_link_dns_over_tls(self.ifindex, mode).await {
-                Ok(()) => Ok(true),
                 // resolved checks this before it asks for authorization.
-                Err(zbus::Error::MethodError(name, ..)) if name.as_str() == LINK_BUSY => Ok(false),
-                Err(error) => Err(refusal(RESOLVED, error)),
+                Err(zbus::Error::MethodError(name, ..)) if name.as_str() == LINK_BUSY => {
+                    Err(BackendError::ManagedByNetworkd)
+                }
+                result => result.map_err(refusal),
             }
         };
-        if within(RESOLVED, self.timeouts.authorize, call).await? {
-            return Ok(LinkManager::Nobody);
-        }
-
-        let networkd = Network1ManagerProxy::new(&self.connection)
-            .await
-            .map_err(|error| refusal(NETWORKD, error))?;
-        let call = async {
-            let answer = networkd.set_link_dns_over_tls(self.ifindex, mode).await;
-            answer.map_err(|error| refusal(NETWORKD, error))
-        };
-        within(NETWORKD, self.timeouts.authorize, call).await?;
-        Ok(LinkManager::Networkd)
+        within(RESOLVED, self.timeouts.authorize, call).await
     }
 
-    /// The mode in use once `wanted` has lasted for a moment, or any other mode that is still
-    /// in use when it should have changed. networkd passes the mode on through a file, which
-    /// resolved reads some time after networkd has answered.
-    async fn settled_mode(
-        &self,
-        wanted: DnsOverTlsMode,
-        manager: LinkManager,
-    ) -> Result<String, BackendError> {
-        let patience = match manager {
-            LinkManager::Networkd => self.timeouts.call,
-            LinkManager::Nobody => Duration::ZERO,
-        };
+    /// The mode in use once `wanted` has lasted for a moment, or any other mode that is in use
+    /// instead. networkd can take over the link in that time, and resolved then drops `wanted`.
+    async fn settled_mode(&self, wanted: DnsOverTlsMode) -> Result<String, BackendError> {
         let started = Instant::now();
-        let mut in_use_since = None;
         loop {
             let mode = within(RESOLVED, self.timeouts.call, self.mode_in_use()).await?;
-            if mode == wanted.resolved_mode() {
-                let since: &mut Instant = in_use_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= self.timeouts.settle {
-                    return Ok(mode);
-                }
-            } else {
-                in_use_since = None;
-                if started.elapsed() >= patience {
-                    return Ok(mode);
-                }
+            if mode != wanted.resolved_mode() || started.elapsed() >= self.timeouts.settle {
+                return Ok(mode);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    /// How the DNS settings of the link differ from those in `profile`, if they do.
+    pub async fn difference(&self, profile: &Profile) -> Result<Option<String>, BackendError> {
+        let mut wanted: Vec<Server> = profile
+            .dns_servers
+            .as_slice()
+            .iter()
+            .map(|server| (AF_INET, server.octets().to_vec()))
+            .collect();
+        if !wanted.is_empty() {
+            // In any order. A server that is not in the profile could answer instead.
+            let mut servers = self.servers().await?;
+            for list in [&mut wanted, &mut servers] {
+                list.sort_unstable();
+                list.dedup();
+            }
+            if servers != wanted {
+                return Ok(Some(format!("{RESOLVED} uses other DNS servers")));
+            }
+        }
+
+        if profile.dns_over_tls != DnsOverTlsMode::Default {
+            let in_use = self.mode_in_use().await?;
+            if in_use != profile.dns_over_tls.resolved_mode() {
+                let error = BackendError::OtherDnsOverTlsMode { in_use };
+                return Ok(Some(error.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn servers(&self) -> Result<Vec<Server>, BackendError> {
+        self.own_link().await?.dns().await.map_err(unreadable)
     }
 
     async fn mode_in_use(&self) -> Result<String, BackendError> {
@@ -366,56 +433,29 @@ impl DnsLink {
     /// has the new mode.
     async fn reprobe_servers(&self) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
-        let call = async {
-            let answer = resolved.reset_server_features().await;
-            answer.map_err(|error| refusal(RESOLVED, error))
-        };
-        within(RESOLVED, self.timeouts.authorize, call)
-            .await
-            .map_err(|error| {
-                BackendError::UnconfirmedDnsOverTls(format!(
-                    "queries may stay unencrypted, {error}"
-                ))
-            })
-    }
-
-    /// Goes with a reset of a link that was off. The mode it goes back to can want TLS, and
-    /// resolved would not use it with the DNS servers it knows.
-    async fn reprobe_unless_still_off(&self) -> Result<(), BackendError> {
-        let global_mode = self.resolved().await?.dns_over_tls().await;
-        // If that is off too, the link most likely stays off.
-        let patience = if global_mode.map_err(unreadable)? == OFF {
-            self.timeouts.settle
-        } else {
-            self.timeouts.call
-        };
-        let started = Instant::now();
-        while self.mode_in_use().await? == OFF {
-            if started.elapsed() >= patience {
-                return Ok(());
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-
-        // After disconnecting there are none left. resolved starts afresh with new ones.
-        let servers = self.own_link().await?.dns().await;
-        if servers.map_err(unreadable)?.is_empty() {
-            return Ok(());
-        }
-        self.reprobe_servers().await
+        let reset = resolved.reset_server_features().await;
+        reset.map_err(refusal).map_err(|error| {
+            BackendError::UnconfirmedDnsOverTls(format!("queries may stay unencrypted, {error}"))
+        })
     }
 
     /// Fails unless ordinary lookups go to this link, and every DNS server that resolved
-    /// could ask is asked over TLS only.
+    /// could ask is asked over TLS only. To be called once the link has the strict mode.
     ///
     /// Which one it asks depends on the name, and it can be several at once. So a server with a
     /// weaker mode counts, even if it is only used for some names.
-    async fn require_encrypted_lookups(
+    ///
+    /// If the servers in `memory` matter, polkit may ask for a password, without a time limit.
+    pub async fn require_encrypted_lookups(
         &self,
         bus: &Bus,
         interface: &str,
+        memory: &ServerMemory,
     ) -> Result<(), BackendError> {
         self.wait_until_used(interface).await?;
+        if memory.may_have_one_of(&self.servers().await?) {
+            self.reprobe_servers().await?;
+        }
         within(RESOLVED, self.timeouts.call, self.find_weaker_servers(bus)).await
     }
 
@@ -597,7 +637,7 @@ fn unreadable(error: zbus::Error) -> BackendError {
     dbus_service_error(RESOLVED, error)
 }
 
-fn refusal(service: &'static str, error: zbus::Error) -> BackendError {
+fn refusal(error: zbus::Error) -> BackendError {
     if let zbus::Error::MethodError(name, ..) = &error {
         match name.as_str() {
             // systemd answers the same in both cases.
@@ -613,5 +653,5 @@ fn refusal(service: &'static str, error: zbus::Error) -> BackendError {
             _ => {}
         }
     }
-    dbus_service_error(service, error)
+    dbus_service_error(RESOLVED, error)
 }

@@ -72,8 +72,14 @@ The binary is written to `target/release/netui`.
 
 ### The helper
 
-netui runs as your own user. `netui-helper` is a small root service that will apply network
-profiles for it, through files for `systemd-networkd`. netui does not call it yet.
+netui runs as your own user. `netui-helper` is a small root service that applies the profiles of
+Wi-Fi networks for it, through files for `systemd-networkd`. netui asks it when you connect, and
+then asks you: a changed profile is undone unless you press `y` within 30 seconds. Profiles last
+until you reboot. netui cannot apply Ethernet profiles yet.
+
+Without the helper, or on a link that networkd does not manage, netui does not connect to a
+network whose profile it cannot apply. DNS-over-TLS alone works without the helper on such a
+link. If netui is killed there before you answer, nothing undoes the change.
 
 D-Bus starts it when needed, and it asks polkit for an administrator before it changes
 anything. It needs `systemd-networkd`, `systemd-resolved` and polkit.

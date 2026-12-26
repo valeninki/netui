@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 use crate::Invalid;
 
 /// What to change for one link. A field that is not set leaves the user's own file in charge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// By default, none is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Profile {
     /// Replaces DHCP for IPv4.
     pub address: Option<StaticAddress>,
@@ -13,8 +14,9 @@ pub struct Profile {
     pub dns_over_tls: DnsOverTlsMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DnsOverTlsMode {
+    #[default]
     Default,
     Off,
     Strict,

@@ -120,7 +120,7 @@ async fn forgets_on_the_interface_that_has_the_profile() {
     .await;
 
     let home = row(&backend, "home", WifiSecurity::WpaPersonal).await;
-    assert_eq!(backend.interface_name(&home).await.unwrap(), "wlan1");
+    assert_eq!(home.objects.interface, "wlan1");
     backend.forget_network(&home).await.unwrap();
 
     assert_eq!(mock.calls(), removed(1, 1));

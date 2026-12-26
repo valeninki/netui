@@ -298,7 +298,7 @@ fn snapshot_of_the_profile_editor_with_dhcp() {
     assert_eq!(
         screen(&mut harness, 90, 14),
         [
-            "┌ Netwo┌ Connection Profile: home ────────────────────────────────────────────────┐──────┐",
+            "┌ Netwo┌ Connection Profile: home on wlan0 ───────────────────────────────────────┐──────┐",
             "│> [Wi-│> Method          : DHCP                                                  │d     │",
             "│      │  IP address/CIDR : DHCP (disabled)                                       │      │",
             "│      │  Gateway         : DHCP (disabled)                                       │      │",

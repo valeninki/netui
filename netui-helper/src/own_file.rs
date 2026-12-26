@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::{
     Profile,
     file::{Base, Dhcp},
-    store::{self, OwnFile, Store},
+    store::{self, OwnFile, PREFIX, Store},
 };
 
 #[derive(Debug, Error)]
@@ -91,6 +91,38 @@ impl Directories {
             path,
             drop_ins,
             base: settings.base(),
+        })
+    }
+
+    /// Whether any of the user's files is for certain Wi-Fi networks only. networkd then knows
+    /// which file a network uses only once the link is connected to it.
+    ///
+    /// Files that cannot be read are left out. netui asks this without being root.
+    pub fn depend_on_network(&self) -> bool {
+        let mut files = BTreeMap::new();
+        for directory in &self.networkd {
+            for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let is_own = !name.as_bytes().starts_with(PREFIX.as_bytes());
+                if is_own && name.as_bytes().ends_with(b".network") {
+                    files.entry(name).or_insert(entry.path());
+                }
+            }
+        }
+
+        files.into_iter().any(|(name, path)| {
+            let drop_ins = self.drop_ins(&name).unwrap_or_default();
+            let mut texts = std::iter::once(path)
+                .chain(drop_ins)
+                .filter_map(|path| read(&path).ok());
+            texts.any(|text| {
+                let mut is_for_networks = false;
+                for_each_setting(&text, |section, key, value| {
+                    is_for_networks |=
+                        section == "Match" && matches!(key, "SSID" | "BSSID") && !value.is_empty();
+                });
+                is_for_networks
+            })
         })
     }
 

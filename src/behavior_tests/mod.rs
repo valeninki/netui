@@ -11,8 +11,10 @@ mod keys;
 mod log_view;
 mod mock_bus;
 mod networkd_backend;
+mod profiles;
 mod render;
 mod selection;
+mod session;
 mod status;
 mod unresponsive;
 mod wpa_supplicant_backend;
@@ -122,6 +124,7 @@ pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
         connected: false,
         objects: NetworkObjects {
             adapter: test_path("adapter", "1"),
+            interface: "wlan0".into(),
             network: test_path("network", ssid),
             profile: None,
         },

@@ -1,13 +1,10 @@
 //! The connection to the system bus, how long to wait for an answer on it, and how to stop
 //! waiting.
 
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{future::Future, io, net::Ipv4Addr, path::PathBuf, time::Duration};
 
-use tokio::sync::watch;
+use netui_helper::own_file::Directories;
+use tokio::{fs, net::UdpSocket, sync::watch};
 use zbus::{Connection, connection::Builder};
 
 use super::{BackendError, call_error};
@@ -27,6 +24,13 @@ pub struct Timeouts {
     pub cancel: Duration,
     /// How long a setting has to last before it counts as being in use.
     pub settle: Duration,
+    /// For networkd and resolved to use a new profile, and for its gateway to answer.
+    pub check: Duration,
+    /// For the user to keep a new profile. Without an answer it is undone.
+    ///
+    /// The helper undoes it as well if netui takes too long. Its limit has to be longer than
+    /// everything between applying and keeping a profile.
+    pub keep: Duration,
 }
 
 impl Default for Timeouts {
@@ -37,33 +41,99 @@ impl Default for Timeouts {
             authorize: Duration::from_secs(120),
             cancel: Duration::from_secs(5),
             settle: Duration::from_secs(1),
+            check: Duration::from_secs(15),
+            keep: Duration::from_secs(30),
         }
     }
 }
 
-/// Where the system bus is, and the limits for using it.
+/// Where networkd looks for `.network` files, in this order. See `systemd.network(5)`.
+const NETWORK_FILES: [&str; 4] = [
+    "/etc/systemd/network",
+    "/run/systemd/network",
+    "/usr/local/lib/systemd/network",
+    "/usr/lib/systemd/network",
+];
+
+/// The port for packets that nobody answers ("discard").
+const DISCARD_PORT: u16 = 9;
+
+/// Where the system bus and the network are, and the limits for using them.
 #[derive(Debug, Clone, Default)]
 pub struct Bus {
-    /// `None` for the real system bus.
-    address: Option<String>,
-    /// `None` for the real links.
-    links: Option<PathBuf>,
+    /// `None` for the real system.
+    replaced: Option<Replaced>,
     pub timeouts: Timeouts,
+}
+
+/// What a test uses in place of the real system.
+#[derive(Debug, Clone)]
+struct Replaced {
+    address: String,
+    /// Holds `net`, `arp`, and `etc` and `run` with the `.network` files.
+    directory: PathBuf,
 }
 
 impl Bus {
     #[cfg(test)]
-    pub(crate) fn at(address: &str, links: PathBuf, timeouts: Timeouts) -> Self {
+    pub(crate) fn at(address: &str, directory: PathBuf, timeouts: Timeouts) -> Self {
         Self {
-            address: Some(address.into()),
-            links: Some(links),
+            replaced: Some(Replaced {
+                address: address.into(),
+                directory,
+            }),
             timeouts,
         }
     }
 
+    fn path(&self, real: &str, replaced: &str) -> PathBuf {
+        match &self.replaced {
+            Some(system) => system.directory.join(replaced),
+            None => real.into(),
+        }
+    }
+
     /// The directory with one entry per network link.
-    pub fn links(&self) -> &Path {
-        self.links.as_deref().unwrap_or(Path::new("/sys/class/net"))
+    pub fn links(&self) -> PathBuf {
+        self.path("/sys/class/net", "net")
+    }
+
+    pub async fn ifindex(&self, interface: &str) -> Result<i32, BackendError> {
+        let failed = |error: &dyn std::fmt::Display| {
+            BackendError::Operation(format!("no interface index for {interface}: {error}"))
+        };
+        fs::read_to_string(self.links().join(interface).join("ifindex"))
+            .await
+            .map_err(|error| failed(&error))?
+            .trim()
+            .parse()
+            .map_err(|error| failed(&error))
+    }
+
+    /// The directories with networkd's files, which netui only reads.
+    pub fn network_files(&self) -> Directories {
+        let networkd = match &self.replaced {
+            Some(system) => vec![system.directory.join("etc"), system.directory.join("run")],
+            None => NETWORK_FILES.map(PathBuf::from).into(),
+        };
+        Directories {
+            netui: networkd[1].clone(),
+            networkd,
+        }
+    }
+
+    /// Whether `host`, which is in the subnet of `interface`, has answered there. To be called
+    /// again until it has. Everyone may read the table that the kernel keeps of this.
+    pub async fn is_reachable(&self, interface: &str, host: Ipv4Addr) -> io::Result<bool> {
+        // The kernel asks for a host only if there is something to send to it.
+        if self.replaced.is_none() {
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+            // Another interface can be in the same subnet.
+            socket.bind_device(Some(interface.as_bytes()))?;
+            socket.send_to(&[0], (host, DISCARD_PORT)).await?;
+        }
+        let table = fs::read_to_string(self.path("/proc/net/arp", "arp")).await?;
+        Ok(has_answered(&table, interface, host))
     }
 
     /// Opens a connection of its own. A call on it fails after `call_timeout`.
@@ -73,8 +143,8 @@ impl Bus {
     /// calls with flags such as `no_autostart` either, so put those in [`within`].
     pub async fn connect(&self, call_timeout: Duration) -> Result<Connection, BackendError> {
         let connect = async {
-            match &self.address {
-                Some(address) => Builder::address(address.as_str())?,
+            match &self.replaced {
+                Some(system) => Builder::address(system.address.as_str())?,
                 None => Builder::system()?,
             }
             .method_timeout(call_timeout)
@@ -86,6 +156,23 @@ impl Bus {
         })
         .await
     }
+}
+
+/// Whether `/proc/net/arp` has the hardware address of `host`. See `proc_net_arp(5)`.
+fn has_answered(table: &str, interface: &str, host: Ipv4Addr) -> bool {
+    /// `ATF_COM` of Linux. Without it, the kernel has asked for the address in vain so far.
+    const COMPLETE: u32 = 0x2;
+
+    table.lines().skip(1).any(|line| {
+        let columns: Vec<_> = line.split_whitespace().collect();
+        let [ip, _, flags, _, _, device] = columns[..] else {
+            return false;
+        };
+        let flags = flags.trim_start_matches("0x");
+        ip.parse() == Ok(host)
+            && device == interface
+            && u32::from_str_radix(flags, 16).is_ok_and(|flags| flags & COMPLETE != 0)
+    })
 }
 
 /// Runs `work`, and drops it if `service` has not answered within `limit`.
@@ -123,8 +210,8 @@ impl Cancel {
         (CancelHandle(sender), Self(receiver))
     }
 
-    #[cfg(test)]
-    pub(crate) fn never() -> Self {
+    /// For work that has to be done even if the user has canceled the rest.
+    pub fn never() -> Self {
         Self::new().1
     }
 
@@ -152,5 +239,52 @@ impl Cancel {
             result = work => result,
             () = self.requested() => Err(BackendError::Canceled),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Timeouts, has_answered};
+
+    #[test]
+    fn a_gateway_has_answered_once_its_hardware_address_is_known() {
+        // As Linux prints it. The second one was asked for in vain.
+        let table = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.0.2.1        0x1         0x2         02:00:00:00:01:00     *        wlan0\n\
+                     192.0.2.2        0x1         0x0         00:00:00:00:00:00     *        wlan0\n\
+                     192.0.2.3        0x1         0x6         02:00:00:00:03:00     *        wlan0\n";
+        let answered = |interface, host: &str| {
+            has_answered(table, interface, host.parse().expect("test address"))
+        };
+
+        assert!(answered("wlan0", "192.0.2.1"));
+        assert!(!answered("wlan0", "192.0.2.2"));
+        assert!(answered("wlan0", "192.0.2.3"));
+        assert!(!answered("wlan0", "192.0.2.4"));
+        assert!(!answered("eth0", "192.0.2.1"));
+        assert!(!has_answered("", "wlan0", [192, 0, 2, 1].into()));
+    }
+
+    #[test]
+    fn a_profile_has_to_be_kept_within_30_seconds() {
+        assert_eq!(Timeouts::default().keep, Duration::from_secs(30));
+    }
+
+    /// Or the helper would undo a profile that the user has just kept.
+    #[test]
+    fn the_helper_waits_longer_than_everything_that_netui_does_with_a_new_profile() {
+        let Timeouts {
+            call,
+            join,
+            check,
+            keep,
+            ..
+        } = Timeouts::default();
+        // The check of DNS-over-TLS can take as long as the question, and `Keep` comes last.
+        let longest = join + check + keep + keep + call;
+
+        assert!(longest <= netui_helper::service::Limits::default().trial);
     }
 }

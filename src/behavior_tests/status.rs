@@ -1,6 +1,7 @@
 //! The status line, the busy flag and the messages behind them.
 
 use crossterm::event::KeyCode;
+use netui_helper::Profile;
 
 use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
@@ -346,8 +347,9 @@ fn a_password_goes_to_the_network_it_was_asked_for() {
     );
 }
 
+/// networkd cannot tell them apart. See `AUDIT.md`, "Matching and precedence".
 #[test]
-fn profiles_of_networks_with_one_name_stay_separate() {
+fn networks_with_one_name_share_the_profile_of_their_adapter() {
     let mut harness = Harness::with_networks(vec![open("Cafe", 60), secured("Cafe", 80)]);
     harness.press(KeyCode::Char('e'));
     harness.press(KeyCode::Down);
@@ -356,5 +358,13 @@ fn profiles_of_networks_with_one_name_stay_separate() {
 
     let dns = |network| harness.app.wifi_config(&network).dns_servers;
     assert_eq!(dns(secured("Cafe", 80)), "192.0.2.53");
-    assert_eq!(dns(open("Cafe", 60)), "");
+    assert_eq!(dns(open("Cafe", 60)), "192.0.2.53");
+
+    let mut elsewhere = secured("Cafe", 80);
+    elsewhere.objects.interface = "wlan1".into();
+    let wanted = harness.app.wanted_profile(&elsewhere).expect("a profile");
+    assert_eq!(wanted.profile, Profile::default());
+    // The user has not asked for that, so netui says it.
+    assert_eq!(wanted.elsewhere.as_deref(), Some("wlan0"));
+    assert_eq!(dns(elsewhere), "");
 }

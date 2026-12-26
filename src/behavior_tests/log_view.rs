@@ -236,7 +236,7 @@ async fn a_passphrase_never_reaches_the_log() {
         .unwrap()
         .expect("a running backend");
     super::list_networks(&mut app, backend.get_networks().await.unwrap());
-    // Strict DNS-over-TLS, so that there is a DNS entry as well.
+    // Strict DNS-over-TLS, so that the profile leaves traces as well.
     for code in [
         KeyCode::Char('e'),
         KeyCode::Up,
@@ -250,12 +250,9 @@ async fn a_passphrase_never_reaches_the_log() {
     join(&mut app, "wrong battery").await;
     assert!(app.status_is_error());
     join(&mut app, "correct horse").await;
-    assert_eq!(app.status_message(), "DoT pending. Connected to home");
-    // The DNS policy is set after the action has ended.
-    while !app.logs().any(|entry| entry.starts_with("[DNS]")) {
-        let event = app.recv_backend_event().await.expect("event");
-        app.apply_backend_event(event);
-    }
+    let not_set = "Error: DoT not set to strict: systemd-resolved is unavailable. \
+                   Connected to home";
+    assert_eq!(app.status_message(), not_set);
 
     assert_eq!(iwd.passphrases().len(), 2);
     for entry in app.logs() {

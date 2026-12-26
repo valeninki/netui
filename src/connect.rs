@@ -1,0 +1,666 @@
+//! Connects to a Wi-Fi network and disconnects from it, together with its profile.
+//!
+//! A profile that has changed is first put into use, then checked, and then the user is asked
+//! to keep it. Whatever else happens, it is undone. Nothing here says that a setting is in use
+//! before networkd and resolved have confirmed it.
+//!
+//! Who can apply a profile depends on the link, see [`Manager`].
+
+use std::{
+    pin::pin,
+    time::{Duration, Instant},
+};
+
+use netui_helper::{DnsOverTlsMode, Link, Profile};
+use tokio::{sync::mpsc, time::sleep};
+
+use crate::{
+    app::{App, BackendEvent, KeepQuestion, WantedProfile},
+    backend::{
+        BackendError, WifiNetwork,
+        bus::{Bus, Cancel},
+        disconnect_network,
+        helper::{NotApplied, Trial},
+        initiate_connection,
+        networkd::LinkReader,
+        profile::{confirm, doubt_about_lookups},
+        require_profile_support,
+        resolved::{ChangedAdapters, EncryptedLinks, ServerMemory, set_dns_over_tls},
+    },
+};
+
+pub fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
+    let wanted = app.wanted_profile(&network);
+    let Some(mut cancel) = app.begin_backend_action() else {
+        return;
+    };
+    let (bus, events) = (app.bus(), app.backend_event_sender());
+    let (changed, encrypted_links) = (app.changed_adapters(), app.encrypted_links());
+    let adapter = network.objects.adapter.clone();
+
+    let task = tokio::spawn(async move {
+        let wanted = match wanted {
+            Ok(wanted) => wanted,
+            Err(error) => return complete(&events, Err(format!("Not connected: {error}"))).await,
+        };
+        let connection = Connection {
+            was_encrypted: encrypted_links.take(&network.objects.interface),
+            encrypted_links,
+            bus,
+            events,
+            changed,
+            network,
+            wanted,
+        };
+        if connection.wanted.is_changed || connection.wanted.profile != Profile::default() {
+            let result = connection.connect_with_profile(password, &mut cancel).await;
+            complete(&connection.events, result).await;
+        } else {
+            connection.connect(password, &mut cancel).await;
+        }
+    });
+    app.replace_adapter_task(adapter, task.abort_handle());
+}
+
+pub fn start_disconnection(app: &mut App, network: WifiNetwork) {
+    let Some(mut cancel) = app.begin_backend_action() else {
+        return;
+    };
+    let (bus, events) = (app.bus(), app.backend_event_sender());
+    let changed = app.changed_adapters();
+    let adapter = network.objects.adapter.clone();
+
+    let task = tokio::spawn(async move {
+        let result = disconnect_network(&bus, &network, &mut cancel).await;
+        let disconnected = result.is_ok();
+        let outcome = format!("Disconnected from {}", network.ssid);
+        // iwd may join another network by itself, and that one should not go without DoT
+        // only because eduroam has to.
+        let must_reset = network.ssid.eq_ignore_ascii_case("eduroam")
+            && changed.contains(&network.objects.adapter);
+        let result = match result {
+            Ok(()) if must_reset => Ok(dns_pending_message(&outcome)),
+            Ok(()) => Ok(outcome.clone()),
+            Err(BackendError::Canceled) => Ok(format!(
+                "Stopped waiting, {} may still disconnect",
+                network.ssid
+            )),
+            Err(error) => Err(error.to_string()),
+        };
+        complete(&events, result).await;
+        if disconnected && must_reset {
+            reset_dns_policy(&bus, &changed, &events, &network, &outcome).await;
+        }
+    });
+    app.replace_adapter_task(adapter, task.abort_handle());
+}
+
+/// Ends the action. Nothing may be on trial any more, because the next one can start now.
+async fn complete(events: &mpsc::Sender<BackendEvent>, result: Result<String, String>) {
+    let _ = events.send(BackendEvent::ActionCompleted(result)).await;
+}
+
+/// The status while the mode is being set. It begins with what is missing, because narrow
+/// footers cut off the rest, and "Connected" alone would hide it.
+fn dns_pending_message(outcome: &str) -> String {
+    format!("DoT pending. {outcome}")
+}
+
+/// Takes back the mode that netui has set for another network, after an action that ended with
+/// `outcome`.
+async fn reset_dns_policy(
+    bus: &Bus,
+    changed: &ChangedAdapters,
+    events: &mpsc::Sender<BackendEvent>,
+    network: &WifiNetwork,
+    outcome: &str,
+) {
+    let mode = DnsOverTlsMode::Default;
+    let result = match set_dns_over_tls(bus, changed, network, mode).await {
+        Ok(()) => Ok(format!(
+            "{outcome}, DoT reset to default on {}",
+            network.objects.interface
+        )),
+        Err(error) => Err(format!("{}. {outcome}", mode_not_set(mode, &error))),
+    };
+    let pending = dns_pending_message(outcome);
+    let _ = events
+        .send(BackendEvent::DnsOverTlsSet { pending, result })
+        .await;
+}
+
+fn mode_not_set(mode: DnsOverTlsMode, error: &BackendError) -> String {
+    if error.is_unconfirmed() {
+        return format!("DoT not confirmed: {error}");
+    }
+    let change = match mode {
+        DnsOverTlsMode::Default => "reset to default",
+        DnsOverTlsMode::Off => "turned off",
+        DnsOverTlsMode::Strict => "set to strict",
+    };
+    format!("DoT not {change}: {error}")
+}
+
+/// What `profile` sets, for messages.
+fn describe(profile: &Profile) -> String {
+    let mut settings = Vec::new();
+    if let Some(address) = profile.address {
+        settings.push(format!(
+            "{}/{} via {}",
+            address.address(),
+            address.prefix(),
+            address.gateway()
+        ));
+    }
+    let servers = profile.dns_servers.as_slice().iter();
+    let servers: Vec<_> = servers.map(ToString::to_string).collect();
+    if !servers.is_empty() {
+        settings.push(format!("DNS {}", servers.join(" and ")));
+    }
+    match profile.dns_over_tls {
+        DnsOverTlsMode::Default => {}
+        DnsOverTlsMode::Off => settings.push("DoT off".into()),
+        DnsOverTlsMode::Strict => settings.push("DoT strict".into()),
+    }
+    if settings.is_empty() {
+        settings.push("the default settings".into());
+    }
+    settings.join(", ")
+}
+
+/// Who applies the profile of a link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Manager {
+    /// networkd, through `netui-helper`, before the network is joined. So the settings are
+    /// there before the first DNS query.
+    Networkd,
+    /// networkd as well, or nobody. Some of the user's files are for certain networks only, so
+    /// this is known once the network is joined.
+    KnownAfterJoining,
+    /// Only resolved, and only the DNS-over-TLS mode.
+    Resolved,
+}
+
+enum Answer {
+    Keep,
+    Undo,
+    TimeOver,
+}
+
+/// Why a profile does not stay.
+enum Undone {
+    ByUser,
+    NobodyAnswered,
+    NotInUse(BackendError),
+}
+
+/// One attempt to connect. The results are what [`BackendEvent::ActionCompleted`] says.
+struct Connection {
+    bus: Bus,
+    events: mpsc::Sender<BackendEvent>,
+    changed: ChangedAdapters,
+    encrypted_links: EncryptedLinks,
+    /// What `encrypted_links` said about the link before.
+    was_encrypted: bool,
+    network: WifiNetwork,
+    wanted: WantedProfile,
+}
+
+impl Connection {
+    fn interface(&self) -> &str {
+        &self.network.objects.interface
+    }
+
+    fn connected(&self) -> String {
+        format!("Connected to {}", self.network.ssid)
+    }
+
+    fn canceled(&self) -> String {
+        format!("Connection to {} canceled", self.network.ssid)
+    }
+
+    async fn send(&self, event: BackendEvent) {
+        let _ = self.events.send(event).await;
+    }
+
+    async fn progress(&self, text: impl Into<String>) {
+        self.send(BackendEvent::ActionProgress(text.into())).await;
+    }
+
+    async fn join(&self, password: String, cancel: &mut Cancel) -> Result<(), BackendError> {
+        initiate_connection(&self.bus, &self.network, password, cancel).await
+    }
+
+    /// Without a profile. Also ends the action.
+    async fn connect(&self, password: String, cancel: &mut Cancel) {
+        let result = self.join(password, cancel).await;
+        let is_connected = result.is_ok();
+        let mut outcome = self.connected();
+        if let Some(other) = &self.wanted.elsewhere {
+            outcome.push_str(&format!(" without the profile that is only for {other}"));
+        }
+        // Or the mode of another network would go on applying to this one.
+        let must_reset = self.changed.contains(&self.network.objects.adapter);
+        let result = match result {
+            Ok(()) if must_reset => Ok(dns_pending_message(&outcome)),
+            Ok(()) => Ok(outcome.clone()),
+            Err(BackendError::Canceled) => Ok(self.canceled()),
+            Err(error) => Err(error.to_string()),
+        };
+        complete(&self.events, result).await;
+        if is_connected && must_reset {
+            let Self { bus, changed, .. } = self;
+            reset_dns_policy(bus, changed, &self.events, &self.network, &outcome).await;
+        }
+    }
+
+    async fn connect_with_profile(
+        &self,
+        password: String,
+        cancel: &mut Cancel,
+    ) -> Result<String, String> {
+        let mut trial = None;
+        // Only for a profile that the user has not asked for.
+        let mut not_applied = None;
+        let manager = match cancel.before(self.prepare()).await {
+            Ok(manager) => Some(manager),
+            Err(BackendError::Canceled) => return Ok(self.canceled()),
+            Err(error) if self.wanted.is_chosen => return Err(format!("Not connected: {error}")),
+            Err(error) => {
+                not_applied = Some(cannot_apply(error));
+                None
+            }
+        };
+        if manager == Some(Manager::Networkd) && self.wanted.is_changed {
+            match self.apply(cancel).await {
+                Ok(started) => trial = Some(started),
+                Err(failure) if self.must_not_connect_after(&failure) => {
+                    return self.not_applied("Not connected", failure);
+                }
+                Err(failure) => not_applied = Some(failure),
+            }
+        }
+
+        let is_strict = self.wanted.profile.dns_over_tls == DnsOverTlsMode::Strict;
+        let mut memory = if is_strict {
+            ServerMemory::read(&self.bus, self.interface(), self.was_encrypted).await
+        } else {
+            ServerMemory::Empty
+        };
+        self.progress(format!("Connecting to {}...", self.network.ssid))
+            .await;
+        let joined = memory.watch_during(self.join(password, cancel)).await;
+        if let Err(error) = joined {
+            let undone = match trial {
+                Some(trial) => trial.revert().await,
+                None => Ok(()),
+            };
+            return match (error, undone) {
+                (BackendError::Canceled, Ok(())) => Ok(self.canceled()),
+                (error, Ok(())) => Err(error.to_string()),
+                (error, Err(undo_error)) => Err(format!(
+                    "{}. Not connected: {error}",
+                    undo_failed(&undo_error)
+                )),
+            };
+        }
+        if let Some(failure) = not_applied {
+            return self.not_applied(&self.connected(), failure);
+        }
+
+        let is_managed = match manager {
+            Some(Manager::Networkd) => true,
+            Some(Manager::Resolved) | None => false,
+            Some(Manager::KnownAfterJoining) => match self.is_managed_now().await {
+                Ok(is_managed) => is_managed,
+                Err(error) if self.wanted.is_chosen => {
+                    return self.leave_again(cannot_apply(error)).await;
+                }
+                Err(error) => return self.not_applied(&self.connected(), cannot_apply(error)),
+            },
+        };
+        if !is_managed {
+            if self.sets_ip() {
+                return self.leave_again(cannot_apply(self.unmanaged())).await;
+            }
+            return self.use_resolved(cancel).await;
+        }
+        if manager == Some(Manager::KnownAfterJoining) && self.wanted.is_changed {
+            match self.apply(cancel).await {
+                Ok(started) => trial = Some(started),
+                Err(failure) if self.must_not_connect_after(&failure) => {
+                    return self.leave_again(failure).await;
+                }
+                Err(failure) => return self.not_applied(&self.connected(), failure),
+            }
+            // The helper has made resolved start over, because the link was already up.
+            memory = ServerMemory::Empty;
+        }
+        self.use_networkd(trial, &memory, cancel).await
+    }
+
+    /// Finds out who can apply the profile. Fails if that is nobody, before anything has
+    /// changed and before anyone is asked for a password.
+    async fn prepare(&self) -> Result<Manager, BackendError> {
+        require_profile_support(&self.bus, self.sets_ip()).await?;
+
+        let networkd = LinkReader::open(&self.bus, self.interface()).await?;
+        let is_managed = match networkd.read().await {
+            Ok(setup) => {
+                let files = self.bus.network_files();
+                let search = tokio::task::spawn_blocking(move || files.depend_on_network());
+                // Joining first is right in any case, only not as early.
+                if search.await.unwrap_or(true) {
+                    return Ok(Manager::KnownAfterJoining);
+                }
+                setup.file.is_some()
+            }
+            // It is not running.
+            Err(error) if error.is_service_unavailable() => false,
+            Err(error) => return Err(error),
+        };
+        if is_managed {
+            Ok(Manager::Networkd)
+        } else if self.sets_ip() {
+            Err(self.unmanaged())
+        } else {
+            Ok(Manager::Resolved)
+        }
+    }
+
+    /// Whether the profile has more than the DNS-over-TLS mode.
+    fn sets_ip(&self) -> bool {
+        let profile = &self.wanted.profile;
+        profile.address.is_some() || !profile.dns_servers.as_slice().is_empty()
+    }
+
+    fn unmanaged(&self) -> BackendError {
+        BackendError::Unmanaged {
+            interface: self.interface().into(),
+        }
+    }
+
+    async fn is_managed_now(&self) -> Result<bool, BackendError> {
+        let networkd = LinkReader::open(&self.bus, self.interface()).await?;
+        let patience = self.bus.timeouts.call;
+        networkd.is_managed_on(&self.network.ssid, patience).await
+    }
+
+    fn link(&self) -> Result<Link, BackendError> {
+        Ok(self.wanted.target.link()?)
+    }
+
+    async fn apply(&self, cancel: &mut Cancel) -> Result<Trial, NotApplied> {
+        self.progress(format!("Applying the profile of {}...", self.network.ssid))
+            .await;
+        let link = self.link().map_err(cannot_apply)?;
+        let profile = &self.wanted.profile;
+        Trial::start(&self.bus, &link, profile, &self.events, cancel).await
+    }
+
+    /// Without the settings that the user asked for, a connection could do harm. For example,
+    /// it would send DNS queries without encryption.
+    fn must_not_connect_after(&self, failure: &NotApplied) -> bool {
+        self.wanted.is_chosen
+            || matches!(failure.reason, BackendError::Canceled)
+            // Then it is not known what the connection would use.
+            || failure.undone.is_err()
+    }
+
+    /// `state` says whether netui is connected.
+    fn not_applied(&self, state: &str, failure: NotApplied) -> Result<String, String> {
+        let NotApplied { reason, undone } = failure;
+        match (reason, undone) {
+            (BackendError::Canceled, Ok(())) => Ok(self.canceled()),
+            (reason, Ok(())) => Err(format!("Profile not applied: {reason}. {state}")),
+            (reason, Err(error)) => {
+                let undo_failed = undo_failed(&error);
+                Err(format!(
+                    "Profile not applied: {reason}. {undo_failed}. {state}"
+                ))
+            }
+        }
+    }
+
+    /// Disconnects, because the profile could only be tried after joining, and that failed.
+    async fn leave_again(&self, failure: NotApplied) -> Result<String, String> {
+        let left = disconnect_network(&self.bus, &self.network, &mut Cancel::never()).await;
+        match left {
+            Ok(()) => self.not_applied("Disconnected again", failure),
+            Err(error) => {
+                let state = format!("Still connected without it: {error}");
+                let reason = failure.reason.to_string();
+                Err(match failure.undone {
+                    Ok(()) => format!("Profile not applied: {reason}. {state}"),
+                    Err(error) => format!("{}. {state}", undo_failed(&error)),
+                })
+            }
+        }
+    }
+
+    /// On a link that networkd manages, after joining. Without `trial`, the profile is one that
+    /// was kept before.
+    async fn use_networkd(
+        &self,
+        trial: Option<Trial>,
+        memory: &ServerMemory,
+        cancel: &mut Cancel,
+    ) -> Result<String, String> {
+        let connected = self.connected();
+        self.progress(format!("Checking the profile. {connected}"))
+            .await;
+        let check = async {
+            let link = self.link()?;
+            let profile = &self.wanted.profile;
+            confirm(&self.bus, &link, profile, memory, &self.encrypted_links).await
+        };
+        let checked = cancel.before(check).await;
+
+        let Some(trial) = trial else {
+            return match checked {
+                Ok(doubts) => self.in_use(&doubts, "in use"),
+                Err(BackendError::Canceled) => {
+                    Err(format!("Stopped checking the profile. {connected}"))
+                }
+                Err(error) => {
+                    // So that it is applied again next time.
+                    self.remember(None).await;
+                    Err(format!("Profile not in use: {error}. {connected}"))
+                }
+            };
+        };
+        let answer = match &checked {
+            Ok(doubts) => self.ask(doubts.clone(), cancel).await,
+            Err(_) => Answer::Undo,
+        };
+        let reason = match (checked, answer) {
+            (Ok(doubts), Answer::Keep) => return self.keep(trial, &doubts).await,
+            (Ok(_), Answer::Undo) | (Err(BackendError::Canceled), _) => Undone::ByUser,
+            (Ok(_), Answer::TimeOver) => Undone::NobodyAnswered,
+            (Err(error), _) => Undone::NotInUse(error),
+        };
+        self.undone(trial.revert().await, reason)
+    }
+
+    async fn keep(&self, trial: Trial, doubts: &[String]) -> Result<String, String> {
+        let connected = self.connected();
+        match trial.keep().await {
+            Ok(()) => {
+                self.remember(Some(self.wanted.profile.clone())).await;
+                self.in_use(doubts, "kept")
+            }
+            Err(error) if error.is_unconfirmed() => {
+                self.remember(None).await;
+                Err(format!(
+                    "Not confirmed that the profile was kept: {error}. {connected}"
+                ))
+            }
+            // The helper undoes it.
+            Err(error) => Err(format!("Profile not kept: {error}. {connected}")),
+        }
+    }
+
+    /// The status for a profile that was confirmed.
+    fn in_use(&self, doubts: &[String], state: &str) -> Result<String, String> {
+        let connected = self.connected();
+        if doubts.is_empty() {
+            let settings = describe(&self.wanted.profile);
+            let interface = self.interface();
+            Ok(format!("{connected}, {settings} {state} on {interface}"))
+        } else {
+            Err(format!(
+                "{}. {connected}, profile {state}",
+                doubts.join(". ")
+            ))
+        }
+    }
+
+    /// The status after going back to the settings before. `result` is how that went.
+    fn undone(&self, result: Result<(), BackendError>, reason: Undone) -> Result<String, String> {
+        let connected = self.connected();
+        if let Err(error) = result {
+            return Err(format!("{}. {connected}", undo_failed(&error)));
+        }
+        match reason {
+            Undone::ByUser => Ok(format!("Profile undone. {connected}")),
+            Undone::NobodyAnswered => Err(format!(
+                "Profile undone, nobody kept it within {} s. {connected}",
+                self.bus.timeouts.keep.as_secs()
+            )),
+            Undone::NotInUse(error) => Err(format!("Profile undone: {error}. {connected}")),
+        }
+    }
+
+    /// Asks the user to keep the profile.
+    async fn ask(&self, doubts: Vec<String>, cancel: &mut Cancel) -> Answer {
+        let limit: Duration = self.bus.timeouts.keep;
+        let (answer, mut answers) = mpsc::channel(1);
+        let question = KeepQuestion {
+            ssid: self.network.ssid.clone(),
+            interface: self.interface().into(),
+            settings: describe(&self.wanted.profile),
+            doubts,
+            until: Instant::now() + limit,
+        };
+        self.send(BackendEvent::KeepProfile { question, answer })
+            .await;
+        tokio::select! {
+            biased;
+            // Nothing comes if the question is closed without an answer.
+            answer = answers.recv() => match answer {
+                Some(true) => Answer::Keep,
+                Some(false) | None => Answer::Undo,
+            },
+            () = cancel.requested() => Answer::Undo,
+            () = sleep(limit) => Answer::TimeOver,
+        }
+    }
+
+    async fn remember(&self, profile: Option<Profile>) {
+        let target = self.wanted.target.clone();
+        self.send(BackendEvent::ProfileKept { target, profile })
+            .await;
+    }
+
+    /// On a link that networkd does not manage, after joining. resolved takes the mode, but
+    /// does not undo it by itself, so that is up to netui.
+    async fn use_resolved(&self, cancel: &mut Cancel) -> Result<String, String> {
+        let connected = self.connected();
+        let Self {
+            bus,
+            changed,
+            network,
+            wanted,
+            ..
+        } = self;
+        let mode = wanted.profile.dns_over_tls;
+        self.progress(dns_pending_message(&connected)).await;
+
+        let mut setting = pin!(set_dns_over_tls(bus, changed, network, mode));
+        let mut is_canceled = false;
+        let set = tokio::select! {
+            biased;
+            set = &mut setting => set,
+            () = cancel.requested() => {
+                if !wanted.is_changed {
+                    return Err(format!(
+                        "DoT not confirmed: canceled while it was being set. {connected}"
+                    ));
+                }
+                // The call cannot be taken back, and a password would still make it count. So
+                // it has to end before the mode can be undone.
+                is_canceled = true;
+                self.progress(format!("Canceling. Close any question for a password. {connected}"))
+                    .await;
+                setting.await
+            }
+        };
+        let mut doubts = match set {
+            Ok(()) => Vec::new(),
+            // It has accepted the mode.
+            Err(BackendError::UnconfirmedDnsOverTls(reason)) => {
+                vec![format!("DoT not confirmed: {reason}")]
+            }
+            Err(error) => {
+                let failure = mode_not_set(mode, &error);
+                let may_be_set = error.is_unconfirmed()
+                    || matches!(error, BackendError::OtherDnsOverTlsMode { .. });
+                if wanted.is_changed && may_be_set {
+                    let undone = self.take_back_mode().await;
+                    if error.is_unconfirmed() {
+                        // An answer to polkit that comes later still counts, so the next
+                        // connection resets the mode as well.
+                        changed.insert(&network.objects.adapter);
+                    }
+                    if let Err(error) = undone {
+                        return Err(format!("{failure}. {}. {connected}", undo_failed(&error)));
+                    }
+                }
+                return Err(format!("{failure}. {connected}"));
+            }
+        };
+        if is_canceled {
+            return self.undone(self.take_back_mode().await, Undone::ByUser);
+        }
+        if mode == DnsOverTlsMode::Off {
+            let doubt = doubt_about_lookups(bus, self.interface(), &wanted.profile);
+            doubts.extend(doubt.await);
+        }
+        if !wanted.is_changed {
+            return self.in_use(&doubts, "in use");
+        }
+
+        let reason = match self.ask(doubts.clone(), cancel).await {
+            Answer::Keep => {
+                self.remember(Some(wanted.profile.clone())).await;
+                return self.in_use(&doubts, "kept");
+            }
+            Answer::Undo => Undone::ByUser,
+            Answer::TimeOver => Undone::NobodyAnswered,
+        };
+        self.undone(self.take_back_mode().await, reason)
+    }
+
+    /// Back to the mode that was kept, on a link that networkd does not manage.
+    async fn take_back_mode(&self) -> Result<(), BackendError> {
+        let kept = self.wanted.kept.as_ref();
+        let mode = kept.map_or(DnsOverTlsMode::Default, |kept| kept.dns_over_tls);
+        set_dns_over_tls(&self.bus, &self.changed, &self.network, mode).await
+    }
+}
+
+/// Nothing was changed yet.
+fn cannot_apply(reason: BackendError) -> NotApplied {
+    NotApplied {
+        reason,
+        undone: Ok(()),
+    }
+}
+
+fn undo_failed(error: &BackendError) -> String {
+    match error {
+        // It says itself what is left of the profile.
+        BackendError::Helper(message) => format!("Problem with undoing the profile: {message}"),
+        error => format!("Not confirmed that the profile was undone: {error}"),
+    }
+}

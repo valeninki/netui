@@ -1,0 +1,1032 @@
+//! Applying a profile, checking it, and keeping or undoing it. Everything runs on a private
+//! bus. What netui says must match what the mocks use, see [`Session::until_action_ends`].
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use netui_helper::{Profile, own_file::Directories, service};
+
+use super::{
+    mock_bus::{
+        PrivateBus,
+        dns::{OWN_FILE, Polkit, Setup},
+        helper::{Reply, Script},
+        iwd::{Radio, network_path},
+    },
+    session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, TIMEOUTS, soon},
+};
+use crate::{
+    app::{BackendEvent, InputMode},
+    backend::{BackendError, DnsOverTlsMode, bus::Cancel, helper::Trial},
+    handle_terminal_event,
+};
+
+const APPLY: &str = "Apply home, connected to nothing";
+const KEPT: &str =
+    "Connected to home, 192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict kept on wlan3";
+const DEAD_GATEWAY: &str = "192.0.2.254";
+
+const ADDRESS: Settings = Settings {
+    address: EVERYTHING.address,
+    ..DEFAULTS
+};
+
+/// The other settings are those of [`EVERYTHING`].
+const WITH_DEAD_GATEWAY: Settings = Settings {
+    address: Some(("192.0.2.10/24", DEAD_GATEWAY)),
+    ..EVERYTHING
+};
+
+async fn with_everything(script: impl Into<Option<Script>>) -> Session {
+    Session::with_home(Setup::default(), script, EVERYTHING).await
+}
+
+fn has_joined_home(session: &Session) -> bool {
+    let connect = format!("Connect {}", network_path(3, "home", "psk"));
+    session.iwd.calls().contains(&connect)
+}
+
+// ---------------------------------------------------------------------------
+// Keeping
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_profile_is_in_use_before_joining_and_stays_after_a_y() {
+    let mut session = with_everything(Script::default()).await;
+
+    let question = session.connect_until_asked("home").await;
+
+    // Already then, so that the first DNS query is encrypted.
+    assert_eq!(session.helper().calls(), [APPLY]);
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+    assert!(session.helper().has_trial());
+    assert_eq!(
+        question.settings,
+        "192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict"
+    );
+    assert_eq!(question.interface, "wlan3");
+    assert!(question.doubts.is_empty());
+
+    session.press(KeyCode::Char('y'));
+    // Not yet: the helper has not answered.
+    assert_eq!(session.status(), ("Keeping the profile...", false));
+    session.until_action_ends().await;
+
+    assert_eq!(session.status(), (KEPT, false));
+    assert_eq!(session.last_log(), KEPT);
+    assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+}
+
+#[tokio::test]
+async fn a_kept_profile_is_neither_applied_nor_asked_about_again() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+
+    session.connect("home").await;
+
+    assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+    let in_use = KEPT.replace("kept", "in use");
+    assert_eq!(session.status(), (in_use.as_str(), false));
+
+    // Saving the same again changes nothing.
+    session.save("home", EVERYTHING);
+    session.connect("home").await;
+    assert_eq!(session.helper().calls().len(), 2);
+}
+
+#[tokio::test]
+async fn every_change_is_asked_about_also_going_back_to_the_defaults() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+
+    for settings in [ADDRESS, DEFAULTS] {
+        session.disconnect("home").await;
+        session.save("home", settings);
+        session.connect_and_keep("home").await;
+        assert_eq!(session.profile_of("home"), Some(settings.profile()));
+        assert!(!session.app.status_is_error());
+    }
+    let defaults = "Connected to home, the default settings kept on wlan3";
+    assert_eq!(session.status(), (defaults, false));
+
+    // Now there is nothing left to do.
+    session.disconnect("home").await;
+    let calls = session.helper().calls().len();
+    session.connect("home").await;
+    assert_eq!(session.status(), ("Connected to home", false));
+    assert_eq!(session.helper().calls().len(), calls);
+}
+
+/// Networks have to share a link without sharing a profile.
+#[tokio::test]
+async fn a_profile_is_only_for_its_own_network() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+
+    session.connect("cafe").await;
+
+    assert_eq!(session.status(), ("Connected to cafe", false));
+    assert_eq!(session.profile_of("cafe"), None);
+}
+
+/// Scanning makes netui busy, which blocks other keys.
+#[tokio::test]
+async fn the_question_can_be_answered_during_a_scan() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    session
+        .app
+        .apply_backend_event(BackendEvent::WifiScanStateChanged(true));
+
+    session.press(KeyCode::Char('y'));
+    session.until_action_ends().await;
+
+    assert_eq!(session.status(), (KEPT, false));
+}
+
+#[tokio::test]
+async fn the_question_replaces_an_open_log() {
+    let mut session = with_everything(Script::default()).await;
+    session.start_connection("home");
+    session.press(KeyCode::Char('l'));
+
+    session.until_asked().await;
+}
+
+// ---------------------------------------------------------------------------
+// Undoing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn without_a_y_in_time_the_profile_is_undone() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    let asked = Instant::now();
+
+    // Enter starts a connection, so a held key must not answer the question.
+    for key in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('q')] {
+        session.press(key);
+    }
+    assert!(matches!(session.app.input_mode(), InputMode::Keep { .. }));
+    session.until_action_ends().await;
+
+    assert!(asked.elapsed() > TIMEOUTS.keep - Duration::from_millis(100));
+    assert_eq!(session.profile_of("home"), None);
+    assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+    let shown = "Error: Profile undone, nobody kept it within 1 s. Connected to home";
+    assert_eq!(session.status(), (shown, true));
+    // An answer that comes too late does nothing.
+    session.press(KeyCode::Char('y'));
+    assert_eq!(session.status(), (shown, true));
+}
+
+/// The key is pressed before netui hears that the time is over.
+#[tokio::test]
+async fn a_y_that_comes_too_late_is_not_reported_as_kept() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    // The screen does not hear about it meanwhile.
+    soon("the profile is undone", || !session.helper().has_trial()).await;
+
+    session.press(KeyCode::Char('y'));
+    assert_eq!(session.status(), ("Keeping the profile...", false));
+    session.until_action_ends().await;
+
+    assert!(session.app.status_message().contains("Profile undone"));
+    assert!(session.app.status_is_error());
+}
+
+#[tokio::test]
+async fn n_and_escape_undo_the_profile_at_once() {
+    for key in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
+        let mut session = with_everything(Script::default()).await;
+        session.connect_until_asked("home").await;
+
+        session.press(key);
+        session.until_action_ends().await;
+
+        assert_eq!(session.profile_of("home"), None);
+        assert_eq!(
+            session.status(),
+            ("Profile undone. Connected to home", false)
+        );
+        assert!(!session.app.should_quit());
+
+        // It was not kept, so it is asked about again.
+        session.connect("cafe").await;
+        session.connect_and_keep("home").await;
+    }
+}
+
+#[tokio::test]
+async fn undoing_a_change_brings_back_the_profile_that_was_kept() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session.save("home", ADDRESS);
+
+    session.connect_until_asked("home").await;
+    assert_eq!(session.profile_of("home"), Some(ADDRESS.profile()));
+    session.press(KeyCode::Char('n'));
+    session.until_action_ends().await;
+
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+    // netui knows that this one is in use.
+    session.disconnect("home").await;
+    session.save("home", EVERYTHING);
+    session.connect("home").await;
+    assert!(!session.app.status_is_error());
+}
+
+#[tokio::test]
+async fn a_problem_with_undoing_is_an_error() {
+    const LEFT: &str = "The previous settings of wlan3 are back, but DNS queries may stay \
+                        unencrypted: polkit";
+    let cases = [
+        (
+            Reply::Fails(LEFT),
+            format!("Problem with undoing the profile: {LEFT}"),
+        ),
+        (
+            Reply::Stopping,
+            "Not confirmed that the profile was undone: netui-helper is stopping".into(),
+        ),
+        (
+            Reply::Crashes,
+            "Not confirmed that the profile was undone: netui-helper ended without an answer"
+                .into(),
+        ),
+        (
+            Reply::WorksSilently,
+            "Not confirmed that the profile was undone: timed out: netui-helper did not answer"
+                .into(),
+        ),
+    ];
+
+    for (revert, problem) in cases {
+        let mut session = with_everything(Script {
+            revert,
+            ..Script::default()
+        })
+        .await;
+        session.connect_until_asked("home").await;
+        session.press(KeyCode::Char('n'));
+        session.until_action_ends().await;
+
+        let shown = format!("Error: {problem}. Connected to home");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        // Because netui has left the bus.
+        assert_eq!(session.profile_of("home"), None);
+    }
+}
+
+#[tokio::test]
+async fn the_profile_is_undone_if_netui_vanishes() {
+    // Its task ends, and with it the connection, as when the process ends.
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    let adapter = session.network("home").objects.adapter;
+    let nothing = tokio::spawn(async {}).abort_handle();
+    session.app.replace_adapter_task(adapter, nothing);
+    soon("the helper undoes it", || !session.helper().has_trial()).await;
+    assert_eq!(session.profile_of("home"), None);
+    // Nobody has said so.
+    assert_eq!(session.helper().calls(), [APPLY]);
+
+    // Quitting while the question is open.
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    let control_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    handle_terminal_event(&mut session.app, Event::Key(control_c));
+    assert!(session.app.should_quit());
+    session.app = crate::app::App::new(session.app.bus());
+    soon("the helper undoes it", || !session.helper().has_trial()).await;
+    assert_eq!(session.profile_of("home"), None);
+}
+
+#[tokio::test]
+async fn a_failed_or_canceled_connection_undoes_the_profile() {
+    let mut session = with_everything(Script::default()).await;
+    session.iwd.lose(&network_path(3, "home", "psk"));
+    session.connect("home").await;
+    assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+    assert_eq!(session.profile_of("home"), None);
+    assert!(session.app.status_is_error());
+    assert!(!session.app.status_message().contains("Connected"));
+
+    let mut session = with_everything(Script::default()).await;
+    session.iwd.set_radio(Radio {
+        joining: Duration::from_secs(60),
+        ..Radio::default()
+    });
+    session.start_connection("home");
+    let connect = format!("Connect {}", network_path(3, "home", "psk"));
+    session.iwd.received(&connect).await;
+    session.press(KeyCode::Esc);
+    session.until_action_ends().await;
+    assert_eq!(session.status(), ("Connection to home canceled", false));
+    assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+    assert_eq!(session.profile_of("home"), None);
+}
+
+#[tokio::test]
+async fn canceling_the_check_undoes_the_profile() {
+    let mut session = Session::with_home(
+        Setup {
+            address_state: "configuring",
+            ..Setup::default()
+        },
+        Script::default(),
+        EVERYTHING,
+    )
+    .await;
+    session.start_connection("home");
+    session
+        .apply_until(|event| {
+            matches!(event, BackendEvent::ActionProgress(text) if text.starts_with("Checking"))
+        })
+        .await;
+    // Neither in use nor kept, and nothing says so.
+    let checking = "Checking the profile. Connected to home";
+    assert_eq!(session.status(), (checking, false));
+
+    session.press(KeyCode::Esc);
+    session.until_action_ends().await;
+
+    assert_eq!(
+        session.status(),
+        ("Profile undone. Connected to home", false)
+    );
+    assert_eq!(session.profile_of("home"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Not applied
+// ---------------------------------------------------------------------------
+
+/// A network with Strict would otherwise run without it.
+#[tokio::test]
+async fn netui_does_not_connect_without_the_profile_of_the_user() {
+    let polkit = |polkit| {
+        Some(Script {
+            polkit,
+            ..Script::default()
+        })
+    };
+    let apply = |apply| {
+        Some(Script {
+            apply,
+            ..Script::default()
+        })
+    };
+    let cases = [
+        (None, "netui-helper is not installed"),
+        (
+            polkit(Polkit::Denies),
+            "Not authorized: polkit does not allow it",
+        ),
+        (
+            polkit(Polkit::HasNoAgent),
+            "authorization needed, but no polkit agent is running",
+        ),
+        (
+            polkit(Polkit::Waits),
+            "timed out: netui-helper did not answer",
+        ),
+        (
+            apply(Reply::Fails(
+                "Another change has not been kept or undone yet",
+            )),
+            "Another change has not been kept or undone yet",
+        ),
+        // It was applied, but netui cannot know.
+        (
+            apply(Reply::WorksSilently),
+            "timed out: netui-helper did not answer",
+        ),
+    ];
+
+    for (script, reason) in cases {
+        let is_installed = script.is_some();
+        let mut session = with_everything(script).await;
+
+        session.connect("home").await;
+
+        let shown = format!("Error: Profile not applied: {reason}. Not connected");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.last_log(), shown);
+        assert!(!has_joined_home(&session), "{reason}");
+        assert!(!session.is_connected());
+        assert_eq!(session.profile_of("home"), None);
+        // Nobody can allow it later either.
+        assert!(!is_installed || !session.helper().is_asking());
+        for entry in session.app.logs() {
+            assert!(!entry.contains("Connected"), "{entry}");
+        }
+        let footer = session.footer(80);
+        assert!(footer.contains("Profile not applied"), "{footer}");
+    }
+}
+
+/// The next helper undoes it, but netui cannot see that.
+#[tokio::test]
+async fn a_helper_that_crashes_leaves_netui_in_doubt() {
+    let mut session = with_everything(Script {
+        apply: Reply::Crashes,
+        ..Script::default()
+    })
+    .await;
+
+    session.connect("home").await;
+
+    let shown = "Error: Profile not applied: netui-helper ended without an answer. Problem with \
+                 undoing the profile: There is no change of yours to keep or undo. Not connected";
+    assert_eq!(session.status(), (shown, true));
+    assert!(!has_joined_home(&session));
+}
+
+#[tokio::test]
+async fn escape_takes_back_the_question_for_a_password() {
+    let mut session = with_everything(Script {
+        polkit: Polkit::Waits,
+        ..Script::default()
+    })
+    .await;
+    session.start_connection("home");
+    soon("polkit asks", || session.helper().is_asking()).await;
+
+    session.press(KeyCode::Esc);
+    session.until_action_ends().await;
+
+    assert!(!session.helper().is_asking());
+    assert_eq!(session.status(), ("Connection to home canceled", false));
+    assert!(!has_joined_home(&session));
+}
+
+/// The user has not asked for this profile, so it is no reason to stay offline.
+#[tokio::test]
+async fn eduroam_works_without_the_helper_but_netui_says_what_is_missing() {
+    let mut session = Session::start(Setup::default(), None).await;
+    session.connect("eduroam").await;
+    assert!(session.is_connected());
+    let shown = "Error: Profile not applied: netui-helper is not installed. Connected to eduroam";
+    assert_eq!(session.status(), (shown, true));
+
+    let mut session = Session::start(Setup::default(), Script::default()).await;
+    let question = session.connect_and_keep("eduroam").await;
+    assert_eq!(question.settings, "DoT off");
+    assert_eq!(session.dns.mode_in_use(), "no");
+}
+
+#[tokio::test]
+async fn eduroam_works_even_if_networkd_hangs() {
+    let setup = Setup {
+        networkd_runs: false,
+        ..Setup::default()
+    };
+    let mut session = Session::start(setup, Script::default()).await;
+    let _networkd = session
+        .private
+        .serve_silence("org.freedesktop.network1")
+        .await;
+
+    session.connect("eduroam").await;
+    assert!(session.is_connected());
+    let shown = "Error: Profile not applied: timed out: systemd-networkd did not answer. \
+                 Connected to eduroam";
+    assert_eq!(session.status(), (shown, true));
+
+    // What the user has asked for is something else.
+    session.save("home", STRICT);
+    session.connect("home").await;
+    let shown = "Error: Not connected: timed out: systemd-networkd did not answer";
+    assert_eq!(session.status(), (shown, true));
+    assert!(!has_joined_home(&session));
+}
+
+/// Other networks do not need it.
+#[tokio::test]
+async fn without_a_profile_netui_works_without_the_helper() {
+    let mut session = Session::start(Setup::default(), None).await;
+
+    session.connect("home").await;
+    assert_eq!(session.status(), ("Connected to home", false));
+    session.save("home", DEFAULTS);
+    session.disconnect("home").await;
+    session.connect("home").await;
+
+    assert_eq!(session.status(), ("Connected to home", false));
+}
+
+// ---------------------------------------------------------------------------
+// A helper that is stopping
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_next_helper_is_asked_if_one_is_stopping() {
+    let mut session = with_everything(Script {
+        stopping: 2,
+        ..Script::default()
+    })
+    .await;
+
+    session.connect_and_keep("home").await;
+
+    assert_eq!(session.helper().calls(), [APPLY, APPLY, APPLY, "Keep"]);
+    assert_eq!(session.status(), (KEPT, false));
+    let retries: Vec<_> = session
+        .app
+        .logs()
+        .filter(|entry| entry.contains("trying again"))
+        .collect();
+    assert_eq!(
+        retries,
+        [
+            "[Profile] netui-helper was stopping, trying again (2 of 3)",
+            "[Profile] netui-helper was stopping, trying again (3 of 3)",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn netui_gives_up_if_every_helper_is_stopping() {
+    let mut session = with_everything(Script {
+        stopping: usize::MAX,
+        ..Script::default()
+    })
+    .await;
+
+    session.connect("home").await;
+
+    assert_eq!(session.helper().calls(), [APPLY; 3]);
+    let shown = "Error: Profile not applied: netui-helper is stopping. Not connected";
+    assert_eq!(session.status(), (shown, true));
+    assert!(!has_joined_home(&session));
+}
+
+/// The text is for people. Only the name of the error counts.
+#[tokio::test]
+async fn an_error_with_the_same_text_is_not_tried_again() {
+    let mut session = with_everything(Script {
+        apply: Reply::Fails("The helper is stopping. Try again"),
+        ..Script::default()
+    })
+    .await;
+
+    session.connect("home").await;
+
+    assert_eq!(session.helper().calls(), [APPLY]);
+}
+
+// ---------------------------------------------------------------------------
+// Not kept
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn only_a_confirmed_answer_counts_as_kept() {
+    let cases = [
+        (
+            Reply::Fails("No space left"),
+            "Profile not kept: No space left",
+        ),
+        (
+            Reply::Stopping,
+            "Profile not kept: netui-helper is stopping",
+        ),
+        (
+            Reply::Crashes,
+            "Not confirmed that the profile was kept: netui-helper ended without an answer",
+        ),
+        (
+            Reply::WorksSilently,
+            "Not confirmed that the profile was kept: timed out: netui-helper did not answer",
+        ),
+    ];
+
+    for (keep, reason) in cases {
+        let mut session = with_everything(Script {
+            keep,
+            ..Script::default()
+        })
+        .await;
+
+        session.connect_and_keep("home").await;
+
+        let shown = format!("Error: {reason}. Connected to home");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        for entry in session.app.logs() {
+            assert!(!entry.contains("kept on"), "{entry}");
+        }
+        // It is not sent again, because the next helper knows nothing about it.
+        assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+
+        // netui does not rely on it later.
+        session.helper().change(|script| script.keep = Reply::Works);
+        session.disconnect("home").await;
+        session.connect_and_keep("home").await;
+        assert_eq!(session.status(), (KEPT, false));
+    }
+}
+
+/// Without knowing what the helper has, going back to the defaults is a change as well.
+#[tokio::test]
+async fn an_unconfirmed_profile_can_still_be_taken_back() {
+    let mut session = with_everything(Script {
+        keep: Reply::WorksSilently,
+        ..Script::default()
+    })
+    .await;
+    session.connect_and_keep("home").await;
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+    session.helper().change(|script| script.keep = Reply::Works);
+    session.disconnect("home").await;
+    session.save("home", DEFAULTS);
+
+    session.connect_and_keep("home").await;
+
+    assert_eq!(session.profile_of("home"), Some(Profile::default()));
+}
+
+#[tokio::test]
+async fn a_trial_that_the_helper_has_ended_is_not_kept() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_until_asked("home").await;
+    session.helper().end_trial();
+
+    session.press(KeyCode::Char('y'));
+    session.until_action_ends().await;
+
+    let shown = "Error: Profile not kept: There is no change of yours to keep or undo. \
+                 Connected to home";
+    assert_eq!(session.status(), (shown, true));
+}
+
+// ---------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_question_says_that_the_gateway_does_not_answer() {
+    let mut session =
+        Session::with_home(Setup::default(), Script::default(), WITH_DEAD_GATEWAY).await;
+
+    let question = session.connect_until_asked("home").await;
+    assert_eq!(question.doubts, ["Gateway 192.0.2.254 does not answer"]);
+    let screen = session.screen(100, 24);
+    for text in [
+        "Keep 192.0.2.10/24 via 192.0.2.254, DNS 9.9.9.9, DoT strict on wlan3?",
+        "Gateway 192.0.2.254 does not answer",
+        "Undone in 1 s",
+        "[y] Keep  [n/Esc] Undo",
+        "Network: \"home\"",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    // What matters is visible on a small terminal, too.
+    let screen = session.screen(50, 10);
+    assert!(screen.contains("Undone in 1 s"), "{screen}");
+
+    session.press(KeyCode::Char('y'));
+    session.until_action_ends().await;
+    let shown = "Error: Gateway 192.0.2.254 does not answer. Connected to home, profile kept";
+    assert_eq!(session.status(), (shown, true));
+}
+
+/// It may only be away for a moment, so nothing is undone.
+#[tokio::test]
+async fn a_kept_gateway_that_stops_answering_is_reported() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session.private.set_reachable(&[]);
+
+    session.connect("home").await;
+
+    let shown = "Error: Gateway 192.0.2.1 does not answer. Connected to home, profile in use";
+    assert_eq!(session.status(), (shown, true));
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+    assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+}
+
+/// The helper's answer is not enough.
+#[tokio::test]
+async fn a_profile_that_is_not_in_use_is_undone_without_asking() {
+    let default = Setup::default;
+    let cases = [
+        (
+            Setup {
+                earlier_file: Some("/etc/systemd/network/00-lan.network"),
+                ..default()
+            },
+            EVERYTHING,
+            "systemd-networkd uses /etc/systemd/network/00-lan.network instead",
+        ),
+        (
+            Setup {
+                address_state: "configuring",
+                ..default()
+            },
+            EVERYTHING,
+            "systemd-networkd has not set 192.0.2.10/24",
+        ),
+        (
+            Setup {
+                handover: None,
+                ..default()
+            },
+            EVERYTHING,
+            "systemd-resolved uses other DNS servers",
+        ),
+        (
+            Setup {
+                handover: None,
+                ..default()
+            },
+            STRICT,
+            "systemd-resolved uses the mode \"opportunistic\" instead",
+        ),
+        (
+            Setup {
+                resolved_runs: false,
+                ..default()
+            },
+            STRICT,
+            "systemd-resolved is unavailable",
+        ),
+    ];
+
+    for (setup, settings, reason) in cases {
+        let mut session = Session::with_home(setup, Script::default(), settings).await;
+
+        session.connect("home").await;
+
+        let shown = format!("Error: Profile undone: {reason}. Connected to home");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+        assert_eq!(session.profile_of("home"), None);
+    }
+}
+
+#[tokio::test]
+async fn a_kept_profile_that_is_no_longer_in_use_is_applied_again() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session
+        .dns
+        .change(|setup| setup.earlier_file = Some(OWN_FILE));
+
+    session.connect("home").await;
+    let shown = format!(
+        "Error: Profile not in use: systemd-networkd uses {OWN_FILE} instead. Connected to home"
+    );
+    assert_eq!(session.status(), (shown.as_str(), true));
+
+    session.dns.change(|setup| setup.earlier_file = None);
+    session.disconnect("home").await;
+    session.connect_and_keep("home").await;
+    assert_eq!(session.status(), (KEPT, false));
+}
+
+// ---------------------------------------------------------------------------
+// Who manages the link
+// ---------------------------------------------------------------------------
+
+/// Before anyone has to type a password.
+#[tokio::test]
+async fn an_address_that_iwd_would_set_too_is_refused() {
+    let conflict = "iwd sets addresses and DNS servers itself (EnableNetworkConfiguration=true \
+                    in its main.conf), so the profile can only change DoT";
+    let unknown = "iwd does not say whether it sets addresses itself";
+    let servers = Settings {
+        dns_servers: "9.9.9.9",
+        ..DEFAULTS
+    };
+
+    for (enabled, settings, reason) in [
+        (Some(true), ADDRESS, conflict),
+        (Some(true), servers, conflict),
+        (None, ADDRESS, unknown),
+    ] {
+        let mut session = Session::with_home(Setup::default(), Script::default(), settings).await;
+        session.iwd.set_configures_network(enabled);
+
+        session.connect("home").await;
+
+        assert!(
+            session
+                .app
+                .status_message()
+                .starts_with("Error: Not connected: ")
+        );
+        assert!(session.app.status_message().ends_with(reason));
+        assert!(session.app.status_is_error());
+        assert!(session.helper().calls().is_empty());
+        assert!(!has_joined_home(&session));
+    }
+
+    // DoT is not iwd's business.
+    let mut session = Session::with_home(Setup::default(), Script::default(), STRICT).await;
+    session.iwd.set_configures_network(Some(true));
+    session.connect_and_keep("home").await;
+    assert!(!session.app.status_is_error());
+}
+
+#[tokio::test]
+async fn an_unmanaged_link_gets_no_address_and_no_connection() {
+    let default = Setup::default;
+    for setup in [
+        Setup {
+            managed: false,
+            ..default()
+        },
+        Setup {
+            networkd_runs: false,
+            managed: false,
+            ..default()
+        },
+    ] {
+        let mut session = Session::with_home(setup, Script::default(), EVERYTHING).await;
+
+        session.connect("home").await;
+
+        let shown = "Error: Not connected: systemd-networkd does not manage wlan3, so netui \
+                     cannot set an address, gateway or DNS servers";
+        assert_eq!(session.status(), (shown, true));
+        assert!(!has_joined_home(&session));
+        assert!(session.helper().calls().is_empty());
+        assert!(session.dns.calls().is_empty());
+    }
+}
+
+/// Only once the link is connected, networkd knows which file it uses.
+#[tokio::test]
+async fn files_for_certain_networks_make_netui_join_first() {
+    const CONNECTED: &str = "Apply home, connected to home";
+    let file = |session: &Session| {
+        let text = "[Match]\nSSID=home\n";
+        session.private.write("etc/20-home.network", text);
+    };
+
+    for managed_only_on in [None, Some("home")] {
+        let setup = Setup {
+            managed_only_on,
+            ..Setup::default()
+        };
+        let mut session = Session::with_home(setup, Script::default(), EVERYTHING).await;
+        file(&session);
+        session.connect_and_keep("home").await;
+        assert_eq!(session.helper().calls(), [CONNECTED, "Keep"]);
+        assert_eq!(session.status(), (KEPT, false));
+        // Kept, so there is no difference any more.
+        session.disconnect("home").await;
+        session.connect("home").await;
+        assert_eq!(session.helper().calls(), [CONNECTED, "Keep"]);
+        assert!(!session.app.status_is_error());
+    }
+
+    // The profile cannot be applied, so netui does not stay connected.
+    let mut session = with_everything(None).await;
+    file(&session);
+    session.connect("home").await;
+    let shown = "Error: Profile not applied: netui-helper is not installed. Disconnected again";
+    assert_eq!(session.status(), (shown, true));
+    assert!(has_joined_home(&session));
+    assert!(!session.is_connected());
+
+    // It turns out that networkd does not manage the link there.
+    let setup = Setup {
+        managed_only_on: Some("cafe"),
+        ..Setup::default()
+    };
+    let mut session = Session::with_home(setup.clone(), Script::default(), EVERYTHING).await;
+    file(&session);
+    session.connect("home").await;
+    assert!(session.app.status_message().ends_with("Disconnected again"));
+    assert!(session.app.status_is_error());
+    assert!(!session.is_connected());
+    assert!(session.helper().calls().is_empty());
+
+    // For DoT alone, resolved is enough.
+    let mut session = Session::with_home(setup, Script::default(), STRICT).await;
+    file(&session);
+    session.connect_and_keep("home").await;
+    assert_eq!(session.dns.calls(), [r#"resolved "yes""#]);
+    assert!(session.helper().calls().is_empty());
+}
+
+#[tokio::test]
+async fn netui_says_so_if_it_cannot_leave_the_network_again() {
+    let mut session = with_everything(None).await;
+    session
+        .private
+        .write("etc/20-home.network", "[Match]\nSSID=home\n");
+    session.iwd.silence("Disconnect");
+
+    session.connect("home").await;
+
+    let (status, is_error) = session.status();
+    assert!(is_error);
+    assert!(
+        status.starts_with(
+            "Error: Profile not applied: netui-helper is not installed. Still connected without it"
+        ),
+        "{status}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The real helper
+// ---------------------------------------------------------------------------
+
+/// The mock cannot show that netui and the real helper mean the same by a call, or that the
+/// helper's error is the one that netui tries again after.
+#[tokio::test]
+async fn netui_and_the_real_helper_understand_each_other() {
+    let private = PrivateBus::start();
+    let _polkit = private.serve_silence("org.freedesktop.PolicyKit1").await;
+    let bus = private.bus(TIMEOUTS);
+    private.write("run/keep", "");
+    private.write("etc/keep", "");
+    let directories: Directories = bus.network_files();
+    let limits = service::Limits {
+        answer: Duration::from_millis(200),
+        authorize: Duration::from_secs(5),
+        ..service::Limits::default()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (connection, polkit_connection) = (private.connect().await, private.connect().await);
+    let helper = tokio::spawn(async move {
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        let served = connection.clone();
+        let result = service::run(served, polkit_connection, directories, limits, stopped).await;
+        service::close(connection, limits).await;
+        result
+    });
+
+    let (events, mut received) = tokio::sync::mpsc::channel(8);
+    let target = crate::app::ConfigTarget::Wifi {
+        interface: "wlan3".into(),
+        ssid: b"home".to_vec(),
+    };
+    let link = target.link().expect("a link");
+    let owner = zbus::fdo::DBusProxy::new(&private.connect().await)
+        .await
+        .expect("bus");
+    while !owner
+        .name_has_owner(service::NAME.try_into().expect("a name"))
+        .await
+        .expect("an answer")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // It waits for polkit, so the arguments were accepted. Then it is told to stop.
+    let mut cancel = Cancel::never();
+    let profile = EVERYTHING.profile();
+    let apply = Trial::start(&bus, &link, &profile, &events, &mut cancel);
+    let (result, ()) = tokio::join!(apply, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(()).expect("a running helper");
+    });
+
+    // netui has asked for the next helper. The private bus cannot start one.
+    let Err(failure) = result else {
+        panic!("nobody has allowed it");
+    };
+    assert!(
+        matches!(failure.reason, BackendError::HelperMissing),
+        "{failure:?}"
+    );
+    let BackendEvent::Log(entry) = received.recv().await.expect("an event") else {
+        panic!("not a log entry");
+    };
+    assert_eq!(
+        entry,
+        "[Profile] netui-helper was stopping, trying again (2 of 3)"
+    );
+    helper.await.expect("helper").expect("a clean end");
+}
+
+#[tokio::test]
+async fn the_mode_of_a_profile_outlives_nothing_that_was_undone() {
+    let mut session = Session::with_home(
+        Setup::default(),
+        Script::default(),
+        Settings {
+            dns_over_tls: DnsOverTlsMode::Off,
+            ..DEFAULTS
+        },
+    )
+    .await;
+    session.connect_until_asked("home").await;
+    assert_eq!(session.dns.mode_in_use(), "no");
+    session.press(KeyCode::Char('n'));
+    session.until_action_ends().await;
+
+    assert_eq!(session.dns.mode_in_use(), "opportunistic");
+}

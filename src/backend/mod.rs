@@ -1,6 +1,8 @@
 pub mod bus;
+pub mod helper;
 pub mod iwd;
 pub mod networkd;
+pub mod profile;
 pub mod resolved;
 pub mod wpa_supplicant;
 
@@ -64,6 +66,8 @@ pub struct NetworkId {
 pub struct NetworkObjects {
     /// The adapter: an iwd station or a wpa_supplicant interface.
     pub adapter: OwnedObjectPath,
+    /// The kernel's name for the adapter.
+    pub interface: String,
     /// The network as that adapter sees it: an iwd network or a wpa_supplicant BSS.
     pub network: OwnedObjectPath,
     /// The saved profile that belongs to this network, if there is one.
@@ -224,6 +228,28 @@ pub enum BackendError {
     NotAuthorized(&'static str),
     #[error("systemd-resolved uses the mode \"{in_use}\" instead")]
     OtherDnsOverTlsMode { in_use: String },
+    /// Only networkd takes these settings.
+    #[error(
+        "systemd-networkd does not manage {interface}, so netui cannot set an address, gateway \
+         or DNS servers"
+    )]
+    Unmanaged { interface: String },
+    #[error("systemd-networkd manages the link by now, connect again")]
+    ManagedByNetworkd,
+    /// The link does not use its profile, and this is what is different.
+    #[error("{0}")]
+    ProfileNotInUse(String),
+    #[error("netui-helper is not installed")]
+    HelperMissing,
+    /// It did nothing for the call, and undoes what is not kept.
+    #[error("netui-helper is stopping")]
+    HelperStopping,
+    /// What it did for the call is not known.
+    #[error("netui-helper ended without an answer")]
+    HelperVanished,
+    /// The reason that the helper gave.
+    #[error("{0}")]
+    Helper(String),
     /// The mode was accepted, but nothing shows that queries follow it.
     #[error("{0}")]
     UnconfirmedDnsOverTls(String),
@@ -255,7 +281,7 @@ impl BackendError {
     /// Whether a setting may be in effect or not. After a timeout it can still happen, if
     /// polkit is still asking.
     pub fn is_unconfirmed(&self) -> bool {
-        self.is_timeout() || matches!(self, Self::UnconfirmedDnsOverTls(_))
+        self.is_timeout() || matches!(self, Self::UnconfirmedDnsOverTls(_) | Self::HelperVanished)
     }
 
     fn into_unconfirmed(self) -> Self {
@@ -280,8 +306,6 @@ pub trait WifiBackend: Send + Sync {
     ) -> Result<(), BackendError>;
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
     async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
-    /// The kernel name of the adapter that sees `network`.
-    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError>;
 }
 
 #[async_trait]
@@ -359,11 +383,14 @@ pub async fn forget_network(
     cancel.before(forget).await
 }
 
-pub async fn wifi_interface_name(bus: &Bus, network: &WifiNetwork) -> Result<String, BackendError> {
-    running_wifi_backend(bus, bus.timeouts.call)
-        .await?
-        .interface_name(network)
-        .await
+/// Fails if the running Wi-Fi service cannot be used with a profile, so that nobody has to type
+/// a password for nothing. `sets_ip` is whether the profile has an address or DNS servers.
+pub async fn require_profile_support(bus: &Bus, sets_ip: bool) -> Result<(), BackendError> {
+    match running_wifi_backend(bus, bus.timeouts.call).await? {
+        ActiveWifiBackend::Iwd(backend) if sets_ip => backend.require_no_own_addresses().await,
+        ActiveWifiBackend::Iwd(_) => Ok(()),
+        ActiveWifiBackend::WpaSupplicant(_) => Err(wpa_supplicant::cannot_connect()),
+    }
 }
 
 async fn running_wifi_backend(
@@ -418,13 +445,6 @@ impl WifiBackend for ActiveWifiBackend {
         match self {
             Self::Iwd(backend) => backend.forget_network(network).await,
             Self::WpaSupplicant(backend) => backend.forget_network(network).await,
-        }
-    }
-
-    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
-        match self {
-            Self::Iwd(backend) => backend.interface_name(network).await,
-            Self::WpaSupplicant(backend) => backend.interface_name(network).await,
         }
     }
 }

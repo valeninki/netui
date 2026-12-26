@@ -1,9 +1,13 @@
 //! UI renderers must use `Color::Reset` or named ANSI 16-color variants only.
 //! Do not use `Color::Rgb`, `Color::Indexed`, or hardcoded RGB/hex color values.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
 
-use netui_helper::InterfaceName;
+use netui_helper::{InterfaceName, Invalid, Link, Profile, Ssid};
 use ratatui::widgets::ListState;
 use tokio::{
     sync::{mpsc, watch},
@@ -13,9 +17,10 @@ use zbus::zvariant::OwnedObjectPath;
 
 use crate::{
     backend::{
-        Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork, WifiSecurity,
+        BackendError, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
+        WifiSecurity,
         bus::{Bus, Cancel, CancelHandle},
-        resolved::ChangedAdapters,
+        resolved::{ChangedAdapters, EncryptedLinks},
     },
     text::sanitize,
 };
@@ -66,12 +71,24 @@ pub enum BackendEvent {
     },
     InterfacesUpdated(Vec<NetworkInterface>),
     /// Every action sends exactly one, and nothing else that changes the status, also when
-    /// it is canceled. The exceptions are [`BackendEvent::DnsOverTlsSet`] and
-    /// [`BackendEvent::DnsWarning`].
+    /// it is canceled. The exceptions are [`BackendEvent::ActionProgress`] before it and
+    /// [`BackendEvent::DnsOverTlsSet`] after it.
     ActionCompleted(Result<String, String>),
-    /// What the profile asks for has no effect. It is shown in place of any other status.
-    DnsWarning(String),
-    /// How setting the DNS-over-TLS mode after an action has ended.
+    /// What the running action does now. Its question is over.
+    ActionProgress(String),
+    /// The running action has put a profile into use. It undoes that unless it is told to keep
+    /// it, also if the answer comes too late.
+    KeepProfile {
+        question: KeepQuestion,
+        answer: mpsc::Sender<bool>,
+    },
+    /// The profile that is in use for a network without being on trial. `None` if netui cannot
+    /// tell which one that is.
+    ProfileKept {
+        target: ConfigTarget,
+        profile: Option<Profile>,
+    },
+    /// How resetting the DNS-over-TLS mode after an action has ended.
     DnsOverTlsSet {
         /// The status that the action completed with. A success only replaces this one. A
         /// failure is always shown.
@@ -106,11 +123,44 @@ pub enum InputMode {
         target: ConfigTarget,
         field: ConfigField,
     },
+    /// Asking whether to keep a profile that is already in use. The action that asks closes
+    /// this if nobody answers.
+    Keep {
+        question: KeepQuestion,
+    },
     /// The log view. `scroll` counts the screen rows below the last one shown, so that 0
     /// follows the newest entry.
     Log {
         scroll: usize,
     },
+}
+
+/// The question whether to keep a profile. Holds raw text. Sanitize it before drawing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepQuestion {
+    pub ssid: String,
+    pub interface: String,
+    /// What the profile sets.
+    pub settings: String,
+    /// Reasons why the profile may not do what it is for.
+    pub doubts: Vec<String>,
+    /// When the profile is undone if nobody answers.
+    pub until: Instant,
+}
+
+/// What a connection to a Wi-Fi network has to use.
+#[derive(Debug, Clone)]
+pub struct WantedProfile {
+    pub target: ConfigTarget,
+    pub profile: Profile,
+    /// The one that was kept before, if netui knows it.
+    pub kept: Option<Profile>,
+    /// Whether it has to be applied and kept first.
+    pub is_changed: bool,
+    /// Whether the user has saved it. Otherwise it is netui's own choice for the network.
+    pub is_chosen: bool,
+    /// If nothing was saved for this adapter: another one with settings for this network.
+    pub elsewhere: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,24 +209,40 @@ impl ConfigField {
     }
 }
 
+/// What a profile belongs to. networkd cannot tell Wi-Fi networks apart by their security, so
+/// those with one name share a profile.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConfigTarget {
     Ethernet {
         interface: String,
     },
     Wifi {
-        ssid: String,
-        security: WifiSecurity,
+        interface: String,
+        /// The name as it was broadcast.
+        ssid: Vec<u8>,
     },
 }
 
 impl ConfigTarget {
     /// The raw name. Sanitize it before drawing it.
-    pub fn display_name(&self) -> &str {
+    pub fn display_name(&self) -> Cow<'_, str> {
         match self {
-            Self::Ethernet { interface } => interface,
-            Self::Wifi { ssid, .. } => ssid,
+            Self::Ethernet { interface } => interface.into(),
+            Self::Wifi { ssid, .. } => String::from_utf8_lossy(ssid),
         }
+    }
+
+    /// Fails if networkd could not match the names literally.
+    pub fn link(&self) -> Result<Link, Invalid> {
+        Ok(match self {
+            Self::Ethernet { interface } => Link::Ethernet {
+                interface: InterfaceName::new(interface)?,
+            },
+            Self::Wifi { interface, ssid } => Link::Wifi {
+                interface: InterfaceName::new(interface)?,
+                ssid: Ssid::new(ssid)?,
+            },
+        })
     }
 }
 
@@ -237,10 +303,15 @@ pub struct App {
     /// it may still be setting the DNS policy.
     adapter_tasks: HashMap<OwnedObjectPath, AbortHandle>,
     changed_adapters: ChangedAdapters,
+    encrypted_links: EncryptedLinks,
     input_mode: InputMode,
     input_buffer: String,
     edit_config: WifiConfig,
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
+    /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
+    kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
+    /// Takes the answer to the question of [`InputMode::Keep`].
+    keep_answer: Option<mpsc::Sender<bool>>,
     should_quit: bool,
     /// The result of the last action or key press.
     notice: Option<Status>,
@@ -276,10 +347,13 @@ impl App {
             actions_ended: watch::Sender::new(0),
             adapter_tasks: HashMap::new(),
             changed_adapters: ChangedAdapters::default(),
+            encrypted_links: EncryptedLinks::default(),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
+            kept_profiles: HashMap::new(),
+            keep_answer: None,
             should_quit: false,
             notice: None,
             failures: HashMap::new(),
@@ -296,6 +370,10 @@ impl App {
 
     pub fn changed_adapters(&self) -> ChangedAdapters {
         self.changed_adapters.clone()
+    }
+
+    pub fn encrypted_links(&self) -> EncryptedLinks {
+        self.encrypted_links.clone()
     }
 
     pub fn actions_ended(&self) -> watch::Receiver<u64> {
@@ -355,7 +433,24 @@ impl App {
                 self.interfaces = interfaces;
                 self.select_first_rows();
             }
+            BackendEvent::ActionProgress(text) => {
+                self.close_keep_question();
+                self.notify(text);
+            }
+            BackendEvent::KeepProfile { question, answer } => {
+                self.notify(format!(
+                    "Keep {} on {}?",
+                    question.settings, question.interface
+                ));
+                // At most the log can be open. Everything else waits for the action to end.
+                self.input_mode = InputMode::Keep { question };
+                self.keep_answer = Some(answer);
+            }
+            BackendEvent::ProfileKept { target, profile } => {
+                self.kept_profiles.insert(target, profile);
+            }
             BackendEvent::ActionCompleted(result) => {
+                self.close_keep_question();
                 self.running_action = None;
                 self.actions_ended.send_modify(|ended| *ended += 1);
                 self.update_busy_state();
@@ -388,10 +483,6 @@ impl App {
                     self.notify_error(error);
                 }
             },
-            BackendEvent::DnsWarning(warning) => {
-                self.add_log(format!("[DNS] Warning: {warning}"));
-                self.notify_error(warning);
-            }
             BackendEvent::Log(message) => self.add_log(message),
             BackendEvent::Failed { source, error } => self.fail(source, error),
             BackendEvent::Recovered(source) => self.recover(source),
@@ -577,7 +668,10 @@ impl App {
                     value.push(character);
                 }
             }
-            InputMode::Normal | InputMode::Confirm { .. } | InputMode::Log { .. } => {}
+            InputMode::Normal
+            | InputMode::Confirm { .. }
+            | InputMode::Keep { .. }
+            | InputMode::Log { .. } => {}
         }
     }
 
@@ -591,7 +685,10 @@ impl App {
                     value.pop();
                 }
             }
-            InputMode::Normal | InputMode::Confirm { .. } | InputMode::Log { .. } => {}
+            InputMode::Normal
+            | InputMode::Confirm { .. }
+            | InputMode::Keep { .. }
+            | InputMode::Log { .. } => {}
         }
     }
 
@@ -668,6 +765,30 @@ impl App {
         }
     }
 
+    /// Answers the question of [`InputMode::Keep`]. The action says what comes of it.
+    pub fn answer_keep_question(&mut self, keep: bool) {
+        if !matches!(self.input_mode, InputMode::Keep { .. }) {
+            return;
+        }
+        if let Some(answer) = self.keep_answer.take() {
+            // Nobody takes it if the time is already over.
+            let _ = answer.try_send(keep);
+        }
+        self.input_mode = InputMode::Normal;
+        self.notify(if keep {
+            "Keeping the profile..."
+        } else {
+            "Undoing the profile..."
+        });
+    }
+
+    fn close_keep_question(&mut self) {
+        self.keep_answer = None;
+        if matches!(self.input_mode, InputMode::Keep { .. }) {
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
     /// Closes the confirmation if the list no longer shows the network it asks about, or
     /// shows it in another state. The answer was meant for what the question said.
     fn cancel_outdated_confirmation(&mut self) {
@@ -715,6 +836,39 @@ impl App {
 
     pub fn wifi_config(&self, network: &WifiNetwork) -> WifiConfig {
         self.session_profile(&ConfigTarget::wifi(network))
+    }
+
+    pub fn wanted_profile(&self, network: &WifiNetwork) -> Result<WantedProfile, BackendError> {
+        let target = ConfigTarget::wifi(network);
+        let profile = self.wifi_config(network).profile()?;
+        let is_chosen = self.session_profiles.contains_key(&target);
+        let kept = self.kept_profiles.get(&target);
+        Ok(WantedProfile {
+            is_changed: match kept {
+                Some(kept) => kept.as_ref() != Some(&profile),
+                None => profile != Profile::default(),
+            },
+            kept: kept.cloned().flatten(),
+            elsewhere: (!is_chosen)
+                .then(|| self.adapter_with_settings(network))
+                .flatten(),
+            is_chosen,
+            profile,
+            target,
+        })
+    }
+
+    /// An adapter other than that of `network` with settings for a network of that name.
+    fn adapter_with_settings(&self, network: &WifiNetwork) -> Option<String> {
+        self.session_profiles.iter().find_map(|(target, config)| {
+            let ConfigTarget::Wifi { interface, ssid } = target else {
+                return None;
+            };
+            let is_other = *ssid == network.ssid_bytes
+                && *interface != network.objects.interface
+                && config.profile().ok()? != Profile::default();
+            is_other.then(|| interface.clone())
+        })
     }
 
     pub fn is_editing_config(&self) -> bool {
@@ -790,10 +944,17 @@ impl App {
             return false;
         }
 
+        // Begins with what a narrow footer must not cut off.
+        let message = match target {
+            ConfigTarget::Wifi { .. } => "Profile saved, not in use until you connect again",
+            ConfigTarget::Ethernet { .. } => {
+                "Profile saved, but not used: netui cannot apply Ethernet profiles yet"
+            }
+        };
         self.session_profiles.insert(target, config);
-        self.notify("Session profile updated");
+        self.notify(message);
         self.input_mode = InputMode::Normal;
-        self.add_log("Session profile updated".into());
+        self.add_log(message.into());
         true
     }
 
@@ -1020,7 +1181,7 @@ impl App {
             .get(target)
             .cloned()
             .unwrap_or_else(|| match target {
-                ConfigTarget::Wifi { ssid, .. } => self.default_wifi_config(ssid),
+                ConfigTarget::Wifi { .. } => self.default_wifi_config(&target.display_name()),
                 ConfigTarget::Ethernet { .. } => WifiConfig::default(),
             })
     }
@@ -1049,8 +1210,8 @@ impl App {
 impl ConfigTarget {
     fn wifi(network: &WifiNetwork) -> Self {
         Self::Wifi {
-            ssid: network.ssid.clone(),
-            security: network.security,
+            interface: network.objects.interface.clone(),
+            ssid: network.ssid_bytes.clone(),
         }
     }
 }
@@ -1096,7 +1257,7 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 mod tests {
     use super::{App, BackendEvent, ConfigField, ConfigTarget, Source};
     use crate::{
-        backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, WifiSecurity, bus::Bus},
+        backend::{DnsOverTlsMode, Ipv4Method, WifiConfig, bus::Bus},
         behavior_tests::{known, list_networks, open},
     };
 
@@ -1146,8 +1307,8 @@ mod tests {
         assert_eq!(
             app.begin_config_edit(),
             Some(ConfigTarget::Wifi {
+                interface: "wlan0".into(),
                 ssid: "guest".into(),
-                security: WifiSecurity::Open,
             })
         );
         assert_eq!(app.edit_config().ipv4_method, Ipv4Method::Dhcp);
@@ -1171,7 +1332,10 @@ mod tests {
             app.push_input_character(character);
         }
         assert!(app.submit_config());
-        assert_eq!(app.status_message(), "Session profile updated");
+        assert_eq!(
+            app.status_message(),
+            "Profile saved, not in use until you connect again"
+        );
         assert_eq!(
             app.wifi_config(&known("saved", 80)).ipv4_method,
             Ipv4Method::Static

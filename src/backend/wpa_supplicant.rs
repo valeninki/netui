@@ -421,6 +421,10 @@ impl WifiBackend for WpaSupplicantBackend {
 
         for adapter in manager.interfaces().await.map_err(dbus_error)? {
             let interface = self.interface_proxy(adapter.clone()).await?;
+            let name = interface.ifname().await.map_err(dbus_error);
+            let Some(name) = unless_gone(name)? else {
+                continue;
+            };
             let current_bss = unless_gone(interface.current_bss().await.map_err(dbus_error))?;
             let profiles = unless_gone(self.profiles(&interface).await)?.unwrap_or_default();
 
@@ -462,6 +466,7 @@ impl WifiBackend for WpaSupplicantBackend {
                         connected,
                         objects: NetworkObjects {
                             adapter: adapter.clone(),
+                            interface: name.clone(),
                             network: path,
                             profile,
                         },
@@ -479,9 +484,7 @@ impl WifiBackend for WpaSupplicantBackend {
         _password: String,
         _cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Unavailable(
-            "wpa_supplicant connection requests are not implemented yet".into(),
-        ))
+        Err(cannot_connect())
     }
 
     async fn disconnect_network(&self, _network: &WifiNetwork) -> Result<(), BackendError> {
@@ -518,14 +521,10 @@ impl WifiBackend for WpaSupplicantBackend {
         };
         tokio::spawn(remove).await.map_err(generic_error)?
     }
+}
 
-    async fn interface_name(&self, network: &WifiNetwork) -> Result<String, BackendError> {
-        self.interface_proxy(network.objects.adapter.clone())
-            .await?
-            .ifname()
-            .await
-            .map_err(dbus_error)
-    }
+pub fn cannot_connect() -> BackendError {
+    BackendError::Unavailable("wpa_supplicant connection requests are not implemented yet".into())
 }
 
 /// What a saved profile can connect to.

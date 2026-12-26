@@ -1,17 +1,25 @@
-//! A mock of how systemd 262 handles the DNS-over-TLS mode of a link, across resolved and
-//! networkd. The mode can be set on one link, [`IFINDEX`]. A second one can have DNS servers.
+//! A mock of one Wi-Fi link, [`IFINDEX`], as systemd 262 sets it up across networkd and
+//! resolved: its `.network` file, addresses, DNS servers and DNS-over-TLS mode. A second link
+//! can have DNS servers.
+//!
+//! What the link uses follows from the network that the mock iwd has joined, and from the
+//! profiles that the mock helper has put into use.
 //!
 //! Methods, signatures, error names and the order of the checks follow
-//! `src/resolve/resolved-link-bus.c`, `src/network/networkd-link-bus.c` and
+//! `src/resolve/resolved-link-bus.c`, `src/network/networkd-json.c` and
 //! `src/shared/bus-polkit.c`. What resolved remembers about its DNS servers follows
 //! `src/resolve/resolved-dns-server.c`. Serves only this part of networkd, so it cannot be
 //! used together with `MockNetworkd`.
 
 use std::{
+    collections::{BTreeSet, HashMap},
+    net::Ipv4Addr,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
+use netui_helper::{InterfaceName, Link, Profile, Ssid, store};
+use serde_json::json;
 use zbus::{
     Connection, Message,
     message::Flags,
@@ -26,7 +34,10 @@ const LINK_PATH: &str = "/org/freedesktop/resolve1/link/_33";
 /// `wlan4`.
 const OTHER_IFINDEX: i32 = 4;
 const OTHER_LINK_PATH: &str = "/org/freedesktop/resolve1/link/_34";
-const SERVER: [u8; 4] = [192, 0, 2, 53];
+/// The DNS server that every network offers over DHCP.
+const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+/// The user's own file.
+pub const OWN_FILE: &str = "/etc/systemd/network/20-wifi.network";
 const AF_INET: i32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,19 +52,28 @@ pub enum Polkit {
 
 #[derive(Clone)]
 pub struct Setup {
+    /// For resolved's own calls. The helper has another one.
     pub polkit: Polkit,
     /// Whether networkd manages the link.
     pub managed: bool,
+    /// networkd manages the link only while it is connected to this network.
+    pub managed_only_on: Option<&'static str>,
     pub resolved_runs: bool,
     pub networkd_runs: bool,
+    /// A file that networkd uses in place of every profile, because it sorts earlier.
+    pub earlier_file: Option<&'static str>,
+    /// `ConfigState` of an address and a gateway that a profile sets.
+    pub address_state: &'static str,
     /// How long resolved takes to read what networkd wrote. `None` if it never does.
     pub handover: Option<Duration>,
     /// networkd takes over the link this long after resolved has accepted a mode.
     pub takeover: Option<Duration>,
     /// The answer to `ResetServerFeatures`, which is a polkit action of its own.
     pub reset_polkit: Polkit,
-    /// When the link gets its DNS server. `None` if it never does.
+    /// When DHCP starts to give out a DNS server. `None` if it never does.
     pub servers_after: Option<Duration>,
+    /// The user's file has the same DNS server, so the link keeps it between networks.
+    pub static_server: bool,
     pub default_route: bool,
     /// `DNSOverTLS=` in `resolved.conf`.
     pub global_mode: &'static str,
@@ -74,12 +94,16 @@ impl Default for Setup {
         Self {
             polkit: Polkit::Allows,
             managed: true,
+            managed_only_on: None,
             resolved_runs: true,
             networkd_runs: true,
+            earlier_file: None,
+            address_state: "configured",
             handover: Some(Duration::from_millis(100)),
             takeover: None,
             reset_polkit: Polkit::Allows,
             servers_after: Some(Duration::ZERO),
+            static_server: false,
             default_route: true,
             global_mode: "opportunistic",
             global_server: None,
@@ -92,39 +116,180 @@ impl Default for Setup {
     }
 }
 
-struct State {
+/// Shared with the mock helper.
+pub(super) struct State {
     setup: Setup,
-    /// What resolved has for the link. Empty if nothing is set.
+    /// The network that iwd has joined.
+    joined: Box<dyn Fn() -> Option<&'static str> + Send>,
+    /// What resolved was told over D-Bus. Empty if nothing is set.
     mode: String,
-    /// resolved has used the link's DNS server without TLS, and goes on doing so.
-    remembers_plain: bool,
+    /// What the helper has put into use, by network, and when.
+    profiles: HashMap<String, (Profile, Instant)>,
+    /// The DNS servers and the mode of the link that resolved last knew of.
+    known: (Vec<Ipv4Addr>, String),
+    /// The DNS servers that resolved has used without TLS, and goes on using like that.
+    plain: BTreeSet<Ipv4Addr>,
     started: Instant,
     calls: Vec<String>,
 }
 
 impl State {
-    fn in_use(&self) -> &str {
-        match self.mode.as_str() {
-            "" => self.setup.global_mode,
-            mode => mode,
+    pub(super) fn joined(&self) -> Option<&'static str> {
+        (self.joined)()
+    }
+
+    fn is_managed(&self) -> bool {
+        self.setup.managed
+            && self
+                .setup
+                .managed_only_on
+                .is_none_or(|ssid| self.joined() == Some(ssid))
+    }
+
+    /// The profile that networkd uses.
+    fn profile(&self) -> Option<&(Profile, Instant)> {
+        if !self.is_managed() || self.setup.earlier_file.is_some() {
+            return None;
+        }
+        self.profiles.get(self.joined()?)
+    }
+
+    /// Whether resolved has not read yet that networkd uses a profile.
+    fn is_behind(&self) -> bool {
+        self.profile().is_some_and(|(_, since)| {
+            let handover = self.setup.handover;
+            handover.is_none_or(|handover| since.elapsed() < handover)
+        })
+    }
+
+    /// networkd writes the servers and the mode into one file, and resolved reads both at once
+    /// (`link_read_settings`). So it never has the server of one network with the mode of
+    /// another.
+    fn settings(&self) -> (Vec<Ipv4Addr>, String) {
+        if self.is_behind() {
+            return self.known.clone();
+        }
+        let profile = self.profile().map(|(profile, _)| profile);
+        let mode = match profile {
+            Some(profile) => profile.dns_over_tls.resolved_mode(),
+            None if self.is_managed() => "",
+            None => self.mode.as_str(),
+        };
+        let own = profile.map_or(&[][..], |profile| profile.dns_servers.as_slice());
+        let after = self.setup.servers_after;
+        let has_lease =
+            self.joined().is_some() && after.is_some_and(|after| self.started.elapsed() >= after);
+        let servers = if !own.is_empty() {
+            own.to_vec()
+        } else if has_lease || self.setup.static_server {
+            vec![SERVER]
+        } else {
+            Vec::new()
+        };
+        (servers, mode.into())
+    }
+
+    fn in_use(&self) -> String {
+        let (_, mode) = self.settings();
+        if mode.is_empty() {
+            self.setup.global_mode.into()
+        } else {
+            mode
         }
     }
 
-    fn has_server(&self) -> bool {
-        let after = self.setup.servers_after;
-        after.is_some_and(|after| self.started.elapsed() >= after)
+    fn servers(&self) -> Vec<Ipv4Addr> {
+        self.settings().0
     }
 
-    /// resolved starts over with the link's DNS server, and something is looked up at once. If
-    /// the mode allows plain DNS, that is what it ends up with.
-    fn forget_features(&mut self) {
-        self.remembers_plain = self.has_server() && self.in_use() != "yes";
+    /// Something is looked up at once. If the mode allows plain DNS, that is what resolved ends
+    /// up with. It forgets servers that the link does not have any more.
+    fn look_up(&mut self) {
+        self.known = self.settings();
+        let servers = self.servers();
+        self.plain.retain(|server| servers.contains(server));
+        if self.in_use() != "yes" {
+            self.plain.extend(servers);
+        }
+    }
+
+    /// resolved starts over with every DNS server.
+    pub(super) fn forget_features(&mut self) {
+        self.plain.clear();
+        self.look_up();
+    }
+
+    /// Puts a profile into use, or takes it out of use. Returns the previous one.
+    pub(super) fn set_profile(&mut self, ssid: &str, profile: Option<Profile>) -> Option<Profile> {
+        self.look_up();
+        let before = match profile {
+            Some(profile) => self.profiles.insert(ssid.into(), (profile, Instant::now())),
+            None => self.profiles.remove(ssid),
+        };
+        self.look_up();
+        before.map(|(profile, _)| profile)
+    }
+
+    pub(super) fn handover(&self) -> Option<Duration> {
+        self.setup.handover
+    }
+
+    fn describe(&self) -> String {
+        let mut description = json!({"Index": IFINDEX, "Name": "wlan3", "Type": "wlan"});
+        if let Some(ssid) = self.joined() {
+            description["SSID"] = ssid.into();
+        }
+        if !self.is_managed() {
+            return description.to_string();
+        }
+        let profile = self.profile().map(|(profile, _)| profile);
+        description["NetworkFile"] = match (profile, self.setup.earlier_file) {
+            (_, Some(file)) => file.into(),
+            (Some(_), None) => {
+                let link = Link::Wifi {
+                    interface: InterfaceName::new("wlan3").expect("interface name"),
+                    ssid: Ssid::new(self.joined().expect("a network").as_bytes()).expect("SSID"),
+                };
+                format!("/run/systemd/network/{}", store::file_name(&link)).into()
+            }
+            (None, None) => OWN_FILE.into(),
+        };
+        let (address, prefix, gateway, state) = match profile.and_then(|profile| profile.address) {
+            Some(address) => (
+                address.address(),
+                address.prefix(),
+                address.gateway(),
+                self.setup.address_state,
+            ),
+            None => (
+                [192, 0, 2, 99].into(),
+                24,
+                [192, 0, 2, 1].into(),
+                "configured",
+            ),
+        };
+        if self.joined().is_some() {
+            description["Addresses"] = json!([{
+                "Family": AF_INET, "AddressString": address.to_string(),
+                "PrefixLength": prefix, "ConfigState": state,
+            }]);
+            description["Routes"] = json!([{
+                "Family": AF_INET, "DestinationString": "0.0.0.0",
+                "DestinationPrefixLength": 0, "GatewayString": gateway.to_string(),
+                "ConfigState": state,
+            }]);
+        }
+        description.to_string()
     }
 }
 
 pub struct RunningDns(Arc<Mutex<State>>);
 
 impl RunningDns {
+    pub(super) fn state(&self) -> Arc<Mutex<State>> {
+        self.0.clone()
+    }
+
     /// The attempts to set a mode, as `<service> <mode>`, and to reset the server features.
     pub fn calls(&self) -> Vec<String> {
         lock(&self.0).calls.clone()
@@ -134,18 +299,33 @@ impl RunningDns {
         lock(&self.0).setup.polkit = polkit;
     }
 
+    pub fn change(&self, change: impl FnOnce(&mut Setup)) {
+        let mut state = lock(&self.0);
+        state.look_up();
+        change(&mut state.setup);
+        state.look_up();
+    }
+
     pub fn mode_in_use(&self) -> String {
-        lock(&self.0).in_use().into()
+        lock(&self.0).in_use()
+    }
+
+    /// The profile that the helper has put into use for a network, kept or not.
+    pub fn profile_of(&self, ssid: &str) -> Option<Profile> {
+        let state = lock(&self.0);
+        state.profiles.get(ssid).map(|(profile, _)| profile.clone())
     }
 
     /// Whether a lookup can leave the machine without TLS.
     pub fn sends_plain_queries(&self) -> bool {
-        let state = lock(&self.0);
+        let mut state = lock(&self.0);
+        state.look_up();
         let setup = &state.setup;
         let uses_global = setup.global_server.is_some()
             || setup.delegates.is_some_and(|delegates| delegates > 0)
-            || !(state.has_server() && setup.default_route);
-        state.remembers_plain
+            || state.servers().is_empty()
+            || !setup.default_route;
+        !state.plain.is_empty()
             || state.in_use() != "yes"
             || uses_global && setup.global_mode != "yes"
             || setup.other_link.is_some_and(|mode| mode != "yes")
@@ -153,27 +333,33 @@ impl RunningDns {
     }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+pub(super) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().expect("mock DNS state")
 }
 
 pub struct MockDns;
 
 impl MockDns {
-    pub async fn start(bus: &PrivateBus, setup: Setup) -> RunningDns {
+    /// `joined` tells which network the link is connected to.
+    pub async fn start(
+        bus: &PrivateBus,
+        setup: Setup,
+        joined: impl Fn() -> Option<&'static str> + Send + 'static,
+    ) -> RunningDns {
         let runs = [
             ("org.freedesktop.resolve1", setup.resolved_runs),
             ("org.freedesktop.network1", setup.networkd_runs),
         ];
-        let mut state = State {
+        let state = Arc::new(Mutex::new(State {
             setup,
+            joined: Box::new(joined),
             mode: String::new(),
-            remembers_plain: false,
+            profiles: HashMap::new(),
+            known: (Vec::new(), String::new()),
+            plain: BTreeSet::new(),
             started: Instant::now(),
             calls: Vec::new(),
-        };
-        state.forget_features();
-        let state = Arc::new(Mutex::new(state));
+        }));
         for (service, _) in runs.into_iter().filter(|(_, runs)| *runs) {
             let served = state.clone();
             let _ = bus
@@ -201,12 +387,27 @@ async fn dispatch(
         && interface == format!("{service}.Manager");
 
     let failure = match member {
+        "DescribeLink" if is_manager && !is_resolved => match call.body().deserialize()? {
+            IFINDEX => {
+                let description = lock(&state).describe();
+                return connection.reply(&header, &description).await;
+            }
+            ifindex => Failure(
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                format!("Link {ifindex} not known"),
+            ),
+        },
+        "SetLinkDNSOverTLS" if is_manager && !is_resolved => {
+            // It would outrank the profile. The tests look for this.
+            lock(&state).calls.push("networkd was told a mode".into());
+            Failure("org.freedesktop.DBus.Error.AccessDenied", String::new())
+        }
         "SetLinkDNSOverTLS" if is_manager => {
             let (ifindex, mode): (i32, String) = call.body().deserialize()?;
-            match set(&call, is_resolved, ifindex, &mode, &state) {
+            match set(&call, ifindex, &mode, &state) {
                 Some(Ok(())) => {
                     connection.reply(&header, &()).await?;
-                    return follow_up(is_resolved, mode, &state).await;
+                    return follow_up(&state).await;
                 }
                 Some(Err(failure)) => failure,
                 None => return Ok(()),
@@ -239,6 +440,7 @@ async fn dispatch(
         }
         "Get" if is_resolved && interface == "org.freedesktop.DBus.Properties" => {
             let (interface, name): (String, String) = call.body().deserialize()?;
+            lock(&state).look_up();
             let value = property(&lock(&state), path, &interface, &name);
             return connection.reply(&header, &value).await;
         }
@@ -253,9 +455,13 @@ async fn dispatch(
 
 fn property(state: &State, path: &str, interface: &str, name: &str) -> Value<'static> {
     let setup = &state.setup;
-    let own = usize::from(state.has_server());
-    let other = usize::from(setup.other_link.is_some());
-    let on_link = |count| vec![(AF_INET, SERVER.to_vec()); count];
+    let own = state.servers();
+    let other = Vec::from_iter(setup.other_link.map(|_| SERVER));
+    let on_link = |servers: Vec<Ipv4Addr>| {
+        let servers = servers.into_iter();
+        let servers = servers.map(|server| (AF_INET, server.octets().to_vec()));
+        servers.collect::<Vec<_>>()
+    };
     let object = interface.strip_prefix("org.freedesktop.resolve1.");
     match (path, object, name) {
         ("/org/freedesktop/resolve1", Some("Manager"), "DNSOverTLS") => setup.global_mode.into(),
@@ -276,15 +482,15 @@ fn property(state: &State, path: &str, interface: &str, name: &str) -> Value<'st
         }
         ("/org/freedesktop/resolve1", Some("Manager"), "DNS") => {
             let mut servers = Vec::from_iter(setup.global_server);
-            servers.extend(vec![IFINDEX; own]);
-            servers.extend(vec![OTHER_IFINDEX; other]);
-            let server = |ifindex| (ifindex, AF_INET, SERVER.to_vec());
+            servers.extend(vec![IFINDEX; own.len()]);
+            servers.extend(vec![OTHER_IFINDEX; other.len()]);
+            let server = |ifindex| (ifindex, AF_INET, SERVER.octets().to_vec());
             servers.into_iter().map(server).collect::<Vec<_>>().into()
         }
-        (LINK_PATH, Some("Link"), "DNSOverTLS") => state.in_use().to_owned().into(),
+        (LINK_PATH, Some("Link"), "DNSOverTLS") => state.in_use().into(),
         (LINK_PATH, Some("Link"), "DNS") => on_link(own).into(),
         (LINK_PATH, Some("Link"), "DefaultRoute") => {
-            (state.has_server() && setup.default_route).into()
+            (!own.is_empty() && setup.default_route).into()
         }
         (OTHER_LINK_PATH, Some("Link"), "DNSOverTLS") => {
             setup.other_link.expect("a second link").into()
@@ -304,26 +510,23 @@ fn no_such_link(ifindex: i32) -> Failure {
 /// `None` if there is no answer.
 fn set(
     call: &Message,
-    is_resolved: bool,
     ifindex: i32,
     mode: &str,
     state: &Mutex<State>,
 ) -> Option<Result<(), Failure>> {
     let mut state = lock(state);
     let flags = call.primary_header().flags();
-    let name = if is_resolved { "resolved" } else { "networkd" };
     let activates = if flags.contains(Flags::NoAutoStart) {
         ""
     } else {
         " and may start it"
     };
-    state.calls.push(format!("{name} {mode:?}{activates}"));
+    state.calls.push(format!("resolved {mode:?}{activates}"));
 
     if ifindex != IFINDEX {
         return Some(Err(no_such_link(ifindex)));
     }
-    // networkd has no such check for links it does not manage.
-    if is_resolved && state.setup.managed {
+    if state.is_managed() {
         return Some(Err(Failure(
             "org.freedesktop.resolve1.LinkBusy",
             "Link wlan3 is managed.".into(),
@@ -336,7 +539,7 @@ fn set(
         )));
     }
     let answer = ask_polkit(state.setup.polkit, call);
-    if is_resolved && matches!(answer, Some(Ok(()))) && state.mode != mode {
+    if matches!(answer, Some(Ok(()))) && state.mode != mode {
         state.mode = mode.into();
         // resolved builds the link's scope again, and starts over with its servers.
         state.forget_features();
@@ -356,7 +559,7 @@ fn reset(call: &Message, state: &Mutex<State>) -> Option<Result<(), Failure>> {
 }
 
 /// `None` if there is no answer.
-fn ask_polkit(polkit: Polkit, call: &Message) -> Option<Result<(), Failure>> {
+pub(super) fn ask_polkit(polkit: Polkit, call: &Message) -> Option<Result<(), Failure>> {
     let may_ask = call
         .primary_header()
         .flags()
@@ -378,26 +581,14 @@ fn ask_polkit(polkit: Polkit, call: &Message) -> Option<Result<(), Failure>> {
 }
 
 /// What happens after the reply to a mode that was accepted.
-async fn follow_up(is_resolved: bool, mode: String, state: &Mutex<State>) -> zbus::Result<()> {
-    let setup = lock(state).setup.clone();
-    if is_resolved {
-        if let Some(delay) = setup.takeover {
-            tokio::time::sleep(delay).await;
-            let mut state = lock(state);
-            state.setup.managed = true;
-            state.mode.clear();
-            state.forget_features();
-        }
-    } else if setup.managed
-        && let Some(delay) = setup.handover
-    {
+async fn follow_up(state: &Mutex<State>) -> zbus::Result<()> {
+    let takeover = lock(state).setup.takeover;
+    if let Some(delay) = takeover {
         tokio::time::sleep(delay).await;
-        // Unlike above, resolved keeps what it has learned about the servers it knows.
         let mut state = lock(state);
-        if state.has_server() && state.in_use() != "yes" {
-            state.remembers_plain = true;
-        }
-        state.mode = mode;
+        state.setup.managed = true;
+        state.mode.clear();
+        state.forget_features();
     }
     Ok(())
 }

@@ -199,7 +199,10 @@ fn r1_an_ethernet_profile_is_accepted_and_kept_for_the_session() {
     harness.press(KeyCode::Down);
     harness.type_text("1.1.1.1");
     harness.press(KeyCode::Enter);
-    assert_eq!(harness.app.status_message(), "Session profile updated");
+    assert_eq!(
+        harness.app.status_message(),
+        "Profile saved, but not used: netui cannot apply Ethernet profiles yet"
+    );
 
     harness.press(KeyCode::Char('e'));
 

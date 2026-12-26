@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{Error, Names, OwnFile, Store};
+use super::{Error, Names, OwnFile, Store, file_name};
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
     dir::stop,
@@ -230,6 +230,8 @@ fn a_kept_profile_has_the_files_of_the_design() {
         .map(|(end, content)| (format!("{HOME}{end}"), content))
         .collect();
     assert_eq!(directories.tree(), expected);
+    // By which netui recognizes it.
+    assert_eq!(file_name(&home()), HOME);
 }
 
 #[test]

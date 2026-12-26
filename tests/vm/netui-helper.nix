@@ -183,7 +183,7 @@ pkgs.testers.runNixOSTest {
     eth = apply("eth1", address="192.0.2.10/24", gateway="192.0.2.1", dns="9.9.9.9", mode=2)
 
     # The answer to a call that a helper can no longer carry out.
-    stopping = "The helper is stopping. Try again"
+    stopping = "error dev.valentinus.netui1.Error.Stopping "
 
     def home_at(address):
         return apply("wlan0", home, address, "192.168.1.1", "192.168.1.1")

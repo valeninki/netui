@@ -83,6 +83,7 @@ fn row(station: u32, ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetw
         connected: false,
         objects: NetworkObjects {
             adapter: path(station_path(station)),
+            interface: format!("wlan{station}"),
             network: path(network_path(station, ssid, kind)),
             profile: None,
         },
@@ -335,7 +336,7 @@ async fn names_the_interface_of_the_adapter_in_the_row() {
 
     for (ssid, interface) in [("first", "wlan3"), ("second", "wlan4")] {
         let row = listed(&backend, ssid).await;
-        assert_eq!(backend.interface_name(&row).await.unwrap(), interface);
+        assert_eq!(row.objects.interface, interface);
     }
 }
 

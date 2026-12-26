@@ -16,7 +16,7 @@ use zbus::{
     proxy,
 };
 
-use super::{Error, Limits, NAME, PATH, close, run};
+use super::{Error, Limits, NAME, PATH, STOPPING, close, run};
 use crate::test_directories::TestDirectories;
 use daemon::{CALL_TIMEOUT, PrivateBus};
 use mocks::{Answer, Failure, Stuck, System};
@@ -217,6 +217,28 @@ impl Fixture {
             polkit_connection,
             stop,
         }
+    }
+
+    /// Runs the helper like a process of its own: what `main` does not wait for never happens.
+    /// Otherwise, the connection of the helper outlives it in these tests.
+    async fn launch_process(&self) -> std::thread::JoinHandle<Result<(), Error>> {
+        let (address, directories) = (self.bus.address.clone(), self.directories.all());
+        let process = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let connect = || Builder::address(address.as_str()).unwrap().build();
+                let (bus, polkit_bus) = (connect().await.unwrap(), connect().await.unwrap());
+                let never = std::future::pending();
+                let result = run(bus.clone(), polkit_bus, directories, LIMITS, never).await;
+                close(bus, LIMITS).await;
+                result
+            })
+        });
+        wait_until(|| self.is_running()).await;
+        process
     }
 
     async fn is_running(&self) -> bool {
@@ -1187,6 +1209,35 @@ async fn the_helper_starts_over_if_a_removal_cannot_be_loaded() {
     assert!(fixture.files().is_empty());
 }
 
+/// Finding H6 of the audit. In these cases the helper ends right after its answer.
+#[tokio::test]
+async fn the_caller_learns_why_the_helper_has_to_start_over() {
+    for (call, reloads) in [("Revert", 1), ("Remove", 1), ("Apply", 2)] {
+        let fixture = Fixture::new().await;
+        let helper = fixture.launch_process().await;
+        fixture.keep_old().await;
+        let caller = fixture.caller().await;
+        if call == "Revert" {
+            caller.apply_dns(NEW).await.unwrap();
+        }
+
+        for _ in 0..reloads {
+            let failure = Failure::AccessDenied("Access denied".into());
+            fixture.system.state().reload_failures.push(failure);
+        }
+        let result = match call {
+            "Revert" => caller.helper.revert().await,
+            "Remove" => caller.helper.remove("wlan0", b"Home").await,
+            _ => caller.apply_dns(NEW).await,
+        };
+        let (name, text) = error(result);
+        assert_eq!(name, "org.freedesktop.DBus.Error.Failed", "{call}");
+        let expected = "systemd-networkd: org.freedesktop.DBus.Error.AccessDenied: Access denied";
+        assert_eq!(text, expected, "{call}");
+        assert!(helper.join().unwrap().is_err(), "{call}");
+    }
+}
+
 /// The time limits of the calls to networkd and resolved.
 #[tokio::test]
 async fn a_service_that_hangs_does_not_stop_the_helper() {
@@ -1537,7 +1588,12 @@ async fn the_helper_needs_its_directory() {
     assert!(!fixture.is_running().await);
 }
 
-const STOPPING: &str = "The helper is stopping. Try again";
+/// The name tells a caller that it can try again. Nobody has to compare the text.
+#[track_caller]
+fn assert_stopping(result: zbus::Result<()>) {
+    let text = "The helper is stopping. Try again";
+    assert_eq!(error(result), (STOPPING.into(), text.into()));
+}
 
 /// systemd stops the helper as soon as it gives up its name, so nothing can be done any more
 /// for a call that arrives just before that.
@@ -1566,8 +1622,8 @@ async fn a_call_that_arrives_as_the_helper_ends_is_not_carried_out() {
                 }
             }
         );
-        assert_eq!(message(first), STOPPING, "stopped: {is_stopped}");
-        assert_eq!(message(second), STOPPING, "stopped: {is_stopped}");
+        assert_stopping(first);
+        assert_stopping(second);
 
         let stop = oneshot::channel().0;
         RunningHelper { stop, ..helper }.ended().await.unwrap();
@@ -1593,8 +1649,8 @@ async fn a_call_that_waits_for_a_password_is_answered_when_the_helper_is_stopped
     helper.stop.send(()).unwrap();
     let stop = oneshot::channel().0;
     RunningHelper { stop, ..helper }.ended().await.unwrap();
-    assert_eq!(message(apply.await.unwrap()), STOPPING);
-    assert_eq!(message(remove.await.unwrap()), STOPPING);
+    assert_stopping(apply.await.unwrap());
+    assert_stopping(remove.await.unwrap());
 
     // The questions are off the screen, and a password has no effect any more.
     assert!(fixture.system.state().questions.is_empty());

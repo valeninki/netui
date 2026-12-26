@@ -1,0 +1,333 @@
+//! netui with a mock iwd, networkd, resolved and `netui-helper` on a private bus, driven by
+//! keys. Whatever a test is about, [`Session::until_action_ends`] checks what netui must never
+//! get wrong.
+
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent};
+use netui_helper::{DnsServers, Profile, StaticAddress};
+use ratatui::{Terminal, backend::TestBackend};
+
+use super::{
+    list_networks,
+    mock_bus::{
+        PrivateBus,
+        dns::{MockDns, RunningDns, Setup},
+        helper::{MockHelper, RunningHelper, Script},
+        iwd::{MockIwd, RunningIwd, network, station},
+    },
+};
+use crate::{
+    app::{App, BackendEvent, ConfigField, InputMode, KeepQuestion},
+    backend::{
+        DnsOverTlsMode, Ipv4Method, WifiBackend, WifiNetwork,
+        bus::{Bus, Timeouts},
+        detect_wifi_backend,
+    },
+    handle_terminal_event, render, start_connection, start_disconnection,
+};
+
+pub const TIMEOUTS: Timeouts = Timeouts {
+    call: Duration::from_millis(500),
+    join: Duration::from_secs(5),
+    authorize: Duration::from_millis(500),
+    cancel: Duration::from_millis(500),
+    settle: Duration::from_millis(200),
+    check: Duration::from_millis(1500),
+    keep: Duration::from_millis(1000),
+};
+
+/// Longer than anything here takes, so that a test fails instead of hanging.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What to type into the editor.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    /// With the prefix, and the gateway.
+    pub address: Option<(&'static str, &'static str)>,
+    pub dns_servers: &'static str,
+    pub dns_over_tls: DnsOverTlsMode,
+}
+
+/// Leaves everything to the user's own files.
+pub const DEFAULTS: Settings = Settings {
+    address: None,
+    dns_servers: "",
+    dns_over_tls: DnsOverTlsMode::Default,
+};
+
+pub const STRICT: Settings = Settings {
+    dns_over_tls: DnsOverTlsMode::Strict,
+    ..DEFAULTS
+};
+
+/// Every field, with a gateway that answers.
+pub const EVERYTHING: Settings = Settings {
+    address: Some(("192.0.2.10/24", "192.0.2.1")),
+    dns_servers: "9.9.9.9",
+    dns_over_tls: DnsOverTlsMode::Strict,
+};
+
+impl Settings {
+    pub fn profile(self) -> Profile {
+        let ip = |text: &str| text.trim().parse().expect("test address");
+        let servers = self.dns_servers.split(',').filter(|text| !text.is_empty());
+        Profile {
+            address: self.address.map(|(address, gateway)| {
+                let (address, prefix) = address.split_once('/').expect("a prefix");
+                let prefix = prefix.parse().expect("a prefix");
+                StaticAddress::new(ip(address), prefix, ip(gateway)).expect("test address")
+            }),
+            dns_servers: DnsServers::new(servers.map(ip).collect()).expect("test servers"),
+            dns_over_tls: self.dns_over_tls,
+        }
+    }
+}
+
+pub struct Session {
+    pub app: App,
+    pub dns: RunningDns,
+    pub iwd: RunningIwd,
+    helper: Option<RunningHelper>,
+    networks: Vec<WifiNetwork>,
+    /// Dropped last.
+    pub private: PrivateBus,
+}
+
+impl Session {
+    /// `home`, `cafe` and `eduroam` are in range, and saved. Without a `script`, netui-helper is
+    /// not installed.
+    pub async fn start(setup: Setup, script: impl Into<Option<Script>>) -> Self {
+        let private = PrivateBus::start();
+        private.set_reachable(&["192.0.2.1"]);
+        let networks = ["home", "cafe", "eduroam"].map(|ssid| network(ssid, "psk", -4000).known());
+        let iwd = MockIwd::start(&private, vec![station(3, networks.into())], Vec::new()).await;
+        let dns = MockDns::start(&private, setup, iwd.joined(3)).await;
+        let helper = match script.into() {
+            Some(script) => Some(MockHelper::start(&private, script, &dns).await),
+            None => None,
+        };
+        let bus = private.bus(TIMEOUTS);
+        let mut app = App::new(bus.clone());
+        let networks = listed(&bus).await;
+        list_networks(&mut app, networks.clone());
+        Self {
+            app,
+            dns,
+            iwd,
+            helper,
+            networks,
+            private,
+        }
+    }
+
+    /// With settings saved for `home`.
+    pub async fn with_home(
+        setup: Setup,
+        script: impl Into<Option<Script>>,
+        settings: Settings,
+    ) -> Self {
+        let mut session = Self::start(setup, script).await;
+        session.save("home", settings);
+        session
+    }
+
+    pub fn helper(&self) -> &RunningHelper {
+        self.helper.as_ref().expect("an installed helper")
+    }
+
+    pub fn press(&mut self, code: KeyCode) {
+        handle_terminal_event(&mut self.app, Event::Key(KeyEvent::from(code)));
+    }
+
+    /// Edits the settings of a network, as a user would.
+    pub fn save(&mut self, ssid: &str, settings: Settings) {
+        while self.app.begin_config_edit().expect("a row").display_name() != ssid {
+            self.press(KeyCode::Esc);
+            self.press(KeyCode::Down);
+        }
+        let method = match settings.address {
+            Some(_) => Ipv4Method::Static,
+            None => Ipv4Method::Dhcp,
+        };
+        if self.app.edit_config().ipv4_method != method {
+            self.press(KeyCode::Right);
+        }
+        let (address, gateway) = settings.address.unwrap_or_default();
+        loop {
+            self.press(KeyCode::Down);
+            let text = match self.app.edit_field().expect("an open editor") {
+                ConfigField::IpAddress => address,
+                ConfigField::Gateway => gateway,
+                ConfigField::Dns => settings.dns_servers,
+                ConfigField::DnsOverTls => break,
+                ConfigField::Method => panic!("no DoT field"),
+            };
+            for _ in 0..40 {
+                self.press(KeyCode::Backspace);
+            }
+            for character in text.chars() {
+                self.press(KeyCode::Char(character));
+            }
+        }
+        while self.app.edit_config().dns_over_tls != settings.dns_over_tls {
+            self.press(KeyCode::Right);
+        }
+        self.press(KeyCode::Enter);
+        assert!(!self.app.is_editing_config(), "{:?}", self.status());
+    }
+
+    pub fn network(&self, ssid: &str) -> WifiNetwork {
+        let mut networks = self.networks.iter();
+        networks.find(|row| row.ssid == ssid).expect("row").clone()
+    }
+
+    pub async fn apply_until(&mut self, done: impl Fn(&BackendEvent) -> bool) {
+        loop {
+            let event = tokio::time::timeout(PATIENCE, self.app.recv_backend_event())
+                .await
+                .expect("no such event")
+                .expect("event");
+            let is_done = done(&event);
+            self.app.apply_backend_event(event);
+            if is_done {
+                return;
+            }
+        }
+    }
+
+    pub async fn until_action_ends(&mut self) {
+        self.apply_until(|event| matches!(event, BackendEvent::ActionCompleted(_)))
+            .await;
+
+        assert_eq!(self.app.input_mode(), &InputMode::Normal);
+        // Only the profile outranks the user's files.
+        assert!(
+            !self
+                .dns
+                .calls()
+                .iter()
+                .any(|call| call.contains("networkd"))
+        );
+        let is_undone = "netui says it is over, but the profile is still on trial";
+        if let Some(helper) = &self.helper {
+            soon(is_undone, || !helper.has_trial()).await;
+        }
+        let (status, is_error) = self.status();
+        if !is_error && status.contains("DoT strict") {
+            assert!(!self.dns.sends_plain_queries(), "{status}");
+        }
+    }
+
+    /// Also waits for a reset of the DNS policy, if it is said to be pending.
+    pub async fn until_settled(&mut self) {
+        self.until_action_ends().await;
+        if self.app.status_message().starts_with("DoT pending") {
+            self.apply_until(|event| matches!(event, BackendEvent::DnsOverTlsSet { .. }))
+                .await;
+        }
+    }
+
+    /// Longer than any check of the mocks takes.
+    pub async fn assert_no_more_events(&mut self) {
+        let next = self.app.recv_backend_event();
+        let next = tokio::time::timeout(Duration::from_secs(1), next).await;
+        assert!(next.is_err());
+    }
+
+    pub fn start_connection(&mut self, ssid: &str) {
+        let network = self.network(ssid);
+        start_connection(&mut self.app, network, String::new());
+    }
+
+    /// Fails if netui asks about the profile.
+    pub async fn connect(&mut self, ssid: &str) {
+        self.start_connection(ssid);
+        self.until_settled().await;
+    }
+
+    /// Fails if netui does not ask about the profile.
+    pub async fn connect_until_asked(&mut self, ssid: &str) -> KeepQuestion {
+        self.start_connection(ssid);
+        self.until_asked().await
+    }
+
+    pub async fn until_asked(&mut self) -> KeepQuestion {
+        self.apply_until(|event| {
+            if let BackendEvent::ActionCompleted(result) = event {
+                panic!("netui did not ask: {result:?}");
+            }
+            matches!(event, BackendEvent::KeepProfile { .. })
+        })
+        .await;
+        match self.app.input_mode() {
+            InputMode::Keep { question } => question.clone(),
+            mode => panic!("no question: {mode:?}"),
+        }
+    }
+
+    pub async fn connect_and_keep(&mut self, ssid: &str) -> KeepQuestion {
+        let question = self.connect_until_asked(ssid).await;
+        self.press(KeyCode::Char('y'));
+        self.until_settled().await;
+        question
+    }
+
+    pub async fn disconnect(&mut self, ssid: &str) {
+        let network = self.network(ssid);
+        start_disconnection(&mut self.app, network);
+        self.until_settled().await;
+    }
+
+    pub fn status(&self) -> (&str, bool) {
+        (self.app.status_message(), self.app.status_is_error())
+    }
+
+    pub fn last_log(&self) -> &str {
+        self.app.logs().last().expect("a log entry")
+    }
+
+    pub fn screen(&mut self, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut self.app))
+            .expect("draw");
+        terminal.backend().to_string()
+    }
+
+    pub fn footer(&mut self, width: u16) -> String {
+        let screen = self.screen(width, 10);
+        screen.lines().nth(8).expect("footer").to_owned()
+    }
+
+    /// The profile that networkd has for a network, kept or not.
+    pub fn profile_of(&self, ssid: &str) -> Option<Profile> {
+        self.dns.profile_of(ssid)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.iwd.station_state(3) == "connected"
+    }
+}
+
+/// Waits for something that happens on the other side of the bus.
+pub async fn soon(expected: &str, is_true: impl Fn() -> bool) {
+    let waiting = async {
+        while !is_true() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("{expected}"));
+}
+
+async fn listed(bus: &Bus) -> Vec<WifiNetwork> {
+    detect_wifi_backend(bus, bus.timeouts.call)
+        .await
+        .unwrap()
+        .expect("a running backend")
+        .get_networks()
+        .await
+        .unwrap()
+}

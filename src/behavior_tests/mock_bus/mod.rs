@@ -9,6 +9,7 @@
 
 mod daemon;
 pub mod dns;
+pub mod helper;
 pub mod iwd;
 pub mod networkd;
 pub mod wpa_supplicant;
@@ -25,14 +26,34 @@ use daemon::{CALL_TIMEOUT, new_directory};
 impl PrivateBus {
     /// How netui itself reaches this bus.
     pub fn bus(&self, timeouts: Timeouts) -> Bus {
-        let links = self.directory.join("net");
         // The adapters of the mock iwd's stations. They must not be found in /sys.
         for ifindex in [3, 4] {
-            let link = links.join(format!("wlan{ifindex}"));
-            std::fs::create_dir_all(&link).expect("link directory");
-            std::fs::write(link.join("ifindex"), format!("{ifindex}\n")).expect("ifindex");
+            self.write(
+                &format!("net/wlan{ifindex}/ifindex"),
+                &format!("{ifindex}\n"),
+            );
         }
-        Bus::at(&self.address, links, timeouts)
+        Bus::at(&self.address, self.directory.clone(), timeouts)
+    }
+
+    /// Writes a file that netui reads in place of a real one, see [`Bus::at`].
+    pub fn write(&self, name: &str, text: &str) {
+        let path = self.directory.join(name);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("directory");
+        std::fs::write(path, text).expect("file");
+    }
+
+    /// Who has answered on `wlan3`, as the kernel reports it. Anyone else has not.
+    pub fn set_reachable(&self, hosts: &[&str]) {
+        let mut table = String::from(
+            "IP address       HW type     Flags       HW address            Mask     Device\n",
+        );
+        for host in hosts {
+            table.push_str(&format!(
+                "{host:<16} 0x1         0x2         02:00:00:00:01:00     *        wlan3\n"
+            ));
+        }
+        self.write("arp", &table);
     }
 
     /// Own `name` without ever answering a call.
@@ -83,7 +104,7 @@ impl SilentBus {
 
     pub fn bus(&self, timeouts: Timeouts) -> Bus {
         let address = format!("unix:path={}", self.directory.join("bus").display());
-        Bus::at(&address, self.directory.join("net"), timeouts)
+        Bus::at(&address, self.directory.clone(), timeouts)
     }
 
     /// The bus works from now on: its address leads to `other`.
