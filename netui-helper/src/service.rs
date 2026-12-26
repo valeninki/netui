@@ -8,6 +8,9 @@
 //! the bus or takes too long, and also if the helper is told to stop. If the helper crashes,
 //! or cannot undo a change, systemd starts it again, and [`Worker::recover`] does the rest.
 //!
+//! Once the helper has decided to end, it changes nothing for the calls that are still there.
+//! They fail with [`Error::Stopping`], and [`close`] waits until they have that answer.
+//!
 //! Only one helper runs at a time. It has the name on the bus before it changes anything.
 
 mod polkit;
@@ -20,7 +23,7 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use zbus::{
     Connection,
@@ -147,7 +150,8 @@ impl From<Error> for fdo::Error {
 ///
 /// Only polkit is asked on `polkit_bus`, which has to be another connection.
 ///
-/// If this fails, it has to be started again to finish what is left.
+/// If this fails, it has to be started again to finish what is left. In any case, [`close`]
+/// has to follow, or calls may get no answer.
 pub async fn run(
     bus: Connection,
     polkit_bus: Connection,
@@ -165,7 +169,7 @@ pub async fn run(
         not_reset: Vec::new(),
     };
 
-    let (sender, requests) = mpsc::channel(1);
+    let (sender, mut requests) = mpsc::channel(1);
     let interface = Interface {
         requests: sender,
         polkit: Polkit::new(&polkit_bus, limits).await?,
@@ -175,7 +179,24 @@ pub async fn run(
     // from now on, but wait until the worker takes them.
     take_name(&bus).await?;
     worker.recover().await?;
-    worker.work(requests, stop).await
+    worker.work(&mut requests, stop).await?;
+    // The next call starts another helper. systemd now tells this one to stop, if it has not
+    // yet. `requests` is dropped only after this, which answers the calls that are left. So
+    // whoever tries again does not get to this helper.
+    bus.release_name(NAME).await?;
+    Ok(())
+}
+
+/// Closes the bus of a [`run`] that is over, once all calls have an answer.
+///
+/// zbus sends the answers in tasks of its own, which end with the process.
+pub async fn close(bus: Connection, limits: Limits) {
+    // The bus may have passed on a call just before the name was released, and zbus drops it
+    // if it has not started on it by the time the connection is given up.
+    sleep(Duration::from_millis(100)).await;
+    // A call can still have to take back a question to polkit, which takes `answer` at most.
+    // Without a limit, someone who goes on calling could keep the helper from ending.
+    let _ = timeout(limits.answer * 2, bus.graceful_shutdown()).await;
 }
 
 /// Fails if another helper has the name. No other one can take it away later. zbus would allow
@@ -269,8 +290,14 @@ impl Interface {
         // The bus sets the sender, so it cannot be forged.
         let caller = call.sender().ok_or(Error::CallerLeft)?.to_owned();
         match &mut action {
-            Action::Apply(..) => self.polkit.authorize(&caller, call, true).await?,
-            Action::Remove(_) => self.polkit.authorize(&caller, call, false).await?,
+            Action::Apply(..) | Action::Remove(_) => {
+                let can_be_canceled = matches!(action, Action::Apply(..));
+                // Ready when the worker takes no more requests.
+                let stopping = requests.closed();
+                self.polkit
+                    .authorize(&caller, call, can_be_canceled, stopping)
+                    .await?;
+            }
             // The worker checks that it is the caller's own change.
             Action::Keep => {}
             Action::Revert { has_canceled } => *has_canceled = self.polkit.cancel(&caller).await,
@@ -405,26 +432,32 @@ impl Worker {
         Ok(())
     }
 
+    /// Returns when the helper should end. Nothing may be changed after that.
     async fn work(
         mut self,
-        mut requests: mpsc::Receiver<Request>,
+        requests: &mut mpsc::Receiver<Request>,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
         let mut stop = pin!(stop);
         loop {
             tokio::select! {
-                Some(request) = requests.recv() => self.handle(request).await?,
+                // In this order. A change that is made after the helper was told to stop would
+                // be undone at once, and requests must not postpone an undo.
+                biased;
+                () = &mut stop => return self.undo().await.map_err(Failure::into_error),
                 // Nobody waits for an answer, so the next helper can try again at once.
                 () = overdue(&mut self.trial) => self.undo().await.map_err(Failure::into_error)?,
+                Some(request) = requests.recv() => self.handle(request).await?,
                 () = sleep(self.limits.idle), if self.trial.is_none() => {
                     if !self.not_reset.is_empty() {
                         self.load(&[]).await.map_err(Failure::into_error)?;
                     }
-                    if self.leave(&requests).await? {
+                    // One sender is the interface's own. The others belong to calls, such as
+                    // one that waits for a password.
+                    if requests.sender_strong_count() == 1 {
                         return Ok(());
                     }
                 }
-                () = &mut stop => return self.undo().await.map_err(Failure::into_error),
             }
         }
     }
@@ -619,24 +652,6 @@ impl Worker {
                 source: error.into(),
             }),
         }
-    }
-
-    /// Gives up the name on the bus, so that the next call starts another helper. Returns
-    /// false if there is something to do after all.
-    async fn leave(&self, requests: &mpsc::Receiver<Request>) -> Result<bool, Error> {
-        // One is the interface's own.
-        let is_idle = || requests.sender_strong_count() == 1;
-        if !is_idle() {
-            return Ok(false);
-        }
-        self.bus.release_name(NAME).await?;
-        // The bus may have passed on a call just before that.
-        sleep(Duration::from_millis(100)).await;
-        if is_idle() {
-            return Ok(true);
-        }
-        take_name(&self.bus).await?;
-        Ok(false)
     }
 }
 

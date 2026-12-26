@@ -64,12 +64,14 @@ impl Polkit {
 
     /// Fails unless polkit says that `caller` may do what it asks for in `call`.
     ///
-    /// With `can_be_canceled`, [`cancel`](Self::cancel) makes this fail.
+    /// With `can_be_canceled`, [`cancel`](Self::cancel) makes this fail. It also fails once
+    /// `stopping` is ready.
     pub async fn authorize(
         &self,
         caller: &UniqueName<'_>,
         call: &Header<'_>,
         can_be_canceled: bool,
+        stopping: impl Future<Output = ()>,
     ) -> Result<(), Error> {
         let mut question = self.questions.open(caller, can_be_canceled)?;
         let user = self.bus.get_connection_unix_user(caller.as_ref().into());
@@ -105,6 +107,10 @@ impl Polkit {
                 drop(question);
                 drop(ended);
                 return Err(Error::Canceled);
+            }
+            () = stopping => {
+                self.withdraw(&id).await;
+                return Err(Error::Stopping);
             }
             answer = within(POLKIT, self.limits.authorize, check) => answer,
         };

@@ -49,6 +49,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     };
     let bus = zbus::Connection::system().await?;
     let polkit_bus = zbus::Connection::system().await?;
-    service::run(bus, polkit_bus, directories, Limits::default(), stop).await?;
-    Ok(())
+    let limits = Limits::default();
+    let result = service::run(bus.clone(), polkit_bus, directories, limits, stop).await;
+    service::close(bus, limits).await;
+    Ok(result?)
 }

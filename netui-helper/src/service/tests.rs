@@ -16,7 +16,7 @@ use zbus::{
     proxy,
 };
 
-use super::{Error, Limits, NAME, PATH, run};
+use super::{Error, Limits, NAME, PATH, close, run};
 use crate::test_directories::TestDirectories;
 use daemon::{CALL_TIMEOUT, PrivateBus};
 use mocks::{Answer, Failure, Stuck, System};
@@ -268,12 +268,13 @@ impl RunningHelper {
         wait_until(|| async { !fixture.is_running().await }).await;
     }
 
-    /// What `run` returned.
+    /// What `run` returned. As in `main`, the connection is closed after that.
     async fn ended(self) -> Result<(), Error> {
         let result = tokio::time::timeout(CALL_TIMEOUT, self.task).await;
         let result = result.expect("the helper is still running").unwrap();
-        // The process ends, and with it the connection.
-        self.connection.close().await.unwrap();
+        // Less than the limit that `close` has itself, so that this notices if it is needed.
+        let closed = tokio::time::timeout(LIMITS.answer, close(self.connection, LIMITS)).await;
+        closed.expect("something still uses the connection");
         self.polkit_connection.close().await.unwrap();
         result
     }
@@ -1534,4 +1535,72 @@ async fn the_helper_needs_its_directory() {
             .ends_with("No such file or directory (os error 2)")
     );
     assert!(!fixture.is_running().await);
+}
+
+const STOPPING: &str = "The helper is stopping. Try again";
+
+/// systemd stops the helper as soon as it gives up its name, so nothing can be done any more
+/// for a call that arrives just before that.
+#[tokio::test]
+async fn a_call_that_arrives_as_the_helper_ends_is_not_carried_out() {
+    for is_stopped in [false, true] {
+        let fixture = Fixture::new().await;
+        let limits = Limits {
+            idle: Duration::from_millis(300),
+            ..LIMITS
+        };
+        let helper = fixture.start_with(limits).await;
+        let before = fixture.system.text("wlan0");
+        let callers = [fixture.caller().await, fixture.caller().await];
+        fixture.system.take_log();
+
+        let (first, second, ()) = tokio::join!(
+            callers[0].apply_dns(NEW),
+            callers[1].helper.remove("wlan0", b"Home"),
+            async {
+                // The calls are sent by now. The bus passes them on while the helper is held up
+                // here, together with the whole test, until it has a reason to end.
+                std::thread::sleep(limits.idle * 2);
+                if is_stopped {
+                    helper.stop.send(()).unwrap();
+                }
+            }
+        );
+        assert_eq!(message(first), STOPPING, "stopped: {is_stopped}");
+        assert_eq!(message(second), STOPPING, "stopped: {is_stopped}");
+
+        let stop = oneshot::channel().0;
+        RunningHelper { stop, ..helper }.ended().await.unwrap();
+        let log = fixture.system.take_log();
+        assert!(!log.contains(&"reload".into()), "{log:?}");
+        assert!(fixture.files().is_empty());
+        assert_eq!(fixture.system.text("wlan0"), before);
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_waits_for_a_password_is_answered_when_the_helper_is_stopped() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    fixture.keep_old().await;
+    let (before, files) = (fixture.system.text("wlan0"), fixture.files());
+    let (changes, removes) = (fixture.caller().await, fixture.caller().await);
+    fixture.system.state().answer = Answer::Waits;
+    let apply = tokio::spawn(async move { changes.apply_dns(NEW).await });
+    let remove = tokio::spawn(async move { removes.helper.remove("wlan0", b"Home").await });
+    wait_until(|| async { fixture.system.state().questions.len() == 2 }).await;
+
+    helper.stop.send(()).unwrap();
+    let stop = oneshot::channel().0;
+    RunningHelper { stop, ..helper }.ended().await.unwrap();
+    assert_eq!(message(apply.await.unwrap()), STOPPING);
+    assert_eq!(message(remove.await.unwrap()), STOPPING);
+
+    // The questions are off the screen, and a password has no effect any more.
+    assert!(fixture.system.state().questions.is_empty());
+    fixture.system.state().answer = Answer::Yes;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fixture.system.take_log().contains(&"reload".into()));
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert_eq!(fixture.files(), files);
 }
