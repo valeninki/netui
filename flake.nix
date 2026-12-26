@@ -121,6 +121,13 @@
             netui-helper = netui-helper;
           };
 
+          checks = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            netui-helper-vm = import ./tests/vm/netui-helper.nix {
+              inherit pkgs;
+              module = self.nixosModules.default;
+            };
+          };
+
           devShells.default = craneLib.devShell {
             inputsFrom = [ netui ];
             packages = [
