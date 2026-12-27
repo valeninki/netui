@@ -1,11 +1,17 @@
 //! `IwdBackend` against the mock iwd on a private bus: list, connect, disconnect, forget.
 
+use std::time::Duration;
+
+use netui_helper::bus_error;
 use tokio::sync::{mpsc, watch};
 
 use super::list_networks;
 use super::mock_bus::{
     PrivateBus,
-    iwd::{MockIwd, RunningIwd, Station, known_path, network, network_path, station, station_path},
+    iwd::{
+        MockIwd, Radio, RunningIwd, Station, known_path, network, network_path, station,
+        station_path,
+    },
     wait_for_event,
 };
 use crate::{
@@ -189,6 +195,86 @@ async fn hands_the_typed_passphrase_to_iwd_through_the_agent() {
     assert_eq!(iwd.calls(), with_agent(format!("Connect {path}")));
     assert_eq!(iwd.registered_agents(), 0);
     assert!(iwd.is_saved("home", "psk"));
+}
+
+/// iwd asks the first registered agent if the program that connects has none.
+#[tokio::test]
+async fn another_program_that_connects_elsewhere_does_not_get_the_passphrase() {
+    let (bus, iwd, backend) = start(
+        vec![
+            station(3, vec![network("home", "psk", -4000)]),
+            station(4, vec![network("other", "psk", -4000)]),
+        ],
+        Vec::new(),
+    )
+    .await;
+    let program = bus.connect().await;
+    let other = network_path(4, "other", "psk");
+    // Time for the other program, while netui has an agent but has not called `Connect` yet.
+    iwd.delay("RegisterAgent", Duration::from_millis(500));
+
+    let (connected, refused) = tokio::join!(connect(&backend, "home", "correct horse"), async {
+        iwd.received("RegisterAgent").await;
+        let interface = Some("net.connman.iwd.Network");
+        program
+            .call_method(Some("net.connman.iwd"), &*other, interface, "Connect", &())
+            .await
+            .expect_err("there is no passphrase for it")
+    });
+
+    assert!(
+        bus_error::is(&refused, "net.connman.iwd.Aborted"),
+        "{refused}"
+    );
+    // The other request has not used up the answer.
+    connected.unwrap();
+    let home = network_path(3, "home", "psk");
+    assert_eq!(iwd.passphrases(), [(home, "correct horse".to_owned())]);
+    assert_eq!(iwd.station_state(4), "disconnected");
+}
+
+#[tokio::test]
+async fn the_agent_answers_once_and_only_for_the_network_being_joined() {
+    const CANCELED: &str = "net.connman.iwd.Agent.Error.Canceled";
+    let networks = vec![
+        network("home", "psk", -4000),
+        network("home", "open", -4000),
+        network("other", "psk", -4000),
+    ];
+    let (_bus, iwd, backend) = start(vec![station(3, networks)], Vec::new()).await;
+    let rows = backend.get_networks().await.unwrap();
+    let home = network_path(3, "home", "psk");
+    let row = rows
+        .iter()
+        .find(|row| row.objects.network.as_str() == home)
+        .expect("home");
+    // It is still joining when the test ends.
+    iwd.set_radio(Radio {
+        joining: Duration::from_secs(60),
+        ..Radio::default()
+    });
+
+    let mut cancel = Cancel::never();
+    let ask = async {
+        while iwd.passphrases().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for path in [
+            home.clone(),
+            network_path(3, "home", "open"),
+            network_path(3, "other", "psk"),
+        ] {
+            assert_eq!(iwd.ask_agent(&path).await, Err(CANCELED.into()), "{path}");
+        }
+    };
+    tokio::select! {
+        result = backend.initiate_connection(row, "correct horse".into(), &mut cancel) => {
+            panic!("ended early: {result:?}")
+        }
+        () = ask => {}
+    }
+
+    assert_eq!(iwd.passphrases(), [(home, "correct horse".to_owned())]);
 }
 
 #[tokio::test]

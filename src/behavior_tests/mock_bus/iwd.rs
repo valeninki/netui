@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use netui_helper::bus_error;
 use tokio::sync::Notify;
 use zbus::{Connection, Message, ObjectPath, OwnedObjectPath, Variant, message::Header};
 
@@ -428,6 +429,18 @@ impl RunningIwd {
             .unwrap_or_else(|_| panic!("no call {call:?} in {:?}", self.calls()));
     }
 
+    /// Ask the first registered agent for the passphrase of a network, outside of any `Connect`.
+    /// Returns the name of the error if it refuses.
+    pub async fn ask_agent(&self, network: &str) -> Result<String, String> {
+        let agent = self.mock.lock().agents.first().cloned();
+        let (owner, agent) = agent.expect("a registered agent");
+        let reply = ask_agent(&self.connection, &owner, &agent, network).await;
+        reply.map_err(|error| {
+            let (name, _) = bus_error::reply(&error).expect("an error reply");
+            name.to_string()
+        })
+    }
+
     /// A network goes out of range. iwd removes its object and keeps a saved profile.
     pub fn lose(&self, path: &str) {
         let mut state = self.mock.lock();
@@ -452,6 +465,24 @@ impl RunningIwd {
         .await
         .expect("signal");
     }
+}
+
+async fn ask_agent(
+    connection: &Connection,
+    owner: &str,
+    agent: &OwnedObjectPath,
+    network: &str,
+) -> zbus::Result<String> {
+    let reply = connection
+        .call_method(
+            Some(owner),
+            agent,
+            Some("net.connman.iwd.Agent"),
+            "RequestPassphrase",
+            &ObjectPath::try_from(network).expect("valid object path"),
+        )
+        .await?;
+    reply.body().deserialize()
 }
 
 /// `PropertiesChanged` for one property that has a new value.
@@ -866,18 +897,10 @@ impl MockIwd {
         agent: &OwnedObjectPath,
         network: &str,
     ) -> Result<String, Failure> {
-        let aborted = || iwd_error("net.connman.iwd.Aborted", "Operation aborted");
-        let reply = connection
-            .call_method(
-                Some(owner),
-                agent,
-                Some("net.connman.iwd.Agent"),
-                "RequestPassphrase",
-                &(ObjectPath::try_from(network).map_err(|_| not_found())?),
-            )
+        // `passphrase_callback` treats every error of the agent the same.
+        let passphrase = ask_agent(connection, owner, agent, network)
             .await
-            .map_err(|_| aborted())?;
-        let passphrase: String = reply.body().deserialize().map_err(|_| aborted())?;
+            .map_err(|_| iwd_error("net.connman.iwd.Aborted", "Operation aborted"))?;
         self.lock()
             .passphrases
             .push((network.to_owned(), passphrase.clone()));

@@ -12,7 +12,7 @@ use tokio::{
     task::JoinHandle,
 };
 use zbus::{
-    Connection, OwnedObjectPath, OwnedVariant, fdo::PropertiesProxy, interface, proxy,
+    Connection, DBusError, OwnedObjectPath, OwnedVariant, fdo::PropertiesProxy, interface, proxy,
     proxy::CacheProperties,
 };
 
@@ -118,14 +118,27 @@ trait Introspectable {
     fn introspect(&self) -> zbus::Result<String>;
 }
 
+#[derive(Debug, DBusError)]
+#[zbus(prefix = "net.connman.iwd.Agent.Error")]
+enum AgentError {
+    Canceled,
+}
+
+/// iwd asks it for the passphrase of a network. If another program without an agent connects to
+/// a network, iwd can ask this one too, so it answers only for the network that netui is joining.
 struct PasswordAgent {
-    password: String,
+    network: OwnedObjectPath,
+    /// `None` once it was handed out. iwd asks at most once per attempt.
+    password: Option<String>,
 }
 
 #[interface(name = "net.connman.iwd.Agent")]
 impl PasswordAgent {
-    async fn request_passphrase(&self, _network: OwnedObjectPath) -> String {
-        self.password.clone()
+    async fn request_passphrase(&mut self, network: OwnedObjectPath) -> Result<String, AgentError> {
+        if network != self.network {
+            return Err(AgentError::Canceled);
+        }
+        self.password.take().ok_or(AgentError::Canceled)
     }
 }
 
@@ -501,9 +514,13 @@ impl IwdBackend {
         }
 
         let network = self.network_proxy(target.objects.network.clone()).await?;
+        let agent = PasswordAgent {
+            network: target.objects.network.clone(),
+            password: Some(password),
+        };
         self.connection
             .object_server()
-            .at(PASSWORD_AGENT_PATH, PasswordAgent { password })
+            .at(PASSWORD_AGENT_PATH, agent)
             .await
             .map_err(dbus_error)?;
         self.agent_manager_proxy()
