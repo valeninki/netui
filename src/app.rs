@@ -682,6 +682,12 @@ impl App {
             return None;
         }
 
+        if let Some(reason) = network.cannot_join() {
+            self.add_log(reason.clone());
+            self.notify_error(reason);
+            return None;
+        }
+
         if network.is_known() || !network.security.is_secure() {
             self.notify(format!("Connecting to {}...", network.ssid));
             return Some(SelectedNetworkAction::Connect {

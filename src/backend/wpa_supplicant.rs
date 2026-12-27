@@ -10,7 +10,7 @@ use zbus::{
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
-    add_network,
+    WifiService, add_network,
     bus::Cancel,
     call_error, generic_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
@@ -293,6 +293,7 @@ impl WifiBackend for WpaSupplicantBackend {
                         security,
                         connected,
                         objects: NetworkObjects {
+                            service: WifiService::WpaSupplicant,
                             adapter: adapter.clone(),
                             interface: name.clone(),
                             network: path,

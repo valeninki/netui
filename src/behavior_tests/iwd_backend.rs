@@ -17,7 +17,7 @@ use super::mock_bus::{
 use crate::{
     app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, SelectedNetworkAction},
     backend::{
-        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity,
+        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity, WifiService,
         bus::{Bus, Cancel, Timeouts},
         iwd::IwdBackend,
         spawn_wifi_listener,
@@ -88,6 +88,7 @@ fn row(station: u32, ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetw
         security,
         connected: false,
         objects: NetworkObjects {
+            service: WifiService::Iwd,
             adapter: path(station_path(station)),
             interface: format!("wlan{station}"),
             network: path(network_path(station, ssid, kind)),
@@ -334,17 +335,34 @@ async fn a_network_that_has_gone_is_not_replaced_by_one_with_the_same_name() {
 }
 
 #[tokio::test]
-async fn b11_a_provisioned_enterprise_network_is_refused_without_calling_iwd() {
+async fn b11_a_provisioned_enterprise_network_is_joined_without_a_passphrase() {
     let (_bus, iwd, backend) = start(
-        vec![station(3, vec![network("eduroam", "8021x", -4000).known()])],
+        vec![station(3, vec![network("campus", "8021x", -4000).known()])],
         Vec::new(),
     )
     .await;
 
-    let message = error(connect(&backend, "eduroam", "").await);
+    connect(&backend, "campus", "").await.unwrap();
 
-    assert!(message.contains("enterprise"), "{message}");
-    assert!(iwd.calls().is_empty());
+    let path = network_path(3, "campus", "8021x");
+    assert_eq!(iwd.calls(), with_agent(format!("Connect {path}")));
+    assert!(iwd.passphrases().is_empty());
+    assert_eq!(iwd.station_state(3), "connected");
+}
+
+/// netui cannot answer iwd's questions about 802.1X. It must say so at once, or iwd would wait.
+#[tokio::test]
+async fn an_enterprise_profile_without_its_password_fails_at_once() {
+    let campus = network("campus", "8021x", -4000).saved_with("");
+    let (_bus, iwd, backend) = start(vec![station(3, vec![campus])], Vec::new()).await;
+
+    let connecting = connect(&backend, "campus", "");
+    let result = tokio::time::timeout(Duration::from_secs(5), connecting).await;
+
+    let message = error(result.expect("an answer to iwd"));
+    assert!(message.contains("net.connman.iwd.Aborted"), "{message}");
+    assert_eq!(iwd.station_state(3), "disconnected");
+    assert_eq!(iwd.registered_agents(), 0);
 }
 
 #[tokio::test]

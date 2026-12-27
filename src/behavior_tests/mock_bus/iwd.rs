@@ -66,7 +66,8 @@ impl Network {
         self
     }
 
-    /// A saved profile whose passphrase the access point no longer accepts.
+    /// A saved profile whose passphrase the access point no longer accepts. An empty one is
+    /// missing from an 802.1X profile, so iwd asks for it.
     pub fn saved_with(mut self, passphrase: &'static str) -> Self {
         self.saved = Some(passphrase);
         self
@@ -877,10 +878,29 @@ impl MockIwd {
 
         match network.kind {
             "open" => {}
-            "8021x" if saved.is_some() => {}
-            "8021x" => {
-                return Err(iwd_error("net.connman.iwd.NotConfigured", "Not configured"));
-            }
+            "8021x" => match saved {
+                None => return Err(iwd_error("net.connman.iwd.NotConfigured", "Not configured")),
+                // iwd asks for what the profile leaves out (`network_connect_8021x`).
+                Some("") => {
+                    let (owner, agent) = agent.ok_or_else(|| {
+                        iwd_error("net.connman.iwd.NoAgent", "No Agent registered")
+                    })?;
+                    let network = ObjectPath::try_from(path).expect("valid object path");
+                    let interface = Some("net.connman.iwd.Agent");
+                    let question = (network, "user@example.org");
+                    connection
+                        .call_method(
+                            Some(&*owner),
+                            &agent,
+                            interface,
+                            "RequestUserPassword",
+                            &question,
+                        )
+                        .await
+                        .map_err(|_| iwd_error("net.connman.iwd.Aborted", "Operation aborted"))?;
+                }
+                Some(_) => {}
+            },
             "psk" => {
                 let must_ask = self.lock().ask_again.remove(path);
                 let passphrase = match saved.filter(|_| !must_ask) {

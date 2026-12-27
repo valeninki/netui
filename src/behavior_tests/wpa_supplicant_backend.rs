@@ -186,6 +186,28 @@ async fn a_confirmation_survives_a_refresh_only_while_its_profile_exists() {
     assert_eq!(app.submit_confirmation(), None);
 }
 
+/// Also those that need no password. The service is asked for nothing.
+#[tokio::test]
+async fn connecting_is_refused_before_a_password_is_typed() {
+    for (key_mgmt, saved) in [
+        (&[][..], vec![]),
+        (&["wpa-psk"], vec![]),
+        (&["wpa-psk"], vec![("\"home\"", "WPA-PSK")]),
+        (&["wpa-eap"], vec![]),
+    ] {
+        let (_bus, mock, backend) = start(vec![(vec![bss(b"home", -40, key_mgmt)], saved)]).await;
+        let mut app = App::new(Bus::default());
+        list_networks(&mut app, backend.get_networks().await.unwrap());
+
+        assert_eq!(app.toggle_selected_network(), None);
+
+        assert_eq!(app.input_mode(), &InputMode::Normal);
+        let shown = "Not supported: connecting through wpa_supplicant. netui needs iwd for that";
+        assert_eq!(app.status_message(), shown);
+        assert!(mock.calls().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn matches_names_by_their_bytes() {
     let (_bus, mock, backend) = start(vec![(

@@ -51,6 +51,24 @@ impl WifiNetwork {
         self.objects.profile.is_some()
     }
 
+    /// Why netui cannot connect to it, if that is clear before trying. To be asked first, so that
+    /// nobody types a password for nothing.
+    pub fn cannot_join(&self) -> Option<String> {
+        // Begins with what a narrow footer must not cut off.
+        if self.objects.service == WifiService::WpaSupplicant {
+            Some(
+                "Not supported: connecting through wpa_supplicant. netui needs iwd for that".into(),
+            )
+        } else if self.security == WifiSecurity::WpaEnterprise && !self.is_known() {
+            Some(format!(
+                "Not supported: 802.1X without a saved profile. iwd needs one for {}",
+                self.ssid
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn id(&self) -> NetworkId {
         NetworkId {
             ssid: self.ssid_bytes.clone(),
@@ -75,6 +93,8 @@ pub struct NetworkId {
 /// broadcast any name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkObjects {
+    /// The one that has these objects.
+    pub service: WifiService,
     /// The adapter: an iwd station or a wpa_supplicant interface.
     pub adapter: OwnedObjectPath,
     /// The kernel's name for the adapter.
@@ -353,7 +373,7 @@ pub trait NetworkdManager: Send + Sync {
 
 /// A Wi-Fi service that netui can use. If both are running, it uses the first one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum WifiService {
+pub enum WifiService {
     Iwd,
     WpaSupplicant,
 }

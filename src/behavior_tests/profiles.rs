@@ -11,7 +11,7 @@ use super::{
         PrivateBus,
         dns::{OWN_FILE, Polkit, Setup},
         helper::{Reply, Script},
-        iwd::{Radio, network_path},
+        iwd::{Radio, network, network_path},
     },
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, TIMEOUTS, soon},
 };
@@ -478,6 +478,21 @@ async fn eduroam_works_without_the_helper_but_netui_says_what_is_missing() {
     let question = session.connect_and_keep("eduroam").await;
     assert_eq!(question.settings, "DoT off");
     assert_eq!(session.dns.mode_in_use(), "no");
+}
+
+/// As it is in practice: 802.1X, and set up in iwd.
+#[tokio::test]
+async fn b11_eduroam_with_802_1x_is_joined_with_the_mode_that_netui_chooses_for_it() {
+    let networks = vec![network("eduroam", "8021x", -4000).known()];
+    let mut session = Session::with_networks(Setup::default(), Script::default(), networks).await;
+
+    let question = session.connect_and_keep("eduroam").await;
+
+    assert_eq!(question.settings, "DoT off");
+    let shown = "Connected to eduroam, DoT off kept on wlan3";
+    assert_eq!(session.status(), (shown, false));
+    assert!(session.is_connected());
+    assert!(session.iwd.passphrases().is_empty());
 }
 
 #[tokio::test]

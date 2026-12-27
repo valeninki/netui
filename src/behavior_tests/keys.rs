@@ -5,7 +5,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::{Harness, ethernet, known, loopback, open, secured};
 use crate::{
     app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
-    backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity},
+    backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
 };
 
 fn prompt_for(network: WifiNetwork) -> InputMode {
@@ -17,6 +17,15 @@ fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
         harness.app.edit_target()?.clone(),
         harness.app.edit_field()?,
     ))
+}
+
+/// Nothing was asked or started, and the footer and the log say why.
+fn assert_refused(harness: &Harness, reason: &str) {
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), reason);
+    assert!(harness.app.status_is_error());
+    assert_eq!(harness.app.logs().last(), Some(reason));
+    assert_eq!(harness.spawned(), 0);
 }
 
 fn wifi_target(ssid: &str) -> ConfigTarget {
@@ -211,14 +220,41 @@ fn a_known_network_is_tried_with_its_saved_password_first() {
 }
 
 #[test]
-fn b11_an_unknown_enterprise_network_asks_for_a_password() {
+fn b11_an_unknown_enterprise_network_is_refused_without_asking_for_a_password() {
     let mut enterprise = secured("campus", 80);
     enterprise.security = WifiSecurity::WpaEnterprise;
-    let mut harness = Harness::with_networks(vec![enterprise.clone()]);
+    let mut harness = Harness::with_networks(vec![enterprise]);
 
     harness.press(KeyCode::Enter);
 
-    assert_eq!(harness.app.input_mode(), &prompt_for(enterprise));
+    let shown = "Not supported: 802.1X without a saved profile. iwd needs one for campus";
+    assert_refused(&harness, shown);
+}
+
+#[test]
+fn b11_a_known_enterprise_network_connects_without_asking_for_a_password() {
+    let mut enterprise = known("campus", 80);
+    enterprise.security = WifiSecurity::WpaEnterprise;
+    let mut harness = Harness::with_networks(vec![enterprise]);
+
+    harness.press(KeyCode::Enter);
+
+    assert_eq!(harness.app.input_mode(), &InputMode::Normal);
+    assert_eq!(harness.app.status_message(), "Connecting to campus...");
+    assert_eq!(harness.spawned(), 1);
+}
+
+#[test]
+fn no_network_of_wpa_supplicant_asks_for_a_password_or_connects() {
+    for mut network in [open("cafe", 80), secured("home", 80), known("work", 80)] {
+        network.objects.service = WifiService::WpaSupplicant;
+        let mut harness = Harness::with_networks(vec![network]);
+
+        harness.press(KeyCode::Enter);
+
+        let shown = "Not supported: connecting through wpa_supplicant. netui needs iwd for that";
+        assert_refused(&harness, shown);
+    }
 }
 
 #[test]

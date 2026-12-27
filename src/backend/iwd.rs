@@ -16,7 +16,7 @@ use crate::{app::BackendEvent, secret::Secret};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
-    add_network,
+    WifiService, add_network,
     bus::{Cancel, Timeouts, within},
     call_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
@@ -379,12 +379,6 @@ impl IwdBackend {
             )));
         }
 
-        if target.security == WifiSecurity::WpaEnterprise {
-            return Err(BackendError::Unavailable(
-                "enterprise Wi-Fi authentication is not implemented".into(),
-            ));
-        }
-
         let network = self.network_proxy(target.objects.network.clone()).await?;
         let (sender, requests) = mpsc::channel(1);
         let agent = PasswordAgent {
@@ -700,6 +694,7 @@ impl WifiBackend for IwdBackend {
                         security,
                         connected,
                         objects: NetworkObjects {
+                            service: WifiService::Iwd,
                             adapter: adapter.clone(),
                             interface: interface.clone(),
                             network: path,

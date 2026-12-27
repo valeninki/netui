@@ -34,7 +34,8 @@ use zbus::OwnedObjectPath;
 use crate::{
     app::{App, BackendEvent},
     backend::{
-        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
+        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, WifiService,
+        bus::Bus,
     },
     handle_terminal_event,
 };
@@ -128,6 +129,7 @@ pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
         security: WifiSecurity::WpaPersonal,
         connected: false,
         objects: NetworkObjects {
+            service: WifiService::Iwd,
             adapter: test_path("adapter", "1"),
             interface: "wlan0".into(),
             network: test_path("network", ssid),
