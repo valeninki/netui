@@ -13,15 +13,12 @@ use tokio::{
 };
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy, proxy::CacheProperties};
 
-use crate::{
-    app::{BackendEvent, Source},
-    secret::Secret,
-};
+use crate::app::{BackendEvent, Source};
 
 use super::{
-    BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
-    bus::Cancel, call_error, generic_error, no_saved_profile, send_failure, send_no_answer,
-    unless_gone,
+    BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
+    add_network, bus::Cancel, call_error, generic_error, no_saved_profile, send_failure,
+    send_no_answer, unless_gone,
 };
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
@@ -475,7 +472,7 @@ impl WifiBackend for WpaSupplicantBackend {
     async fn initiate_connection(
         &self,
         _network: &WifiNetwork,
-        _password: Secret,
+        _passphrase: Passphrase,
         _cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         Err(cannot_connect())

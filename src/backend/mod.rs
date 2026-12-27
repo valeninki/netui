@@ -298,6 +298,21 @@ impl BackendError {
     }
 }
 
+/// Where the passphrase comes from if the Wi-Fi service asks for one.
+pub enum Passphrase {
+    /// The user has typed it already.
+    Typed(Secret),
+    /// The user is asked with [`BackendEvent::AskPassword`] while the service waits.
+    Ask(mpsc::Sender<BackendEvent>),
+}
+
+#[cfg(test)]
+impl From<&str> for Passphrase {
+    fn from(text: &str) -> Self {
+        Self::Typed(text.into())
+    }
+}
+
 #[async_trait]
 pub trait WifiBackend: Send + Sync {
     async fn scan(&self) -> Result<(), BackendError>;
@@ -307,7 +322,7 @@ pub trait WifiBackend: Send + Sync {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: Secret,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError>;
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
@@ -341,7 +356,7 @@ impl ActiveWifiBackend {
 pub async fn initiate_connection(
     bus: &Bus,
     network: &WifiNetwork,
-    password: Secret,
+    passphrase: Passphrase,
     cancel: &mut Cancel,
 ) -> Result<(), BackendError> {
     // The backend applies the shorter limits itself. This one only has to outlast them, so
@@ -356,7 +371,9 @@ pub async fn initiate_connection(
         .before(running_wifi_backend(bus, join + stop + call))
         .await?;
 
-    backend.initiate_connection(network, password, cancel).await
+    backend
+        .initiate_connection(network, passphrase, cancel)
+        .await
 }
 
 /// If canceled, netui stops waiting. What the service was already asked to do may still
@@ -429,13 +446,19 @@ impl WifiBackend for ActiveWifiBackend {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: Secret,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         match self {
-            Self::Iwd(backend) => backend.initiate_connection(network, password, cancel).await,
+            Self::Iwd(backend) => {
+                backend
+                    .initiate_connection(network, passphrase, cancel)
+                    .await
+            }
             Self::WpaSupplicant(backend) => {
-                backend.initiate_connection(network, password, cancel).await
+                backend
+                    .initiate_connection(network, passphrase, cancel)
+                    .await
             }
         }
     }

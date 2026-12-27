@@ -29,9 +29,7 @@ use crate::{
         networkd::NetworkdDbus,
         require_profile_support,
     },
-    handle_terminal_event, run_app,
-    secret::Secret,
-    start_backends,
+    handle_terminal_event, run_app, start_backends,
 };
 
 /// Longer than anything here should take, so that a test fails instead of hanging.
@@ -251,7 +249,7 @@ async fn no_operation_waits_forever_for_a_silent_service() {
     assert!(supported.unwrap_err().is_timeout());
     let mut cancel = Cancel::never();
     let home = connected("home", 80);
-    let connect = initiate_connection(&bus, &home, Secret::default(), &mut cancel);
+    let connect = initiate_connection(&bus, &home, "".into(), &mut cancel);
     assert!(soon(connect).await.unwrap_err().is_timeout());
     let disconnect = disconnect_network(&bus, &home, &mut cancel);
     assert!(soon(disconnect).await.unwrap_err().is_timeout());

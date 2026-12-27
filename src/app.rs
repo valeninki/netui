@@ -77,6 +77,12 @@ pub enum BackendEvent {
     ActionCompleted(Result<String, String>),
     /// What the running action does now. Its question is over.
     ActionProgress(String),
+    /// iwd needs the passphrase of the network that the running action joins, and waits for it.
+    /// Dropping `answer` refuses. The action ends the question if that takes too long.
+    AskPassword {
+        network: WifiNetwork,
+        answer: mpsc::Sender<Secret>,
+    },
     /// The running action has put a profile into use. It undoes that unless it is told to keep
     /// it, also if the answer comes too late.
     KeepProfile {
@@ -110,7 +116,8 @@ pub enum BackendEvent {
 pub enum InputMode {
     Normal,
     /// Asking for the passphrase of the network that was selected, whatever the list shows
-    /// by the time it is typed.
+    /// by the time it is typed. Either before connecting to it, or because the action that is
+    /// connecting has asked, see [`BackendEvent::AskPassword`].
     Input {
         network: WifiNetwork,
     },
@@ -254,7 +261,8 @@ impl ConfigTarget {
 pub enum SelectedNetworkAction {
     Connect {
         network: WifiNetwork,
-        password: Secret,
+        /// `None` if the user was not asked for one yet.
+        password: Option<Secret>,
     },
     Disconnect {
         network: WifiNetwork,
@@ -310,6 +318,8 @@ pub struct App {
     unkept_modes: UnkeptModes,
     input_mode: InputMode,
     input_buffer: Secret,
+    /// Takes the passphrase if the running action has asked for it.
+    password_answer: Option<mpsc::Sender<Secret>>,
     edit_config: WifiConfig,
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
     /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
@@ -358,6 +368,7 @@ impl App {
             unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
             input_buffer: Secret::default(),
+            password_answer: None,
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
             kept_profiles: HashMap::new(),
@@ -444,8 +455,23 @@ impl App {
                 self.select_first_rows();
             }
             BackendEvent::ActionProgress(text) => {
-                self.close_keep_question();
+                self.close_questions();
                 self.notify(text);
+            }
+            BackendEvent::AskPassword { network, answer } => {
+                // The user may have canceled while iwd was about to ask.
+                if self
+                    .running_action
+                    .as_ref()
+                    .is_none_or(CancelHandle::is_canceled)
+                {
+                    return;
+                }
+                self.notify(format!("iwd asks for the password of {}", network.ssid));
+                // At most the log can be open, as for `KeepProfile`.
+                self.input_buffer = Secret::for_typing();
+                self.input_mode = InputMode::Input { network };
+                self.password_answer = Some(answer);
             }
             BackendEvent::KeepProfile { question, answer } => {
                 self.notify(format!(
@@ -460,7 +486,7 @@ impl App {
                 self.kept_profiles.insert(target, profile);
             }
             BackendEvent::ActionCompleted(result) => {
-                self.close_keep_question();
+                self.close_questions();
                 self.running_action = None;
                 self.actions_ended.send_modify(|ended| *ended += 1);
                 self.update_busy_state();
@@ -648,7 +674,7 @@ impl App {
             self.notify(format!("Connecting to {}...", network.ssid));
             return Some(SelectedNetworkAction::Connect {
                 network,
-                password: Secret::default(),
+                password: None,
             });
         }
 
@@ -719,12 +745,60 @@ impl App {
         Some((network, password))
     }
 
+    /// Whether the open prompt is a question of the running action.
+    pub fn action_asks_for_password(&self) -> bool {
+        self.password_answer.is_some()
+    }
+
+    /// Gives the typed passphrase to the running action, which then goes on connecting.
+    pub fn answer_password_question(&mut self) {
+        let Some(answer) = &self.password_answer else {
+            return;
+        };
+        if self.input_buffer.expose().is_empty() {
+            // The prompt opens by itself, so this can be an Enter from before. iwd would refuse
+            // an empty one, and then not ask again next time.
+            self.notify("The password is empty");
+            return;
+        }
+        // Nobody takes it if the time is already over. It is wiped then as well.
+        let _ = answer.try_send(std::mem::take(&mut self.input_buffer));
+        self.password_answer = None;
+        if let InputMode::Input { network } =
+            std::mem::replace(&mut self.input_mode, InputMode::Normal)
+        {
+            self.notify(format!("Connecting to {}...", network.ssid));
+        }
+    }
+
+    /// Closes the prompt and wipes what was typed. If the running action has asked, this cancels
+    /// it, and the action says what comes of it.
     pub fn cancel_password_input(&mut self) {
-        if matches!(&self.input_mode, InputMode::Input { .. }) {
+        if !matches!(&self.input_mode, InputMode::Input { .. }) {
+            return;
+        }
+        if self.action_asks_for_password() {
+            self.cancel_action();
+            self.close_password_question();
+        } else {
             self.input_buffer = Secret::default();
             self.input_mode = InputMode::Normal;
             self.notify("Connection canceled");
         }
+    }
+
+    /// Closes the prompt if the running action has asked, and wipes what was typed.
+    fn close_password_question(&mut self) {
+        if self.password_answer.take().is_some() {
+            self.input_buffer = Secret::default();
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
+    /// Closes whatever the running action has asked.
+    fn close_questions(&mut self) {
+        self.close_keep_question();
+        self.close_password_question();
     }
 
     /// Asks whether to forget the selected network, if there is something to forget.

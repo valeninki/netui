@@ -7,9 +7,10 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use netui_helper::bus_error;
 use serde::{Serialize, Serializer};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use zbus::{
@@ -23,7 +24,8 @@ use crate::{
 };
 
 use super::{
-    BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
+    BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
+    add_network,
     bus::{Cancel, Timeouts, within},
     call_error, no_saved_profile, send_failure, send_no_answer, unless_gone,
 };
@@ -143,25 +145,92 @@ impl Type for PassphraseReply {
     const SIGNATURE: &'static Signature = <str as Type>::SIGNATURE;
 }
 
+/// A question of iwd that waits for its answer. Dropping it refuses.
+type PassphraseRequest = oneshot::Sender<Secret>;
+
 /// iwd asks it for the passphrase of a network. If another program without an agent connects to
-/// a network, iwd can ask this one too, so it answers only for the network that netui is joining.
+/// a network, iwd can ask this one too, so it refuses for every network but the one that netui is
+/// joining. The rest is up to [`IwdBackend::join`].
 struct PasswordAgent {
     network: OwnedObjectPath,
-    /// `None` once it was handed out. iwd asks at most once per attempt.
-    password: Option<Secret>,
+    requests: mpsc::Sender<PassphraseRequest>,
 }
 
 #[interface(name = "net.connman.iwd.Agent")]
 impl PasswordAgent {
     async fn request_passphrase(
-        &mut self,
+        &self,
         network: OwnedObjectPath,
     ) -> Result<PassphraseReply, AgentError> {
         if network != self.network {
             return Err(AgentError::Canceled);
         }
-        let password = self.password.take().ok_or(AgentError::Canceled)?;
-        Ok(PassphraseReply(password))
+        let (request, answer) = oneshot::channel();
+        // Both fail once netui no longer joins the network.
+        let sent = self.requests.send(request).await;
+        sent.map_err(|_| AgentError::Canceled)?;
+        let passphrase = answer.await.map_err(|_| AgentError::Canceled)?;
+        Ok(PassphraseReply(passphrase))
+    }
+}
+
+/// What it takes to join a network.
+struct Preparations<'a> {
+    station: IwdStationProxy<'a>,
+    network: IwdNetworkProxy<'a>,
+    /// What iwd asks the agent about this network.
+    requests: mpsc::Receiver<PassphraseRequest>,
+}
+
+/// The prompt that is open while iwd waits for the passphrase.
+struct Prompt {
+    events: mpsc::Sender<BackendEvent>,
+    request: PassphraseRequest,
+    /// Ends without a passphrase if the user closes the prompt.
+    typed: mpsc::Receiver<Secret>,
+}
+
+impl Prompt {
+    async fn open(
+        events: mpsc::Sender<BackendEvent>,
+        network: &WifiNetwork,
+        request: PassphraseRequest,
+    ) -> Self {
+        let (answer, typed) = mpsc::channel(1);
+        let event = BackendEvent::AskPassword {
+            network: network.clone(),
+            answer,
+        };
+        // If nobody takes it, the answer is dropped, which is the same as closing the prompt.
+        let _ = events.send(event).await;
+        Self {
+            events,
+            request,
+            typed,
+        }
+    }
+
+    /// Never ends if no prompt is open.
+    async fn typed(prompt: &mut Option<Self>) -> Option<Secret> {
+        match prompt {
+            Some(prompt) => prompt.typed.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Refuses, and closes the prompt because of `reason`. If the user has canceled, it is closed
+    /// already.
+    async fn close(self, reason: &BackendError) {
+        let Self {
+            events,
+            request,
+            typed,
+        } = self;
+        drop((request, typed));
+        if !matches!(reason, BackendError::Canceled) {
+            let event = BackendEvent::ActionProgress(reason.to_string());
+            let _ = events.send(event).await;
+        }
     }
 }
 
@@ -483,17 +552,13 @@ impl IwdBackend {
     async fn connect_network(
         &self,
         target: &WifiNetwork,
-        password: Secret,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
-        let prepare = within(
-            "iwd",
-            self.timeouts.call,
-            self.prepare_to_join(target, password),
-        );
+        let prepare = within("iwd", self.timeouts.call, self.prepare_to_join(target));
         let result = match cancel.before(prepare).await {
-            Ok((station, network)) => {
-                let result = self.join(target, &station, &network, cancel).await;
+            Ok(preparations) => {
+                let result = self.join(target, preparations, passphrase, cancel).await;
                 if !matches!(result, Err(BackendError::StopUnconfirmed { .. })) {
                     // Not worth failing for: iwd also forgets the agent of a connection
                     // that closes, and this one closes next.
@@ -516,8 +581,7 @@ impl IwdBackend {
     async fn prepare_to_join<'a>(
         &'a self,
         target: &'a WifiNetwork,
-        password: Secret,
-    ) -> Result<(IwdStationProxy<'a>, IwdNetworkProxy<'a>), BackendError> {
+    ) -> Result<Preparations<'a>, BackendError> {
         let station = self.station_proxy(&target.objects.adapter).await?;
         let listed = station.get_ordered_networks().await.map_err(dbus_error)?;
         if !listed
@@ -537,9 +601,10 @@ impl IwdBackend {
         }
 
         let network = self.network_proxy(target.objects.network.clone()).await?;
+        let (sender, requests) = mpsc::channel(1);
         let agent = PasswordAgent {
             network: target.objects.network.clone(),
-            password: Some(password),
+            requests: sender,
         };
         self.connection
             .object_server()
@@ -552,7 +617,11 @@ impl IwdBackend {
             .await
             .map_err(dbus_error)?;
 
-        Ok((station, network))
+        Ok(Preparations {
+            station,
+            network,
+            requests,
+        })
     }
 
     async fn unregister_agent(&self) -> Result<(), BackendError> {
@@ -563,13 +632,21 @@ impl IwdBackend {
             .map_err(dbus_error)
     }
 
+    /// Answers iwd's first question for the passphrase, and refuses every other one. The user
+    /// types while iwd waits, because iwd would not ask again: it forgets that the saved
+    /// passphrase has failed as soon as it asks (`network_connect_psk` in iwd's `network.c`).
     async fn join(
         &self,
         target: &WifiNetwork,
-        station: &IwdStationProxy<'_>,
-        network: &IwdNetworkProxy<'_>,
+        preparations: Preparations<'_>,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
+        let Preparations {
+            station,
+            network,
+            mut requests,
+        } = preparations;
         // From here on, stopping disconnects the station, so do not even start.
         if cancel.is_requested() {
             return Err(BackendError::Canceled);
@@ -577,21 +654,88 @@ impl IwdBackend {
 
         let limit = self.timeouts.join;
         let mut attempt = std::pin::pin!(network.connect());
-        let reason = tokio::select! {
-            biased;
-            result = &mut attempt => return result.map_err(dbus_error),
-            () = cancel.requested() => BackendError::Canceled,
-            () = tokio::time::sleep(limit) => BackendError::Timeout(format!(
-                "no connection to {} after {} seconds",
-                target.ssid,
-                limit.as_secs()
-            )),
+        let mut time_over = std::pin::pin!(tokio::time::sleep(limit));
+        let mut passphrase = Some(passphrase);
+        let mut prompt = None;
+        let reason = loop {
+            tokio::select! {
+                biased;
+                result = &mut attempt => return match (result, prompt) {
+                    // Most likely the network has gone out of range.
+                    (Err(error), Some(prompt)) => {
+                        let error = BackendError::Operation(format!(
+                            "iwd stopped waiting for the password of {}: {}",
+                            target.ssid,
+                            bus_error::text(&error)
+                        ));
+                        prompt.close(&error).await;
+                        Err(error)
+                    }
+                    (result, _) => result.map_err(dbus_error),
+                },
+                () = cancel.requested() => break BackendError::Canceled,
+                () = &mut time_over => break BackendError::Timeout(match prompt {
+                    Some(_) => format!(
+                        "the password for {} was not entered within {} seconds",
+                        target.ssid,
+                        limit.as_secs()
+                    ),
+                    None => format!(
+                        "no connection to {} after {} seconds",
+                        target.ssid,
+                        limit.as_secs()
+                    ),
+                }),
+                Some(request) = requests.recv() => match passphrase.take() {
+                    Some(Passphrase::Typed(typed)) => {
+                        let _ = request.send(typed);
+                    }
+                    Some(Passphrase::Ask(events)) => {
+                        prompt = Some(Prompt::open(events, target, request).await);
+                    }
+                    None => drop(request),
+                },
+                typed = Prompt::typed(&mut prompt) => {
+                    let Some(typed) = typed else {
+                        break BackendError::Canceled;
+                    };
+                    if let Some(prompt) = prompt.take() {
+                        let _ = prompt.request.send(typed);
+                    }
+                }
+            }
         };
 
-        if self.stop_joining(station, attempt).await {
+        // From here on, the agent refuses, also what iwd asks later.
+        drop(requests);
+        let is_stopped = match prompt {
+            Some(prompt) => {
+                prompt.close(&reason).await;
+                self.refused(&station, attempt).await
+            }
+            None => self.stop_joining(&station, attempt).await,
+        };
+        if is_stopped {
             Err(reason)
         } else {
             Err(BackendError::StopUnconfirmed { service: "iwd" })
+        }
+    }
+
+    /// Waits for iwd to end a `Connect` that got no passphrase. Returns whether it did.
+    ///
+    /// Without `Disconnect`, because iwd has not left the previous network yet, and that call
+    /// would end the connection to it.
+    async fn refused(
+        &self,
+        station: &IwdStationProxy<'_>,
+        attempt: Pin<&mut (impl Future<Output = zbus::Result<()>> + Send)>,
+    ) -> bool {
+        match tokio::time::timeout(self.timeouts.cancel, attempt).await {
+            Ok(Err(_)) => true,
+            // It has connected all the same.
+            Ok(Ok(())) => station.disconnect().await.is_ok(),
+            Err(_) => false,
         }
     }
 
@@ -773,10 +917,10 @@ impl WifiBackend for IwdBackend {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: Secret,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
-        self.connect_network(network, password, cancel).await
+        self.connect_network(network, passphrase, cancel).await
     }
 
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {

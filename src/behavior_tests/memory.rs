@@ -6,9 +6,11 @@
 use std::{fs, fs::File, os::unix::fs::FileExt};
 
 use crossterm::event::KeyCode;
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use super::{Harness, secured};
+use super::{Harness, known, secured};
+use crate::app::BackendEvent;
 
 /// Longer than what the field has room for at first, so that it has to grow.
 const LENGTH: usize = 200;
@@ -104,4 +106,34 @@ fn a_passphrase_is_gone_from_memory_after_its_prompt() {
     // Drops the task that connects.
     drop(submitted);
     assert!(!passphrase_is_in_memory(), "after the connection");
+
+    // The same if the running action asks for it.
+    let answer_question = || {
+        let mut harness = Harness::with_networks(vec![known("home", 80)]);
+        harness.press(KeyCode::Enter);
+        let (answer, answers) = mpsc::channel(1);
+        harness.apply(BackendEvent::AskPassword {
+            network: known("home", 80),
+            answer,
+        });
+        for position in 0..LENGTH {
+            harness.press(KeyCode::Char(letter(position).into()));
+        }
+        (harness, answers)
+    };
+    let (mut canceled, _answers) = answer_question();
+    assert!(passphrase_is_in_memory(), "it was not typed");
+    canceled.press(KeyCode::Esc);
+    assert!(!passphrase_is_in_memory(), "after Esc in a question");
+
+    let (mut late, _answers) = answer_question();
+    late.apply(BackendEvent::ActionProgress("the time is over".into()));
+    assert!(!passphrase_is_in_memory(), "after the time limit");
+
+    let (mut answered, answers) = answer_question();
+    answered.press(KeyCode::Enter);
+    assert!(passphrase_is_in_memory(), "iwd needs it");
+    // The action has ended without taking it.
+    drop(answers);
+    assert!(!passphrase_is_in_memory(), "after an answer that was late");
 }

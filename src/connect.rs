@@ -18,7 +18,7 @@ use tokio::{fs, sync::mpsc, time::sleep};
 use crate::{
     app::{App, BackendEvent, KeepQuestion, WantedProfile},
     backend::{
-        BackendError, WifiNetwork,
+        BackendError, Passphrase, WifiNetwork,
         bus::{Bus, Cancel},
         disconnect_network,
         helper::{NotApplied, Trial},
@@ -33,7 +33,8 @@ use crate::{
     secret::Secret,
 };
 
-pub fn start_connection(app: &mut App, network: WifiNetwork, password: Secret) {
+/// Without `password`, the user is asked for it if iwd wants one.
+pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Secret>) {
     let wanted = app.wanted_profile(&network);
     let Some(mut cancel) = app.begin_backend_action() else {
         return;
@@ -41,6 +42,10 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Secret) {
     let (bus, events) = (app.bus(), app.backend_event_sender());
     let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
     let adapter = network.objects.adapter.clone();
+    let passphrase = match password {
+        Some(password) => Passphrase::Typed(password),
+        None => Passphrase::Ask(events.clone()),
+    };
 
     let task = tokio::spawn(async move {
         let wanted = match wanted {
@@ -70,10 +75,12 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Secret) {
             }
         }
         if connection.wanted.is_changed || connection.wanted.profile != Profile::default() {
-            let result = connection.connect_with_profile(password, &mut cancel).await;
+            let result = connection
+                .connect_with_profile(passphrase, &mut cancel)
+                .await;
             complete(&connection.events, result).await;
         } else {
-            connection.connect(password, doubt, &mut cancel).await;
+            connection.connect(passphrase, doubt, &mut cancel).await;
         }
     });
     app.replace_adapter_task(adapter, task.abort_handle());
@@ -297,8 +304,8 @@ impl Connection {
         self.send(BackendEvent::ActionProgress(text.into())).await;
     }
 
-    async fn join(&self, password: Secret, cancel: &mut Cancel) -> Result<(), BackendError> {
-        initiate_connection(&self.bus, &self.network, password, cancel).await
+    async fn join(&self, passphrase: Passphrase, cancel: &mut Cancel) -> Result<(), BackendError> {
+        initiate_connection(&self.bus, &self.network, passphrase, cancel).await
     }
 
     /// Whether the link would use something else than the default settings for the network. The
@@ -346,8 +353,8 @@ impl Connection {
 
     /// Without a profile. `doubt` is why the network may have one after all. Also ends the
     /// action.
-    async fn connect(&self, password: Secret, doubt: Option<String>, cancel: &mut Cancel) {
-        let result = self.join(password, cancel).await;
+    async fn connect(&self, passphrase: Passphrase, doubt: Option<String>, cancel: &mut Cancel) {
+        let result = self.join(passphrase, cancel).await;
         let is_connected = result.is_ok();
         let mut outcome = self.connected();
         if let Some(other) = &self.wanted.elsewhere {
@@ -372,7 +379,7 @@ impl Connection {
 
     async fn connect_with_profile(
         &self,
-        password: Secret,
+        passphrase: Passphrase,
         cancel: &mut Cancel,
     ) -> Result<String, String> {
         let mut trial = None;
@@ -405,7 +412,7 @@ impl Connection {
         };
         self.progress(format!("Connecting to {}...", self.network.ssid))
             .await;
-        let joined = memory.watch_during(self.join(password, cancel)).await;
+        let joined = memory.watch_during(self.join(passphrase, cancel)).await;
         if let Err(error) = joined {
             let undone = match trial {
                 Some(trial) => trial.revert().await,

@@ -347,6 +347,8 @@ fn handle_terminal_event(app: &mut App, event: Event) {
         if matches!(app.input_mode(), InputMode::Input { .. }) {
             match key.code {
                 KeyCode::Esc => app.cancel_password_input(),
+                // Always possible, because the action that asks is what makes netui busy.
+                KeyCode::Enter if app.action_asks_for_password() => app.answer_password_question(),
                 KeyCode::Enter if app.is_busy() => app.show_wait_message(),
                 KeyCode::Enter => submit_connection(app),
                 KeyCode::Backspace => app.delete_input_character(),
@@ -461,7 +463,7 @@ fn submit_connection(app: &mut App) {
         return;
     };
 
-    start_connection(app, network, password);
+    start_connection(app, network, Some(password));
 }
 
 fn start_forgetting(app: &mut App, network: WifiNetwork) {

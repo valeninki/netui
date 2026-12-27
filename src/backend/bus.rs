@@ -16,7 +16,9 @@ pub const BUS: &str = "the system bus";
 pub struct Timeouts {
     /// Connecting to the bus, and every call that is not named below.
     pub call: Duration,
-    /// Joining a network. The access point, its login server and DHCP can all be slow.
+    /// Joining a network. The access point, its login server and DHCP can all be slow. If iwd
+    /// asks for the passphrase meanwhile, typing it counts as well. iwd itself waits 120 seconds
+    /// for it.
     pub join: Duration,
     /// Calls that polkit has to allow first, as it may be asking a person.
     pub authorize: Duration,

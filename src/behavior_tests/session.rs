@@ -14,7 +14,7 @@ use super::{
         PrivateBus,
         dns::{MockDns, RunningDns, Setup},
         helper::{MockHelper, RunningHelper, Script},
-        iwd::{MockIwd, RunningIwd, network, station},
+        iwd::{MockIwd, Network, RunningIwd, network, station},
     },
 };
 use crate::{
@@ -24,9 +24,7 @@ use crate::{
         bus::{Bus, Timeouts},
         detect_wifi_backend,
     },
-    handle_terminal_event, render,
-    secret::Secret,
-    start_connection, start_disconnection,
+    handle_terminal_event, render, start_connection, start_disconnection,
 };
 
 pub const TIMEOUTS: Timeouts = Timeouts {
@@ -101,10 +99,18 @@ impl Session {
     /// `home`, `cafe` and `eduroam` are in range, and saved. Without a `script`, netui-helper is
     /// not installed.
     pub async fn start(setup: Setup, script: impl Into<Option<Script>>) -> Self {
+        let networks = ["home", "cafe", "eduroam"].map(|ssid| network(ssid, "psk", -4000).known());
+        Self::with_networks(setup, script, networks.into()).await
+    }
+
+    pub async fn with_networks(
+        setup: Setup,
+        script: impl Into<Option<Script>>,
+        networks: Vec<Network>,
+    ) -> Self {
         let private = PrivateBus::start();
         private.set_reachable(&["192.0.2.1"]);
-        let networks = ["home", "cafe", "eduroam"].map(|ssid| network(ssid, "psk", -4000).known());
-        let iwd = MockIwd::start(&private, vec![station(3, networks.into())], Vec::new()).await;
+        let iwd = MockIwd::start(&private, vec![station(3, networks)], Vec::new()).await;
         let dns = MockDns::start(&private, setup, iwd.joined(3)).await;
         let helper = match script.into() {
             Some(script) => Some(MockHelper::start(&private, script, &dns).await),
@@ -260,7 +266,7 @@ impl Session {
 
     pub fn start_connection(&mut self, ssid: &str) {
         let network = self.network(ssid);
-        start_connection(&mut self.app, network, Secret::default());
+        start_connection(&mut self.app, network, None);
     }
 
     /// Fails if netui asks about the profile.

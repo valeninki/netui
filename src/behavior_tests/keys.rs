@@ -199,7 +199,7 @@ fn enter_on_an_open_network_connects_at_once() {
 }
 
 #[test]
-fn b10_a_known_network_is_never_asked_for_a_new_password() {
+fn a_known_network_is_tried_with_its_saved_password_first() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
 
     harness.press(KeyCode::Enter);

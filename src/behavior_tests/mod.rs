@@ -13,6 +13,7 @@ mod log_view;
 mod memory;
 mod mock_bus;
 mod networkd_backend;
+mod password_question;
 mod profiles;
 mod render;
 mod selection;

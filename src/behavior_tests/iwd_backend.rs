@@ -295,30 +295,6 @@ async fn a_wrong_passphrase_fails_and_the_agent_is_removed() {
 }
 
 #[tokio::test]
-async fn b10_a_changed_passphrase_cannot_be_supplied() {
-    let (_bus, iwd, backend) = start(
-        vec![station(
-            3,
-            vec![network("home", "psk", -4000).saved_with("previous horse")],
-        )],
-        Vec::new(),
-    )
-    .await;
-
-    // netui passes no passphrase for a saved network.
-    let first = error(connect(&backend, "home", "").await);
-    assert!(first.contains("net.connman.iwd.Failed"), "{first}");
-
-    // iwd now asks the agent, which answers with that empty string.
-    let second = error(connect(&backend, "home", "").await);
-    assert!(second.contains("net.connman.iwd.InvalidFormat"), "{second}");
-    assert_eq!(
-        iwd.passphrases(),
-        [(network_path(3, "home", "psk"), String::new())]
-    );
-}
-
-#[tokio::test]
 async fn connects_to_an_open_network() {
     let (_bus, iwd, backend) = start(
         vec![station(3, vec![network("cafe", "open", -4000)])],

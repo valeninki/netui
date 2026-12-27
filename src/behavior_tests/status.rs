@@ -256,11 +256,11 @@ fn the_log_drops_its_oldest_entries() {
 fn debug_output_of_a_connect_action_does_not_contain_the_password() {
     let action = SelectedNetworkAction::Connect {
         network: secured("home", 80),
-        password: "hunter2".into(),
+        password: Some("hunter2".into()),
     };
 
     let shown = format!("{action:?}");
-    assert!(shown.contains("password: Secret(..)"), "{shown}");
+    assert!(shown.contains("password: Some(Secret(..))"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
 }
 
@@ -272,7 +272,7 @@ fn the_selected_action_carries_the_chosen_network() {
         harness.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
             network: known("home", 80),
-            password: Secret::default(),
+            password: None,
         })
     );
 }
@@ -286,7 +286,7 @@ fn actions_carry_the_raw_ssid() {
         saved.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
             network: known(RAW, 80),
-            password: Secret::default(),
+            password: None,
         })
     );
     saved.app.forget_selected_network();

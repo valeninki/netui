@@ -148,7 +148,8 @@ struct State {
     known: Vec<Known>,
     /// Registered agents, oldest first: the owner's unique name and the agent path.
     agents: Vec<(String, OwnedObjectPath)>,
-    /// Networks whose saved passphrase failed, so iwd asks again.
+    /// Networks whose passphrase failed. iwd asks for the next one, but only once: it forgets
+    /// this as soon as it asks, whatever comes of it (`network_connect_psk`).
     ask_again: BTreeSet<String>,
     /// Every call that changes something, in order.
     calls: Vec<String>,
@@ -163,6 +164,8 @@ struct State {
     configures_network: Option<bool>,
     /// Tells the `Connect` that is running that `Disconnect` was called.
     interrupt: Arc<Notify>,
+    /// Tells the `Connect` that waits for a passphrase that a network has gone.
+    lost: Arc<Notify>,
 }
 
 impl State {
@@ -446,6 +449,7 @@ impl RunningIwd {
         let mut state = self.mock.lock();
         let (station, network) = state.find_network(path).expect("network");
         state.stations[station].networks.remove(network);
+        state.lost.notify_waiters();
     }
 
     /// Change a station's state and announce it, as iwd does.
@@ -773,7 +777,7 @@ impl MockIwd {
         header: &Header<'_>,
         path: &str,
     ) -> Result<(), Failure> {
-        let (network, saved, ask_again, agent) = {
+        let (network, saved, agent) = {
             let mut state = self.lock();
             state.calls.push(format!("Connect {path}"));
             let (s, n) = state.find_network(path).ok_or_else(not_found)?;
@@ -792,7 +796,7 @@ impl MockIwd {
                 .find(|(owner, _)| Some(owner) == sender.as_ref())
                 .or_else(|| state.agents.first())
                 .cloned();
-            (network, saved, state.ask_again.contains(path), agent)
+            (network, saved, agent)
         };
 
         match network.kind {
@@ -802,7 +806,8 @@ impl MockIwd {
                 return Err(iwd_error("net.connman.iwd.NotConfigured", "Not configured"));
             }
             "psk" => {
-                let passphrase = match saved.filter(|_| !ask_again) {
+                let must_ask = self.lock().ask_again.remove(path);
+                let passphrase = match saved.filter(|_| !must_ask) {
                     Some(saved) => saved.to_owned(),
                     None => {
                         let (owner, agent) = agent.ok_or_else(|| {
@@ -834,18 +839,21 @@ impl MockIwd {
             self.drop_connection(connection, station).await?;
             {
                 let mut state = self.lock();
-                state.ask_again.remove(path);
                 if let Some((s, n)) = state.find_network(path) {
                     state.stations[s].state = "connected";
                     state.stations[s].networks[n].connected = true;
                 }
-                // A successful connection leaves a saved profile behind.
-                if state.known(network.ssid, network.kind).is_none() {
-                    state.known.push(Known {
+                // A successful connection leaves a saved profile with the passphrase that worked
+                // (`network_sync_settings`).
+                let known = state.known.iter_mut();
+                let mut same = known.filter(|k| k.ssid == network.ssid && k.kind == network.kind);
+                match same.next() {
+                    Some(known) => known.passphrase = network.passphrase,
+                    None => state.known.push(Known {
                         ssid: network.ssid,
                         kind: network.kind,
                         passphrase: network.passphrase,
-                    });
+                    }),
                 }
             }
             changed(connection, station, STATION, "State", "connected".into()).await?;
@@ -897,10 +905,16 @@ impl MockIwd {
         agent: &OwnedObjectPath,
         network: &str,
     ) -> Result<String, Failure> {
-        // `passphrase_callback` treats every error of the agent the same.
-        let passphrase = ask_agent(connection, owner, agent, network)
-            .await
-            .map_err(|_| iwd_error("net.connman.iwd.Aborted", "Operation aborted"))?;
+        let lost = self.lock().lost.clone();
+        let aborted = || iwd_error("net.connman.iwd.Aborted", "Operation aborted");
+        let passphrase = tokio::select! {
+            // `passphrase_callback` treats every error of the agent the same.
+            answer = ask_agent(connection, owner, agent, network) => {
+                answer.map_err(|_| aborted())?
+            }
+            // `network_unregister` cancels the request.
+            () = lost.notified() => return Err(aborted()),
+        };
         self.lock()
             .passphrases
             .push((network.to_owned(), passphrase.clone()));
