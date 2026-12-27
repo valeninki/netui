@@ -22,6 +22,7 @@ mod status;
 mod unkept;
 mod unknown_header;
 mod unresponsive;
+mod wifi_listener;
 mod wpa_supplicant_backend;
 
 use std::net::IpAddr;

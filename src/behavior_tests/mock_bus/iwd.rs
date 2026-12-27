@@ -157,6 +157,8 @@ struct State {
     passphrases: Vec<(String, String)>,
     /// Calls that iwd never answers: a method name, or a property name for `Get`.
     silent: BTreeSet<&'static str>,
+    /// Calls that iwd refuses, by the same names, with the message of the error.
+    failing: HashMap<&'static str, &'static str>,
     /// How long iwd takes to answer a call, after it has done what the call asks.
     delays: HashMap<&'static str, Duration>,
     radio: Radio,
@@ -415,6 +417,11 @@ impl RunningIwd {
         self.mock.lock().silent.insert(name);
     }
 
+    /// From now on, refuse calls to `name` with this message.
+    pub fn fail(&self, name: &'static str, message: &'static str) {
+        self.mock.lock().failing.insert(name, message);
+    }
+
     /// From now on, answer calls to `name` only after `delay`.
     pub fn delay(&self, name: &'static str, delay: Duration) {
         self.mock.lock().delays.insert(name, delay);
@@ -595,6 +602,10 @@ impl MockIwd {
         if silent {
             self.lock().calls.push(format!("{name} {path}"));
             return Ok(());
+        }
+        let failing = self.lock().failing.get(name.as_str()).copied();
+        if let Some(message) = failing {
+            return Err(iwd_error("net.connman.iwd.Failed", message));
         }
         let body = call.body();
         let no_arguments = body.signature().to_string().is_empty();

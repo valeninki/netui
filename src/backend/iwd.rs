@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -18,16 +13,14 @@ use zbus::{
     interface, proxy, proxy::CacheProperties,
 };
 
-use crate::{
-    app::{BackendEvent, Source},
-    secret::Secret,
-};
+use crate::{app::BackendEvent, secret::Secret};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
     add_network,
     bus::{Cancel, Timeouts, within},
-    call_error, no_saved_profile, send_failure, send_no_answer, unless_gone,
+    call_error, no_saved_profile, unless_gone,
+    wifi_listener::{self, RETRY_DELAY, WatchedWifi, WifiState},
 };
 
 pub const IWD_SERVICE: &str = "net.connman.iwd";
@@ -35,11 +28,6 @@ pub const IWD_SERVICE: &str = "net.connman.iwd";
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";
 const PASSWORD_AGENT_PATH: &str = "/org/netui/IwdPasswordAgent";
 const STATION_INTERFACE: &str = "net.connman.iwd.Station";
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const EMPTY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const SCAN_REQUEST_INTERVAL: Duration = Duration::from_secs(10);
-const SCAN_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long to give iwd to end a canceled `Connect` before asking again.
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -255,176 +243,9 @@ impl IwdBackend {
     pub fn spawn_listener(
         &self,
         sender: mpsc::Sender<BackendEvent>,
-        mut actions_ended: watch::Receiver<u64>,
+        actions_ended: watch::Receiver<u64>,
     ) -> JoinHandle<()> {
-        let backend = self.clone();
-
-        tokio::spawn(async move {
-            let mut last_scan = None;
-
-            loop {
-                match backend.is_wifi_active().await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        last_scan = None;
-                        if !send_wifi_turned_off(&sender).await {
-                            return;
-                        }
-                        tokio::time::sleep(EMPTY_REFRESH_INTERVAL).await;
-                        continue;
-                    }
-                    Err(error) if wifi_is_off_error(&error) => {
-                        last_scan = None;
-                        if !send_wifi_turned_off(&sender).await {
-                            return;
-                        }
-                        tokio::time::sleep(EMPTY_REFRESH_INTERVAL).await;
-                        continue;
-                    }
-                    Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, Source::Wifi, error).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    Err(error) => {
-                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                }
-
-                let mut scan_active = backend.is_scan_running().await.unwrap_or(false);
-                let scan_due = last_scan
-                    .map(|instant: Instant| instant.elapsed() >= SCAN_REQUEST_INTERVAL)
-                    .unwrap_or(true);
-
-                if !scan_active && scan_due {
-                    if sender
-                        .send(BackendEvent::WifiScanStateChanged(true))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    last_scan = Some(Instant::now());
-
-                    match backend.scan().await {
-                        Ok(()) => scan_active = true,
-                        Err(error) if scan_in_progress(&error) => scan_active = true,
-                        Err(error) if wifi_is_off_error(&error) => {
-                            last_scan = None;
-                            if !send_wifi_turned_off(&sender).await {
-                                return;
-                            }
-                            tokio::time::sleep(EMPTY_REFRESH_INTERVAL).await;
-                            continue;
-                        }
-                        Err(error) if error.is_timeout() => {
-                            if !send_no_answer(&sender, Source::WifiScan, error).await {
-                                return;
-                            }
-                            tokio::time::sleep(RETRY_DELAY).await;
-                            continue;
-                        }
-                        Err(error) => {
-                            if !send_failure(
-                                &sender,
-                                Source::WifiScan,
-                                format!("Wi-Fi scan request failed: {error}"),
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                        }
-                    }
-
-                    if scan_active {
-                        let recovered = BackendEvent::Recovered(Source::WifiScan);
-                        if sender.send(recovered).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-
-                let actions_seen = *actions_ended.borrow_and_update();
-                let refresh_interval = match backend.get_networks().await {
-                    Ok(networks) => {
-                        let refresh_interval = if networks.is_empty() {
-                            EMPTY_REFRESH_INTERVAL
-                        } else {
-                            REFRESH_INTERVAL
-                        };
-                        if sender
-                            .send(BackendEvent::WifiNetworksUpdated {
-                                networks,
-                                actions_seen,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        refresh_interval
-                    }
-                    Err(error) if wifi_is_off_error(&error) => {
-                        last_scan = None;
-                        if !send_wifi_turned_off(&sender).await {
-                            return;
-                        }
-                        EMPTY_REFRESH_INTERVAL
-                    }
-                    Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, Source::Wifi, error).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    Err(error) => {
-                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
-                            return;
-                        }
-                        RETRY_DELAY
-                    }
-                };
-
-                let scan_active = backend.is_scan_running().await.unwrap_or(scan_active);
-                if sender
-                    .send(BackendEvent::WifiScanStateChanged(scan_active))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let refresh_interval = if scan_active {
-                    SCAN_POLL_INTERVAL
-                } else {
-                    refresh_interval
-                };
-
-                let change =
-                    tokio::time::timeout(refresh_interval, backend.wait_for_station_change());
-                let change = tokio::select! {
-                    change = change => change,
-                    // The list may have been read before the action took effect.
-                    _ = actions_ended.changed() => continue,
-                };
-                match change {
-                    Ok(Ok(())) | Err(_) => {}
-                    Ok(Err(error)) => {
-                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                    }
-                }
-            }
-        })
+        wifi_listener::spawn(self.clone(), sender, actions_ended)
     }
 
     async fn station_paths(&self) -> Result<Vec<String>, BackendError> {
@@ -479,22 +300,6 @@ impl IwdBackend {
             .build()
             .await
             .map_err(dbus_error)
-    }
-
-    async fn is_scan_running(&self) -> Result<bool, BackendError> {
-        for station_path in self.station_paths().await? {
-            if self
-                .station_proxy(&station_path)
-                .await?
-                .scanning()
-                .await
-                .map_err(dbus_error)?
-            {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
     }
 
     async fn is_wifi_active(&self) -> Result<bool, BackendError> {
@@ -802,8 +607,43 @@ impl IwdBackend {
             )),
         }
     }
+}
 
-    async fn wait_for_station_change(&self) -> Result<(), BackendError> {
+#[async_trait]
+impl WatchedWifi for IwdBackend {
+    async fn state(&self) -> Result<WifiState, BackendError> {
+        match self.is_wifi_active().await {
+            Ok(true) => Ok(WifiState::On {
+                // iwd has just answered, so not knowing this is no reason to stop.
+                scanning: self.is_scan_running().await.unwrap_or(false),
+            }),
+            Ok(false) => Ok(WifiState::Off),
+            Err(error) if Self::means_off(&error) => Ok(WifiState::Off),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn is_scan_running(&self) -> Result<bool, BackendError> {
+        for station_path in self.station_paths().await? {
+            if self
+                .station_proxy(&station_path)
+                .await?
+                .scanning()
+                .await
+                .map_err(dbus_error)?
+            {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn means_off(error: &BackendError) -> bool {
+        wifi_is_off_error(error)
+    }
+
+    async fn wait_for_change(&self) -> Result<(), BackendError> {
         let mut changes = FuturesUnordered::new();
 
         for path in self.station_paths().await? {
@@ -994,14 +834,6 @@ fn iwd_security(network_type: &str) -> WifiSecurity {
 
 fn dbus_error(error: impl Into<zbus::Error>) -> BackendError {
     call_error("iwd", error)
-}
-
-fn scan_in_progress(error: &BackendError) -> bool {
-    matches!(error, BackendError::Operation(message) if message.contains("InProgress"))
-}
-
-async fn send_wifi_turned_off(sender: &mpsc::Sender<BackendEvent>) -> bool {
-    sender.send(BackendEvent::WifiTurnedOff).await.is_ok()
 }
 
 fn wifi_is_off_error(error: &BackendError) -> bool {

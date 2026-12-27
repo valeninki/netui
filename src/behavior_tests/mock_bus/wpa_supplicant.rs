@@ -1,11 +1,12 @@
-//! A mock of the parts of wpa_supplicant 2.12 that netui uses to list and forget networks.
+//! A mock of the parts of wpa_supplicant 2.12 that netui uses to scan, list and forget networks.
 //!
 //! Names, signatures and values follow `wpa_supplicant/dbus/dbus_new.c`,
 //! `dbus_new_handlers.c` and `config.c`. netui reaches these objects through properties and
 //! never introspects them, so zbus's object server can stand in for the real service.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::pending,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -98,6 +99,10 @@ struct State {
     calls: Vec<String>,
     /// How long `RemoveNetwork` takes to answer.
     remove_delay: Duration,
+    /// Methods and properties of an interface that are never answered.
+    silent: BTreeSet<&'static str>,
+    /// What `Scan` fails with.
+    scan_error: Option<&'static str>,
 }
 
 struct Interface {
@@ -106,10 +111,37 @@ struct Interface {
     state: Arc<Mutex<State>>,
 }
 
+impl Interface {
+    async fn unless_silent(&self, name: &str) {
+        let silent = self.state.lock().expect("mock state").silent.contains(name);
+        if silent {
+            pending().await
+        }
+    }
+}
+
 #[interface(name = "fi.w1.wpa_supplicant1.Interface")]
 impl Interface {
+    /// The scan is over at once, so `Scanning` is never true.
+    async fn scan(&self, _args: Properties) -> fdo::Result<()> {
+        self.unless_silent("Scan").await;
+        let mut state = self.state.lock().expect("mock state");
+        state.calls.push(format!("Scan {}", self.index));
+        match state.scan_error {
+            Some(error) => Err(fdo::Error::Failed(error.into())),
+            None => Ok(()),
+        }
+    }
+
+    #[zbus(property)]
+    async fn scanning(&self) -> bool {
+        self.unless_silent("Scanning").await;
+        false
+    }
+
     #[zbus(property, name = "BSSs")]
-    fn bsses(&self) -> Vec<OwnedObjectPath> {
+    async fn bsses(&self) -> Vec<OwnedObjectPath> {
+        self.unless_silent("BSSs").await;
         (0..self.bsses)
             .map(|number| path(format!("{}/BSSs/{number}", interface_path(self.index))))
             .collect()
@@ -224,6 +256,27 @@ impl MockWpaSupplicant {
         server.at(path, Profile(saved)).await.expect("profile");
         let mut state = self.state.lock().expect("mock state");
         state.profiles.insert((interface, number), saved);
+    }
+
+    /// From now on, never answer calls to this method or property of an interface.
+    pub fn silence(&self, name: &'static str) {
+        let mut state = self.state.lock().expect("mock state");
+        state.silent.insert(name);
+    }
+
+    /// From now on, `Scan` fails with this message.
+    pub fn fail_scans(&self, error: &'static str) {
+        self.state.lock().expect("mock state").scan_error = Some(error);
+    }
+
+    /// Announce that a scan has ended, as wpa_supplicant does.
+    pub async fn announce_scan(&self, interface: u32) {
+        let path = interface_path(interface);
+        let interface = "fi.w1.wpa_supplicant1.Interface";
+        self.connection
+            .emit_signal(None::<&str>, path, interface, "ScanDone", &true)
+            .await
+            .expect("signal");
     }
 
     pub fn delay_removal(&self, delay: Duration) {

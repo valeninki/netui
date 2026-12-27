@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, future::Future, pin::Pin};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -13,22 +8,19 @@ use tokio::{
 };
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy, proxy::CacheProperties};
 
-use crate::app::{BackendEvent, Source};
+use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
-    add_network, bus::Cancel, call_error, generic_error, no_saved_profile, send_failure,
-    send_no_answer, unless_gone,
+    add_network,
+    bus::Cancel,
+    call_error, generic_error, no_saved_profile, unless_gone,
+    wifi_listener::{self, WatchedWifi, WifiState},
 };
 
 pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
 
 const WPA_SUPPLICANT_PATH: &str = "/fi/w1/wpa_supplicant1";
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const EMPTY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const SCAN_REQUEST_INTERVAL: Duration = Duration::from_secs(10);
-const SCAN_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[proxy(
     interface = "fi.w1.wpa_supplicant1",
@@ -133,135 +125,9 @@ impl WpaSupplicantBackend {
     pub fn spawn_listener(
         &self,
         sender: mpsc::Sender<BackendEvent>,
-        mut actions_ended: watch::Receiver<u64>,
+        actions_ended: watch::Receiver<u64>,
     ) -> JoinHandle<()> {
-        let backend = self.clone();
-
-        tokio::spawn(async move {
-            let mut last_scan = None;
-
-            loop {
-                let mut scan_active = match backend.is_scan_running().await {
-                    Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, Source::Wifi, error).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    scanning => scanning.unwrap_or(false),
-                };
-                let scan_due = last_scan
-                    .map(|instant: Instant| instant.elapsed() >= SCAN_REQUEST_INTERVAL)
-                    .unwrap_or(true);
-
-                if !scan_active && scan_due {
-                    if sender
-                        .send(BackendEvent::WifiScanStateChanged(true))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    last_scan = Some(Instant::now());
-
-                    match backend.scan().await {
-                        Ok(()) => scan_active = true,
-                        Err(error) if scan_in_progress(&error) => scan_active = true,
-                        Err(error) if error.is_timeout() => {
-                            if !send_no_answer(&sender, Source::WifiScan, error).await {
-                                return;
-                            }
-                            tokio::time::sleep(RETRY_DELAY).await;
-                            continue;
-                        }
-                        Err(error) => {
-                            if !send_failure(
-                                &sender,
-                                Source::WifiScan,
-                                format!("Wi-Fi scan request failed: {error}"),
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                        }
-                    }
-
-                    if scan_active {
-                        let recovered = BackendEvent::Recovered(Source::WifiScan);
-                        if sender.send(recovered).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-
-                let actions_seen = *actions_ended.borrow_and_update();
-                let refresh_interval = match backend.get_networks().await {
-                    Ok(networks) => {
-                        let refresh_interval = if networks.is_empty() {
-                            EMPTY_REFRESH_INTERVAL
-                        } else {
-                            REFRESH_INTERVAL
-                        };
-                        if sender
-                            .send(BackendEvent::WifiNetworksUpdated {
-                                networks,
-                                actions_seen,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        refresh_interval
-                    }
-                    Err(error) if error.is_timeout() => {
-                        if !send_no_answer(&sender, Source::Wifi, error).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    Err(error) => {
-                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
-                            return;
-                        }
-                        RETRY_DELAY
-                    }
-                };
-
-                let scan_active = backend.is_scan_running().await.unwrap_or(scan_active);
-                if sender
-                    .send(BackendEvent::WifiScanStateChanged(scan_active))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let refresh_interval = if scan_active {
-                    SCAN_POLL_INTERVAL
-                } else {
-                    refresh_interval
-                };
-
-                let change = tokio::time::timeout(refresh_interval, backend.wait_for_change());
-                let change = tokio::select! {
-                    change = change => change,
-                    // The list may have been read before the action took effect.
-                    _ = actions_ended.changed() => continue,
-                };
-                match change {
-                    Ok(Ok(())) | Err(_) => {}
-                    Ok(Err(error)) => {
-                        if !send_failure(&sender, Source::Wifi, error.to_string()).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                    }
-                }
-            }
-        })
+        wifi_listener::spawn(self.clone(), sender, actions_ended)
     }
 
     async fn manager_proxy(&self) -> Result<WpaSupplicantProxy<'_>, BackendError> {
@@ -306,6 +172,38 @@ impl WpaSupplicantBackend {
             .map_err(dbus_error)
     }
 
+    /// The saved profiles of one interface.
+    async fn profiles(
+        &self,
+        interface: &WpaInterfaceProxy<'_>,
+    ) -> Result<Vec<(OwnedObjectPath, Profile)>, BackendError> {
+        let mut profiles = Vec::new();
+        for path in interface.networks().await.map_err(dbus_error)? {
+            let network = self.network_proxy(path.clone()).await?;
+            let properties = network.properties().await.map_err(dbus_error);
+            let Some(properties) = unless_gone(properties)? else {
+                continue;
+            };
+            if let Some(profile) = Profile::from_properties(&properties) {
+                profiles.push((path, profile));
+            }
+        }
+        Ok(profiles)
+    }
+}
+
+#[async_trait]
+impl WatchedWifi for WpaSupplicantBackend {
+    /// Never `Off`: without an interface, the scan request fails and says so.
+    async fn state(&self) -> Result<WifiState, BackendError> {
+        match self.is_scan_running().await {
+            Err(error) if error.is_timeout() => Err(error),
+            scanning => Ok(WifiState::On {
+                scanning: scanning.unwrap_or(false),
+            }),
+        }
+    }
+
     async fn is_scan_running(&self) -> Result<bool, BackendError> {
         let manager = self.manager_proxy().await?;
 
@@ -324,23 +222,8 @@ impl WpaSupplicantBackend {
         Ok(false)
     }
 
-    /// The saved profiles of one interface.
-    async fn profiles(
-        &self,
-        interface: &WpaInterfaceProxy<'_>,
-    ) -> Result<Vec<(OwnedObjectPath, Profile)>, BackendError> {
-        let mut profiles = Vec::new();
-        for path in interface.networks().await.map_err(dbus_error)? {
-            let network = self.network_proxy(path.clone()).await?;
-            let properties = network.properties().await.map_err(dbus_error);
-            let Some(properties) = unless_gone(properties)? else {
-                continue;
-            };
-            if let Some(profile) = Profile::from_properties(&properties) {
-                profiles.push((path, profile));
-            }
-        }
-        Ok(profiles)
+    fn means_off(_error: &BackendError) -> bool {
+        false
     }
 
     async fn wait_for_change(&self) -> Result<(), BackendError> {
@@ -621,10 +504,6 @@ fn key_management_security(name: &str) -> WifiSecurity {
 
 fn dbus_error(error: zbus::Error) -> BackendError {
     call_error("wpa_supplicant", error)
-}
-
-fn scan_in_progress(error: &BackendError) -> bool {
-    matches!(error, BackendError::Operation(message) if message.contains("InProgress"))
 }
 
 #[cfg(test)]
