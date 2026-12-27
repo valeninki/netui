@@ -18,7 +18,10 @@ use tokio::{
 };
 use zbus::{Connection, OwnedObjectPath, fdo::DBusProxy, names::BusName};
 
-use crate::app::{BackendEvent, Source};
+use crate::{
+    app::{BackendEvent, Source},
+    secret::Secret,
+};
 
 pub use netui_helper::DnsOverTlsMode;
 
@@ -304,7 +307,7 @@ pub trait WifiBackend: Send + Sync {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: String,
+        password: Secret,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError>;
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
@@ -338,7 +341,7 @@ impl ActiveWifiBackend {
 pub async fn initiate_connection(
     bus: &Bus,
     network: &WifiNetwork,
-    password: String,
+    password: Secret,
     cancel: &mut Cancel,
 ) -> Result<(), BackendError> {
     // The backend applies the shorter limits itself. This one only has to outlast them, so
@@ -426,7 +429,7 @@ impl WifiBackend for ActiveWifiBackend {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: String,
+        password: Secret,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         match self {

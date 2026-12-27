@@ -7,6 +7,7 @@ use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
     app::{BackendEvent, SelectedNetworkAction, Source},
     backend::Ipv4Method,
+    secret::Secret,
 };
 
 fn status(harness: &Harness) -> (&str, bool) {
@@ -252,13 +253,15 @@ fn the_log_drops_its_oldest_entries() {
 }
 
 #[test]
-fn s5_debug_output_of_a_connect_action_contains_the_password() {
+fn debug_output_of_a_connect_action_does_not_contain_the_password() {
     let action = SelectedNetworkAction::Connect {
         network: secured("home", 80),
         password: "hunter2".into(),
     };
 
-    assert!(format!("{action:?}").contains("hunter2"));
+    let shown = format!("{action:?}");
+    assert!(shown.contains("password: Secret(..)"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
 }
 
 #[test]
@@ -269,7 +272,7 @@ fn the_selected_action_carries_the_chosen_network() {
         harness.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
             network: known("home", 80),
-            password: String::new(),
+            password: Secret::default(),
         })
     );
 }
@@ -283,7 +286,7 @@ fn actions_carry_the_raw_ssid() {
         saved.app.toggle_selected_network(),
         Some(SelectedNetworkAction::Connect {
             network: known(RAW, 80),
-            password: String::new(),
+            password: Secret::default(),
         })
     );
     saved.app.forget_selected_network();
@@ -307,7 +310,7 @@ fn actions_carry_the_raw_ssid() {
     assert_eq!(unknown.app.toggle_selected_network(), None);
     assert_eq!(
         unknown.app.submit_password(),
-        Some((secured(RAW, 80), String::new()))
+        Some((secured(RAW, 80), Secret::default()))
     );
 }
 

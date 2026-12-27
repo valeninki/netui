@@ -33,7 +33,9 @@ use crate::{
         bus::{Bus, Timeouts},
     },
     connect::undo_leftovers,
-    handle_terminal_event, run_app, start_connection, terminal,
+    handle_terminal_event, run_app,
+    secret::Secret,
+    start_connection, terminal,
 };
 
 pub const OFF: Settings = Settings {
@@ -228,7 +230,7 @@ fn run_netui(
     std::thread::scope(|scope| {
         let screen = scope.spawn(move || {
             Runtime::new().expect("a runtime").block_on(async move {
-                start_connection(&mut app, network, String::new());
+                start_connection(&mut app, network, Secret::default());
                 let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
                 let quit = run_app(&mut terminal, app, || Ok(keys()));
                 let quit = tokio::time::timeout(limit, quit).await;
@@ -604,7 +606,7 @@ fn netui_in_a_process_of_its_own() {
         list_networks(&mut app, networks.clone());
         // Its mode is Off without a saved profile.
         let eduroam = networks.into_iter().find(|row| row.ssid == "eduroam");
-        start_connection(&mut app, eduroam.expect("eduroam"), String::new());
+        start_connection(&mut app, eduroam.expect("eduroam"), Secret::default());
         while !matches!(app.input_mode(), InputMode::Keep { .. }) {
             let event = app.recv_backend_event().await.expect("an event");
             app.apply_backend_event(event);

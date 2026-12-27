@@ -386,12 +386,14 @@ dependencies = [
  "futures-util",
  "netui-helper",
  "ratatui",
+ "serde",
  "serde_json",
  "signal-hook",
  "thiserror",
  "tokio",
  "unicode-width 0.2.0",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -1080,6 +1082,12 @@ checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zmij"

@@ -30,9 +30,10 @@ use crate::{
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory, require_mode},
         unkept::{ModeTrial, UnkeptModes, forget_leftover, leftovers},
     },
+    secret::Secret,
 };
 
-pub fn start_connection(app: &mut App, network: WifiNetwork, password: String) {
+pub fn start_connection(app: &mut App, network: WifiNetwork, password: Secret) {
     let wanted = app.wanted_profile(&network);
     let Some(mut cancel) = app.begin_backend_action() else {
         return;
@@ -296,7 +297,7 @@ impl Connection {
         self.send(BackendEvent::ActionProgress(text.into())).await;
     }
 
-    async fn join(&self, password: String, cancel: &mut Cancel) -> Result<(), BackendError> {
+    async fn join(&self, password: Secret, cancel: &mut Cancel) -> Result<(), BackendError> {
         initiate_connection(&self.bus, &self.network, password, cancel).await
     }
 
@@ -345,7 +346,7 @@ impl Connection {
 
     /// Without a profile. `doubt` is why the network may have one after all. Also ends the
     /// action.
-    async fn connect(&self, password: String, doubt: Option<String>, cancel: &mut Cancel) {
+    async fn connect(&self, password: Secret, doubt: Option<String>, cancel: &mut Cancel) {
         let result = self.join(password, cancel).await;
         let is_connected = result.is_ok();
         let mut outcome = self.connected();
@@ -371,7 +372,7 @@ impl Connection {
 
     async fn connect_with_profile(
         &self,
-        password: String,
+        password: Secret,
         cancel: &mut Cancel,
     ) -> Result<String, String> {
         let mut trial = None;

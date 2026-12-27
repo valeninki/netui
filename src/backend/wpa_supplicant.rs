@@ -13,7 +13,10 @@ use tokio::{
 };
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy, proxy::CacheProperties};
 
-use crate::app::{BackendEvent, Source};
+use crate::{
+    app::{BackendEvent, Source},
+    secret::Secret,
+};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
@@ -472,7 +475,7 @@ impl WifiBackend for WpaSupplicantBackend {
     async fn initiate_connection(
         &self,
         _network: &WifiNetwork,
-        _password: String,
+        _password: Secret,
         _cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         Err(cannot_connect())

@@ -1,0 +1,107 @@
+//! What is left of a passphrase in the memory of netui.
+//!
+//! This looks at all of it, as a core dump would. Only the part of netui is tested. The copies
+//! that zbus and crossterm make are listed in `AUDIT.md` under S5.
+
+use std::{fs, fs::File, os::unix::fs::FileExt};
+
+use crossterm::event::KeyCode;
+use zeroize::Zeroizing;
+
+use super::{Harness, secured};
+
+/// Longer than what the field has room for at first, so that it has to grow.
+const LENGTH: usize = 200;
+const FRAGMENT: usize = 16;
+/// Where the fragments begin that are looked for. Not at 0, because the allocator writes its own
+/// data over the first bytes of what is freed.
+const FRAGMENTS: [usize; 4] = [16, 40, 100, LENGTH - FRAGMENT];
+
+/// The passphrase, one letter at a time. The test must not hold the text itself, or it would find
+/// that.
+fn letter(position: usize) -> u8 {
+    b'a' + ((position * position * 7 + position * 3 + 5) % 26) as u8
+}
+
+fn has_fragment(memory: &[u8]) -> bool {
+    memory.windows(FRAGMENT).any(|window| {
+        FRAGMENTS.iter().any(|start| {
+            window
+                .iter()
+                .enumerate()
+                .all(|(offset, byte)| *byte == letter(start + offset))
+        })
+    })
+}
+
+/// Whether any memory that netui can write to holds a part of the passphrase.
+fn passphrase_is_in_memory() -> bool {
+    let maps = fs::read_to_string("/proc/self/maps").expect("the list of mappings");
+    let memory = File::open("/proc/self/mem").expect("the memory");
+    // Wiped, or the next search would find what this one has read.
+    let mut chunk = Zeroizing::new(vec![0; 1 << 16]);
+
+    for line in maps.lines() {
+        let mut columns = line.split_ascii_whitespace();
+        let (Some(range), Some(access)) = (columns.next(), columns.next()) else {
+            continue;
+        };
+        if !access.starts_with("rw") {
+            continue;
+        }
+        let (start, end) = range.split_once('-').expect("a range");
+        let address = |text| u64::from_str_radix(text, 16).expect("an address");
+        let (mut start, end) = (address(start), address(end));
+        while start < end {
+            let length = chunk.len().min((end - start) as usize);
+            // The other tests go on meanwhile, so a mapping can be gone.
+            if memory.read_exact_at(&mut chunk[..length], start).is_err() {
+                break;
+            }
+            if has_fragment(&chunk[..length]) {
+                return true;
+            }
+            if start + length as u64 == end {
+                break;
+            }
+            // A fragment can lie across the border of two chunks.
+            start += (length - FRAGMENT) as u64;
+        }
+    }
+    false
+}
+
+/// One test for all of it. Two at a time would find the passphrase of each other.
+#[test]
+fn a_passphrase_is_gone_from_memory_after_its_prompt() {
+    let type_passphrase = || {
+        let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+        harness.press(KeyCode::Enter);
+        for position in 0..LENGTH {
+            harness.press(KeyCode::Char(letter(position).into()));
+        }
+        harness
+    };
+    assert!(!passphrase_is_in_memory(), "before it was typed");
+
+    let mut canceled = type_passphrase();
+    assert!(passphrase_is_in_memory(), "the search does not work");
+    canceled.press(KeyCode::Esc);
+    assert!(!passphrase_is_in_memory(), "after Esc");
+
+    let mut deleted = type_passphrase();
+    for _ in 0..LENGTH {
+        deleted.press(KeyCode::Backspace);
+    }
+    deleted.press(KeyCode::Enter);
+    drop(deleted);
+    assert!(!passphrase_is_in_memory(), "after deleting it");
+
+    let mut submitted = type_passphrase();
+    submitted.press(KeyCode::Enter);
+    assert_eq!(submitted.spawned(), 1);
+    assert!(passphrase_is_in_memory(), "the connection needs it");
+    // Drops the task that connects.
+    drop(submitted);
+    assert!(!passphrase_is_in_memory(), "after the connection");
+}

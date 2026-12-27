@@ -3,6 +3,7 @@ mod backend;
 #[cfg(test)]
 mod behavior_tests;
 mod connect;
+mod secret;
 mod terminal;
 mod text;
 

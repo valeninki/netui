@@ -22,6 +22,7 @@ use crate::{
         resolved::ChangedAdapters,
         unkept::UnkeptModes,
     },
+    secret::Secret,
     text::sanitize,
 };
 
@@ -249,11 +250,11 @@ impl ConfigTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SelectedNetworkAction {
     Connect {
         network: WifiNetwork,
-        password: String,
+        password: Secret,
     },
     Disconnect {
         network: WifiNetwork,
@@ -308,7 +309,7 @@ pub struct App {
     changed_adapters: ChangedAdapters,
     unkept_modes: UnkeptModes,
     input_mode: InputMode,
-    input_buffer: String,
+    input_buffer: Secret,
     edit_config: WifiConfig,
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
     /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
@@ -356,7 +357,7 @@ impl App {
             changed_adapters: ChangedAdapters::default(),
             unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
-            input_buffer: String::new(),
+            input_buffer: Secret::default(),
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
             kept_profiles: HashMap::new(),
@@ -647,11 +648,11 @@ impl App {
             self.notify(format!("Connecting to {}...", network.ssid));
             return Some(SelectedNetworkAction::Connect {
                 network,
-                password: String::new(),
+                password: Secret::default(),
             });
         }
 
-        self.input_buffer.clear();
+        self.input_buffer = Secret::for_typing();
         self.notify(format!("Enter password for {}", network.ssid));
         self.input_mode = InputMode::Input { network };
         None
@@ -670,7 +671,7 @@ impl App {
     }
 
     pub fn input_buffer(&self) -> &str {
-        &self.input_buffer
+        self.input_buffer.expose()
     }
 
     pub fn push_input_character(&mut self, character: char) {
@@ -705,7 +706,7 @@ impl App {
         }
     }
 
-    pub fn submit_password(&mut self) -> Option<(WifiNetwork, String)> {
+    pub fn submit_password(&mut self) -> Option<(WifiNetwork, Secret)> {
         let InputMode::Input { network } = &self.input_mode else {
             return None;
         };
@@ -720,7 +721,7 @@ impl App {
 
     pub fn cancel_password_input(&mut self) {
         if matches!(&self.input_mode, InputMode::Input { .. }) {
-            self.input_buffer.clear();
+            self.input_buffer = Secret::default();
             self.input_mode = InputMode::Normal;
             self.notify("Connection canceled");
         }

@@ -10,6 +10,7 @@ mod iwd_backend;
 mod kept;
 mod keys;
 mod log_view;
+mod memory;
 mod mock_bus;
 mod networkd_backend;
 mod profiles;

@@ -7,16 +7,20 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde::{Serialize, Serializer};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
 use zbus::{
-    Connection, DBusError, OwnedObjectPath, OwnedVariant, fdo::PropertiesProxy, interface, proxy,
-    proxy::CacheProperties,
+    Connection, DBusError, OwnedObjectPath, OwnedVariant, Signature, Type, fdo::PropertiesProxy,
+    interface, proxy, proxy::CacheProperties,
 };
 
-use crate::app::{BackendEvent, Source};
+use crate::{
+    app::{BackendEvent, Source},
+    secret::Secret,
+};
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, WifiBackend, WifiNetwork, WifiSecurity, add_network,
@@ -124,21 +128,40 @@ enum AgentError {
     Canceled,
 }
 
+/// The passphrase as the reply to iwd. The only place where the text leaves its [`Secret`]: zbus
+/// copies it into the message, and drops this once the message is sent. It does not overwrite the
+/// message.
+struct PassphraseReply(Secret);
+
+impl Serialize for PassphraseReply {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.expose())
+    }
+}
+
+impl Type for PassphraseReply {
+    const SIGNATURE: &'static Signature = <str as Type>::SIGNATURE;
+}
+
 /// iwd asks it for the passphrase of a network. If another program without an agent connects to
 /// a network, iwd can ask this one too, so it answers only for the network that netui is joining.
 struct PasswordAgent {
     network: OwnedObjectPath,
     /// `None` once it was handed out. iwd asks at most once per attempt.
-    password: Option<String>,
+    password: Option<Secret>,
 }
 
 #[interface(name = "net.connman.iwd.Agent")]
 impl PasswordAgent {
-    async fn request_passphrase(&mut self, network: OwnedObjectPath) -> Result<String, AgentError> {
+    async fn request_passphrase(
+        &mut self,
+        network: OwnedObjectPath,
+    ) -> Result<PassphraseReply, AgentError> {
         if network != self.network {
             return Err(AgentError::Canceled);
         }
-        self.password.take().ok_or(AgentError::Canceled)
+        let password = self.password.take().ok_or(AgentError::Canceled)?;
+        Ok(PassphraseReply(password))
     }
 }
 
@@ -460,7 +483,7 @@ impl IwdBackend {
     async fn connect_network(
         &self,
         target: &WifiNetwork,
-        password: String,
+        password: Secret,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         let prepare = within(
@@ -493,7 +516,7 @@ impl IwdBackend {
     async fn prepare_to_join<'a>(
         &'a self,
         target: &'a WifiNetwork,
-        password: String,
+        password: Secret,
     ) -> Result<(IwdStationProxy<'a>, IwdNetworkProxy<'a>), BackendError> {
         let station = self.station_proxy(&target.objects.adapter).await?;
         let listed = station.get_ordered_networks().await.map_err(dbus_error)?;
@@ -750,7 +773,7 @@ impl WifiBackend for IwdBackend {
     async fn initiate_connection(
         &self,
         network: &WifiNetwork,
-        password: String,
+        password: Secret,
         cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
         self.connect_network(network, password, cancel).await

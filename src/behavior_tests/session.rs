@@ -24,7 +24,9 @@ use crate::{
         bus::{Bus, Timeouts},
         detect_wifi_backend,
     },
-    handle_terminal_event, render, start_connection, start_disconnection,
+    handle_terminal_event, render,
+    secret::Secret,
+    start_connection, start_disconnection,
 };
 
 pub const TIMEOUTS: Timeouts = Timeouts {
@@ -258,7 +260,7 @@ impl Session {
 
     pub fn start_connection(&mut self, ssid: &str) {
         let network = self.network(ssid);
-        start_connection(&mut self.app, network, String::new());
+        start_connection(&mut self.app, network, Secret::default());
     }
 
     /// Fails if netui asks about the profile.
