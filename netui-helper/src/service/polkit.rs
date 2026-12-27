@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 
 use zbus::{
-    Connection,
+    Connection, Variant,
     fdo::{self, DBusProxy},
     message::{Flags, Header},
     names::UniqueName,
     proxy,
-    zvariant::Value,
 };
 
 use super::{Error, Limits, questions::Questions, systemd::within};
@@ -21,7 +20,7 @@ pub const ACTION: &str = "dev.valentinus.netui1.change-profile";
 /// Lets polkit ask a person.
 const ALLOW_USER_INTERACTION: u32 = 1;
 
-type Subject<'a> = (&'a str, HashMap<&'a str, Value<'a>>);
+type Subject<'a> = (&'a str, HashMap<&'a str, Variant<'a>>);
 
 /// Whether the caller is authorized, whether it could be after asking a person, and details.
 type Answer = (bool, bool, HashMap<String, String>);
@@ -87,7 +86,7 @@ impl Polkit {
             "system-bus-name",
             HashMap::from([("name", caller.as_str().into())]),
         );
-        let flags = if call.flags().contains(Flags::AllowInteractiveAuth) {
+        let flags = if call.flags().contains(Flags::ALLOW_INTERACTIVE_AUTH) {
             ALLOW_USER_INTERACTION
         } else {
             0

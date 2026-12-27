@@ -23,10 +23,7 @@ use std::{
 use netui_helper::{InterfaceName, Link, Profile, Ssid, store};
 use serde_json::json;
 use zbus::{
-    Connection, Message,
-    fdo::DBusProxy,
-    message::Flags,
-    zvariant::{ObjectPath, OwnedObjectPath, Value},
+    Connection, Message, ObjectPath, OwnedObjectPath, Variant, fdo::DBusProxy, message::Flags,
 };
 
 use super::{Failure, PrivateBus};
@@ -520,7 +517,7 @@ async fn dispatch(
     connection.reply_error(&header, failure.0, &failure.1).await
 }
 
-fn property(state: &State, path: &str, interface: &str, name: &str) -> Value<'static> {
+fn property(state: &State, path: &str, interface: &str, name: &str) -> Variant<'static> {
     let setup = &state.setup;
     let own = state.servers();
     let other = Vec::from_iter(setup.other_link.map(|_| SERVER));
@@ -583,7 +580,7 @@ fn set(
 ) -> Option<Result<(), Failure>> {
     let mut state = lock(state);
     let flags = call.primary_header().flags();
-    let activates = if flags.contains(Flags::NoAutoStart) {
+    let activates = if flags.contains(Flags::NO_AUTO_START) {
         ""
     } else {
         " and may start it"
@@ -628,7 +625,7 @@ pub(super) fn ask_polkit(polkit: Polkit, call: &Message) -> Option<Result<(), Fa
     let may_ask = call
         .primary_header()
         .flags()
-        .contains(Flags::AllowInteractiveAuth);
+        .contains(Flags::ALLOW_INTERACTIVE_AUTH);
     match polkit {
         Polkit::Denies => Some(Err(Failure(
             "org.freedesktop.DBus.Error.AccessDenied",

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use netui_helper::{DnsOverTlsMode, Link, Profile, service::STOPPING};
+use netui_helper::{DnsOverTlsMode, Link, Profile, bus_error, service::STOPPING};
 use tokio::sync::mpsc;
 use zbus::{Connection, proxy};
 
@@ -186,14 +186,14 @@ fn failure(error: zbus::Error) -> BackendError {
     if is_service_unavailable_error(&error) {
         return BackendError::HelperMissing;
     }
-    match error {
-        zbus::Error::MethodError(name, text, _) => match name.as_str() {
-            STOPPING => BackendError::HelperStopping,
-            // It has crashed, or was killed.
-            NO_REPLY => BackendError::HelperVanished,
-            AUTHORIZATION_REQUIRED => no_polkit_agent(),
-            _ => BackendError::Helper(text.unwrap_or_else(|| name.to_string())),
-        },
-        error => call_error(HELPER, error),
+    let Some((name, text)) = bus_error::reply(&error) else {
+        return call_error(HELPER, error);
+    };
+    match name.as_str() {
+        STOPPING => BackendError::HelperStopping,
+        // It has crashed, or was killed.
+        NO_REPLY => BackendError::HelperVanished,
+        AUTHORIZATION_REQUIRED => no_polkit_agent(),
+        _ => BackendError::Helper(text.unwrap_or(name.as_str()).into()),
     }
 }

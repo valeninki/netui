@@ -13,11 +13,14 @@ use zbus::{Connection, connection::Builder};
 /// How long a test waits for a mock, so that a broken mock fails it instead of hanging it.
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A `dbus-daemon` of our own, with no service activation.
+/// A bus of our own, with no service activation. It is a `dbus-daemon`, or a `dbus-broker` if it
+/// comes from [`Self::start_broker`].
 pub struct PrivateBus {
-    daemon: Child,
+    pub(super) daemon: Child,
     pub(super) directory: PathBuf,
     pub(super) address: String,
+    /// What tells a `dbus-broker` what to do. It ends without that.
+    pub(super) _controller: Option<Connection>,
 }
 
 impl PrivateBus {
@@ -65,12 +68,12 @@ impl PrivateBus {
             daemon,
             directory,
             address,
+            _controller: None,
         }
     }
 
     pub async fn connect(&self) -> Connection {
         Builder::address(self.address.as_str())
-            .expect("private bus address")
             .method_timeout(CALL_TIMEOUT)
             .build()
             .await

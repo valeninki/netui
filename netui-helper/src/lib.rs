@@ -8,8 +8,10 @@
 //! the user's file that a profile is based on, and [`service`] takes the calls from netui. They
 //! are given the bus and the directories. Nothing here knows the real ones, so no test can
 //! reach them. netui uses only names from them, and
-//! [`Directories::depend_on_network`](own_file::Directories::depend_on_network).
+//! [`Directories::depend_on_network`](own_file::Directories::depend_on_network). Both use
+//! [`bus_error`].
 
+pub mod bus_error;
 mod dir;
 pub mod file;
 mod link;

@@ -1,5 +1,9 @@
 //! The service on a private bus, with mocks of everything that it calls.
 
+#[path = "../../../src/behavior_tests/mock_bus/attacker.rs"]
+mod attacker;
+#[path = "../../../src/behavior_tests/mock_bus/broker.rs"]
+mod broker;
 #[path = "../../../src/behavior_tests/mock_bus/daemon.rs"]
 mod daemon;
 mod mocks;
@@ -17,7 +21,8 @@ use zbus::{
 };
 
 use super::{Error, Limits, NAME, PATH, STOPPING, close, run};
-use crate::test_directories::TestDirectories;
+use crate::{bus_error, test_directories::TestDirectories};
+use attacker::{Attacker, Unknown};
 use daemon::{CALL_TIMEOUT, PrivateBus};
 use mocks::{Answer, Failure, Stuck, System};
 
@@ -148,9 +153,12 @@ const LIMITS: Limits = Limits {
 };
 
 impl Fixture {
-    /// `wlan0` is connected to "Home".
     async fn new() -> Self {
-        let bus = PrivateBus::start();
+        Self::on(PrivateBus::start()).await
+    }
+
+    /// `wlan0` is connected to "Home".
+    async fn on(bus: PrivateBus) -> Self {
         let directories = TestDirectories::new();
         directories.write(
             OWN_WIFI,
@@ -192,7 +200,7 @@ impl Fixture {
     /// if the helper has none of its own.
     async fn connect_helper(&self) -> Connection {
         let address = self.bus.address.as_str();
-        Builder::address(address).unwrap().build().await.unwrap()
+        Builder::address(address).build().await.unwrap()
     }
 
     /// Does not wait until the helper can be called.
@@ -229,7 +237,7 @@ impl Fixture {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let connect = || Builder::address(address.as_str()).unwrap().build();
+                let connect = || Builder::address(address.as_str()).build();
                 let (bus, polkit_bus) = (connect().await.unwrap(), connect().await.unwrap());
                 let never = std::future::pending();
                 let result = run(bus.clone(), polkit_bus, directories, LIMITS, never).await;
@@ -314,12 +322,11 @@ async fn wait_until<F: Future<Output = bool>>(mut condition: impl FnMut() -> F) 
 
 /// The name and the message of a D-Bus error.
 fn error(result: zbus::Result<()>) -> (String, String) {
-    match result {
-        Err(zbus::Error::MethodError(name, message, _)) => {
-            (name.to_string(), message.unwrap_or_default())
-        }
-        other => panic!("not an error reply: {other:?}"),
-    }
+    let error = result.unwrap_err();
+    let Some((name, message)) = bus_error::reply(&error) else {
+        panic!("not an error reply: {error:?}")
+    };
+    (name.to_string(), message.unwrap_or_default().into())
 }
 
 fn message(result: zbus::Result<()>) -> String {
@@ -767,15 +774,10 @@ const TOO_MANY: &str = "Too many requests are waiting for authorization";
 /// limit on `connection`, only on the helper.
 async fn ask_to_remove(connection: &Connection) {
     let call = Message::method_call(PATH, "Remove")
-        .unwrap()
         .destination(NAME)
-        .unwrap()
         .interface(NAME)
-        .unwrap()
-        .with_flags(Flags::AllowInteractiveAuth)
-        .unwrap()
-        .with_flags(Flags::NoReplyExpected)
-        .unwrap()
+        .with_flags(Flags::ALLOW_INTERACTIVE_AUTH)
+        .with_flags(Flags::NO_REPLY_EXPECTED)
         .build(&("wlan0", b"Home".as_slice()))
         .unwrap();
     connection.send(&call).await.unwrap();
@@ -939,7 +941,9 @@ async fn revert_right_after_a_change_ends_it() {
         };
         let (applied, reverted) = tokio::join!(caller.apply_dns(NEW), revert);
         reverted.unwrap();
-        if let Err(zbus::Error::MethodError(_, message, _)) = applied {
+        if let Err(error) = applied
+            && let Some((_, message)) = bus_error::reply(&error)
+        {
             assert_eq!(message.unwrap(), "Canceled before it was authorized");
         }
         assert_eq!(fixture.system.text("wlan0"), before);
@@ -1659,4 +1663,49 @@ async fn a_call_that_waits_for_a_password_is_answered_when_the_helper_is_stopped
     assert!(!fixture.system.take_log().contains(&"reload".into()));
     assert_eq!(fixture.system.text("wlan0"), before);
     assert_eq!(fixture.files(), files);
+}
+
+/// Any user may send a message to the helper. It has to go on answering its callers, and asking
+/// polkit, networkd and resolved, whatever the header of that message has in it (S9).
+#[tokio::test]
+async fn a_message_with_an_unknown_header_does_not_cut_the_helper_off() {
+    for unknown in [Unknown::Field, Unknown::Flag] {
+        let fixture = Fixture::on(PrivateBus::start_broker().await).await;
+        let helper = fixture.start().await;
+        let before = fixture.system.text("wlan0");
+        let caller = fixture.caller().await;
+        caller.apply_dns(NEW).await.unwrap();
+
+        let mut attacker = Attacker::connect(&fixture.bus);
+        attacker.send(unknown, NAME);
+        attacker.send(unknown, helper.polkit_connection.unique_name().unwrap());
+
+        // The change on trial is still there, and the helper has not started over.
+        assert_eq!(fixture.dns(), ["149.112.112.112"], "{unknown:?}");
+        caller.helper.revert().await.unwrap();
+        assert_eq!(fixture.system.text("wlan0"), before, "{unknown:?}");
+        caller.apply_dns(OLD).await.unwrap();
+        caller.helper.keep().await.unwrap();
+        assert_eq!(fixture.dns(), ["9.9.9.9"], "{unknown:?}");
+
+        helper.stop.send(()).unwrap();
+        let stop = oneshot::channel().0;
+        RunningHelper { stop, ..helper }.ended().await.unwrap();
+    }
+}
+
+/// zbus itself answers these, before the helper sees them.
+#[tokio::test]
+async fn arguments_of_the_wrong_type_are_invalid() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let connection = fixture.bus.connect().await;
+
+    // The name of the network has to be an array of bytes.
+    let arguments = ("wlan0", "Home");
+    let call = connection.call_method(Some(NAME), PATH, Some(NAME), "Remove", &arguments);
+
+    let (name, message) = error(call.await.map(drop));
+    assert_eq!(name, "org.freedesktop.DBus.Error.InvalidArgs");
+    assert_eq!(message, "Signature mismatch: got `(ss)`, expected `(say)`");
 }

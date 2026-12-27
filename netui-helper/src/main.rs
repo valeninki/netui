@@ -5,6 +5,7 @@
 use std::{error::Error, process::ExitCode};
 
 use netui_helper::{
+    bus_error,
     own_file::Directories,
     service::{self, Limits},
 };
@@ -47,8 +48,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         networkd: NETWORKD.map(Into::into).into(),
         netui: NETUI.into(),
     };
-    let bus = zbus::Connection::system().await?;
-    let polkit_bus = zbus::Connection::system().await?;
+    let failed = |error| bus_error::text(&error);
+    let bus = zbus::Connection::system().await.map_err(failed)?;
+    let polkit_bus = zbus::Connection::system().await.map_err(failed)?;
     let limits = Limits::default();
     let result = service::run(bus.clone(), polkit_bus, directories, limits, stop).await;
     service::close(bus, limits).await;

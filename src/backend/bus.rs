@@ -162,8 +162,8 @@ impl Bus {
     pub async fn connect(&self, call_timeout: Duration) -> Result<Connection, BackendError> {
         let connect = async {
             match &self.replaced {
-                Some(system) => Builder::address(system.address.as_str())?,
-                None => Builder::system()?,
+                Some(system) => Builder::address(system.address.as_str()),
+                None => Builder::system(),
             }
             .method_timeout(call_timeout)
             .build()

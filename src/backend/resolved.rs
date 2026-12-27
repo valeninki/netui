@@ -29,9 +29,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use netui_helper::Profile;
+use netui_helper::{Profile, bus_error};
 use tokio::fs;
-use zbus::{Connection, proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, proxy, proxy::CacheProperties};
 
 use super::{
     AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, WifiNetwork,
@@ -552,7 +552,7 @@ impl DnsLink {
             let mode = mode.as_str();
             match resolved.set_link_dns_over_tls(self.ifindex, mode).await {
                 // resolved checks this before it asks for authorization.
-                Err(zbus::Error::MethodError(name, ..)) if name.as_str() == LINK_BUSY => {
+                Err(error) if bus_error::is(&error, LINK_BUSY) => {
                     Err(BackendError::ManagedByNetworkd)
                 }
                 result => result.map_err(refusal),
@@ -748,7 +748,6 @@ impl DnsLink {
             for path in delegates {
                 let delegate = ResolvedDelegateProxy::builder(&self.connection)
                     .path(path)
-                    .map_err(unreadable)?
                     .cache_properties(CacheProperties::No)
                     .build()
                     .await
@@ -775,9 +774,7 @@ impl DnsLink {
     ) -> Result<Vec<OwnedObjectPath>, BackendError> {
         match resolved.list_delegates().await {
             Ok(delegates) => Ok(delegates.into_iter().map(|(_, path)| path).collect()),
-            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == UNKNOWN_METHOD => {
-                Ok(Vec::new())
-            }
+            Err(error) if bus_error::is(&error, UNKNOWN_METHOD) => Ok(Vec::new()),
             Err(error) => Err(unreadable(error)),
         }
     }
@@ -809,9 +806,7 @@ impl DnsLink {
         let path = within(RESOLVED, self.timeouts.call, async {
             match resolved.get_link(ifindex).await {
                 Ok(path) => Ok(Some(path)),
-                Err(zbus::Error::MethodError(name, ..)) if name.as_str() == NO_SUCH_LINK => {
-                    Ok(None)
-                }
+                Err(error) if bus_error::is(&error, NO_SUCH_LINK) => Ok(None),
                 Err(error) => Err(unreadable(error)),
             }
         });
@@ -820,7 +815,6 @@ impl DnsLink {
         };
         let link = ResolvedLinkProxy::builder(&self.connection)
             .path(path)
-            .map_err(unreadable)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -842,7 +836,7 @@ fn unreadable(error: zbus::Error) -> BackendError {
 }
 
 fn refusal(error: zbus::Error) -> BackendError {
-    if let zbus::Error::MethodError(name, ..) = &error {
+    if let Some((name, _)) = bus_error::reply(&error) {
         match name.as_str() {
             // systemd answers the same in both cases.
             ACCESS_DENIED => {

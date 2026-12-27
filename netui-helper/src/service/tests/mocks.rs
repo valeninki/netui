@@ -13,11 +13,7 @@ use std::{
 };
 
 use serde_json::json;
-use zbus::{
-    Connection, DBusError, interface,
-    message::Header,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Connection, DBusError, OwnedObjectPath, OwnedVariant, interface, message::Header};
 
 use super::daemon::PrivateBus;
 use crate::{networkd::load_match, own_file::Directories, test_directories::names_in};
@@ -408,7 +404,7 @@ struct Polkit(System);
 impl Polkit {
     async fn check_authorization(
         &self,
-        subject: (String, HashMap<String, OwnedValue>),
+        subject: (String, HashMap<String, OwnedVariant>),
         action: &str,
         details: HashMap<String, String>,
         flags: u32,

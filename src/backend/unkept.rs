@@ -23,7 +23,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,

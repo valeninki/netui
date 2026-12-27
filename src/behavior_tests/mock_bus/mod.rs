@@ -7,6 +7,8 @@
 //! it describes a whole subtree when introspected, while iwd lists only the immediate
 //! children, and netui finds iwd's objects by reading that XML.
 
+pub mod attacker;
+mod broker;
 mod daemon;
 pub mod dns;
 pub mod helper;

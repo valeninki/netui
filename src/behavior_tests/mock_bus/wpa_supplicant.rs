@@ -10,16 +10,13 @@ use std::{
     time::Duration,
 };
 
-use zbus::{
-    Connection, fdo, interface,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, fdo, interface};
 
 use super::PrivateBus;
 
 const ROOT: &str = "/fi/w1/wpa_supplicant1";
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
 fn path(path: String) -> OwnedObjectPath {
     path.try_into().expect("object path")
@@ -33,7 +30,7 @@ pub fn profile_path(interface: u32, number: u32) -> String {
     format!("{}/Networks/{number}", interface_path(interface))
 }
 
-fn value<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
+fn value<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
     value.into().try_into().expect("no file descriptors")
 }
 

@@ -11,10 +11,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use zbus::{
-    Connection, Message,
-    zvariant::{self, OwnedObjectPath},
-};
+use zbus::{Connection, Message, OwnedObjectPath, Variant};
 
 use super::{Failure, PrivateBus};
 
@@ -133,8 +130,8 @@ impl RunningNetworkd {
             }
         }
         let values = HashMap::from([
-            ("OperationalState", zvariant::Value::from(operational)),
-            ("CarrierState", zvariant::Value::from(carrier)),
+            ("OperationalState", Variant::from(operational)),
+            ("CarrierState", Variant::from(carrier)),
         ]);
         self.connection
             .emit_signal(
@@ -183,7 +180,7 @@ async fn dispatch(connection: Connection, call: Message, links: Vec<Link>) -> zb
                     let path = OwnedObjectPath::try_from(link_path(link.index))?;
                     Ok((link.index, link.name.to_owned(), path))
                 })
-                .collect::<Result<_, zvariant::Error>>()?;
+                .collect::<Result<_, zbus::Error>>()?;
             return connection.reply(&header, &(listed,)).await;
         }
         (MANAGER_PATH, MANAGER, "DescribeLink") => {

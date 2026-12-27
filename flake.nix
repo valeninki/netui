@@ -83,20 +83,22 @@
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.dbus ];
           };
+          # The tests start a private bus of each kind. dbus-broker is for Linux only.
+          testInputs = [ pkgs.dbus ]
+            ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.dbus-broker;
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
           netui = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             # netui only. The helper is of no use without the files of its own package.
             cargoExtraArgs = "--locked --package netui";
             cargoTestExtraArgs = "--workspace";
-            # The tests start a private dbus-daemon.
-            nativeCheckInputs = [ pkgs.dbus ];
+            nativeCheckInputs = testInputs;
           });
           netui-helper = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             pname = "netui-helper";
             cargoExtraArgs = "--locked --package netui-helper";
-            nativeCheckInputs = [ pkgs.dbus ];
+            nativeCheckInputs = testInputs;
             postInstall = ''
               install -D $out/bin/netui-helper $out/libexec/netui-helper
               rm -r $out/bin
@@ -136,8 +138,7 @@
               pkgs.cargo-audit
               pkgs.gcc
               pkgs.pkg-config
-              pkgs.dbus
-            ];
+            ] ++ testInputs;
           };
         })
     // {

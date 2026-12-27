@@ -326,7 +326,6 @@ async fn iwd_joins(session: &Session, ssid: &str) {
     let connection = session.private.connect().await;
     let network = NetworkProxy::builder(&connection)
         .path(network_path(3, ssid, "psk"))
-        .expect("a path")
         .build()
         .await
         .expect("iwd");

@@ -20,4 +20,8 @@ signal-hook = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6.9", default-features = false, features = ["proxy", "service", "tokio", "unixexec"] }
+
+[dev-dependencies]
+# For the dbus-broker of the tests.
+zbus = { version = "6.9", default-features = false, features = ["p2p"] }

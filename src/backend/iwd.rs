@@ -12,11 +12,8 @@ use tokio::{
     task::JoinHandle,
 };
 use zbus::{
-    Connection,
-    fdo::PropertiesProxy,
-    interface, proxy,
+    Connection, OwnedObjectPath, OwnedVariant, fdo::PropertiesProxy, interface, proxy,
     proxy::CacheProperties,
-    zvariant::{OwnedObjectPath, OwnedValue},
 };
 
 use crate::app::{BackendEvent, Source};
@@ -101,7 +98,7 @@ trait IwdKnownNetwork {
     default_path = "/net/connman/iwd"
 )]
 trait IwdDaemon {
-    fn get_info(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn get_info(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }
 
 #[proxy(
@@ -359,7 +356,6 @@ impl IwdBackend {
     async fn introspect(&self, path: &str) -> Result<String, BackendError> {
         IntrospectableProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .build()
             .await
             .map_err(dbus_error)?
@@ -374,7 +370,6 @@ impl IwdBackend {
     ) -> Result<IwdStationProxy<'a>, BackendError> {
         IwdStationProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -424,7 +419,6 @@ impl IwdBackend {
     ) -> Result<IwdNetworkProxy<'_>, BackendError> {
         IwdNetworkProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -434,7 +428,6 @@ impl IwdBackend {
     async fn agent_manager_proxy(&self) -> Result<IwdAgentManagerProxy<'_>, BackendError> {
         IwdAgentManagerProxy::builder(&self.connection)
             .path(IWD_ROOT_PATH)
-            .map_err(dbus_error)?
             .build()
             .await
             .map_err(dbus_error)
@@ -446,7 +439,6 @@ impl IwdBackend {
     ) -> Result<IwdKnownNetworkProxy<'_>, BackendError> {
         IwdKnownNetworkProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .build()
             .await
             .map_err(dbus_error)
@@ -598,7 +590,6 @@ impl IwdBackend {
     async fn device_name(&self, adapter: &OwnedObjectPath) -> Result<String, BackendError> {
         IwdDeviceProxy::builder(&self.connection)
             .path(adapter.clone())
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -634,9 +625,7 @@ impl IwdBackend {
         for path in self.station_paths().await? {
             let properties = PropertiesProxy::builder(&self.connection)
                 .destination(IWD_SERVICE)
-                .map_err(dbus_error)?
                 .path(path)
-                .map_err(dbus_error)?
                 .build()
                 .await
                 .map_err(dbus_error)?;

@@ -6,10 +6,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use serde_json::Value;
-use zbus::{Connection, proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, proxy, proxy::CacheProperties};
 
 use super::Error;
-use crate::InterfaceName;
+use crate::{InterfaceName, bus_error};
 
 const NETWORKD: &str = "systemd-networkd";
 const RESOLVED: &str = "systemd-resolved";
@@ -127,8 +127,7 @@ impl Systemd {
             loop {
                 match self.networkd.reload().await {
                     // It may have read the files before they were changed.
-                    Err(zbus::Error::MethodError(name, ..))
-                        if name.as_str() == ALREADY_RELOADING => {}
+                    Err(error) if bus_error::is(&error, ALREADY_RELOADING) => {}
                     result => return result,
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -155,7 +154,7 @@ impl Systemd {
         let renew = async {
             let path = self.resolved.get_link(link.index).await?;
             let resolved_link = ResolvedLinkProxy::builder(self.resolved.inner().connection())
-                .path(path)?
+                .path(path)
                 .cache_properties(CacheProperties::No)
                 .build()
                 .await?;
@@ -180,7 +179,7 @@ pub fn is_link_gone(error: &Error) -> bool {
     let Error::Service { source, .. } = error else {
         return false;
     };
-    matches!(&**source, zbus::Error::MethodError(name, ..) if name.as_str() == NO_SUCH_LINK)
+    bus_error::is(source, NO_SUCH_LINK)
 }
 
 /// Runs `work`, and drops it if `service` takes longer than `limit`. zbus itself would wait
@@ -195,14 +194,12 @@ pub async fn within<T>(
         Ok(Err(error)) => error,
         Err(_) => return Err(Error::NoAnswer(service)),
     };
-    let is_absent = matches!(
-        &source,
-        zbus::Error::MethodError(name, ..) if matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.NameHasNoOwner"
-        )
-    );
+    let is_absent = [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    ]
+    .iter()
+    .any(|name| bus_error::is(&source, name));
     Err(if is_absent {
         Error::NotRunning(service)
     } else {

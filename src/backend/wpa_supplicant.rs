@@ -11,11 +11,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use zbus::{
-    Connection, proxy,
-    proxy::CacheProperties,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy, proxy::CacheProperties};
 
 use crate::app::{BackendEvent, Source};
 
@@ -47,7 +43,7 @@ trait WpaSupplicant {
     fn interface_added(
         &self,
         interface: OwnedObjectPath,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -59,7 +55,7 @@ trait WpaSupplicant {
     default_service = "fi.w1.wpa_supplicant1"
 )]
 trait WpaInterface {
-    fn scan(&self, args: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
+    fn scan(&self, args: HashMap<&str, Variant<'_>>) -> zbus::Result<()>;
 
     #[zbus(property, name = "BSSs")]
     fn bsses(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
@@ -86,7 +82,7 @@ trait WpaInterface {
     fn bss_added(
         &self,
         bss: OwnedObjectPath,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -108,10 +104,10 @@ trait WpaBss {
     fn privacy(&self) -> zbus::Result<bool>;
 
     #[zbus(property, name = "WPA")]
-    fn wpa(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn wpa(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
     #[zbus(property, name = "RSN")]
-    fn rsn(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn rsn(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }
 
 #[proxy(
@@ -120,7 +116,7 @@ trait WpaBss {
 )]
 trait WpaNetwork {
     #[zbus(property, name = "Properties")]
-    fn properties(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn properties(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }
 
 // Every proxy whose properties are read is built with `CacheProperties::No`, as in `iwd.rs`.
@@ -271,7 +267,6 @@ impl WpaSupplicantBackend {
     async fn manager_proxy(&self) -> Result<WpaSupplicantProxy<'_>, BackendError> {
         WpaSupplicantProxy::builder(&self.connection)
             .path(WPA_SUPPLICANT_PATH)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -284,7 +279,6 @@ impl WpaSupplicantBackend {
     ) -> Result<WpaInterfaceProxy<'_>, BackendError> {
         WpaInterfaceProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -294,7 +288,6 @@ impl WpaSupplicantBackend {
     async fn bss_proxy(&self, path: OwnedObjectPath) -> Result<WpaBssProxy<'_>, BackendError> {
         WpaBssProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -307,7 +300,6 @@ impl WpaSupplicantBackend {
     ) -> Result<WpaNetworkProxy<'_>, BackendError> {
         WpaNetworkProxy::builder(&self.connection)
             .path(path)
-            .map_err(dbus_error)?
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -404,7 +396,7 @@ impl WifiBackend for WpaSupplicantBackend {
 
         for path in interfaces {
             let mut args = HashMap::new();
-            args.insert("Type", Value::from("active"));
+            args.insert("Type", Variant::from("active"));
             self.interface_proxy(path)
                 .await?
                 .scan(args)
@@ -536,7 +528,7 @@ struct Profile {
 }
 
 impl Profile {
-    fn from_properties(properties: &HashMap<String, OwnedValue>) -> Option<Self> {
+    fn from_properties(properties: &HashMap<String, OwnedVariant>) -> Option<Self> {
         let text = |name: &str| String::try_from(properties.get(name)?.clone()).ok();
 
         Some(Self {
@@ -580,8 +572,8 @@ fn dbm_to_percentage(dbm: i16) -> u8 {
 /// Follows iwd's `security_determine`, except that key management netui does not know is
 /// `Unknown` instead of open.
 fn wpa_security(
-    wpa: &HashMap<String, OwnedValue>,
-    rsn: &HashMap<String, OwnedValue>,
+    wpa: &HashMap<String, OwnedVariant>,
+    rsn: &HashMap<String, OwnedVariant>,
     privacy: bool,
 ) -> WifiSecurity {
     if wpa.is_empty() && rsn.is_empty() {
@@ -639,7 +631,7 @@ fn scan_in_progress(error: &BackendError) -> bool {
 mod tests {
     use std::collections::HashMap;
 
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::{OwnedVariant, Variant};
 
     use super::{configured_ssid, key_management_security, wpa_security};
     use crate::backend::WifiSecurity;
@@ -697,8 +689,8 @@ mod tests {
 
     #[test]
     fn a_scan_result_gets_the_security_type_iwd_would_give_it() {
-        let offers = |names: &[&str]| -> HashMap<String, OwnedValue> {
-            let value = Value::from(names.to_vec()).try_into().expect("no file");
+        let offers = |names: &[&str]| -> HashMap<String, OwnedVariant> {
+            let value = Variant::from(names.to_vec()).try_into().expect("no file");
             HashMap::from([("KeyMgmt".into(), value)])
         };
         let none = HashMap::new();

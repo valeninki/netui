@@ -13,7 +13,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
 };
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::{
     backend::{

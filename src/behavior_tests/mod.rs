@@ -18,6 +18,7 @@ mod selection;
 mod session;
 mod status;
 mod unkept;
+mod unknown_header;
 mod unresponsive;
 mod wpa_supplicant_backend;
 
@@ -25,7 +26,7 @@ use std::net::IpAddr;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tokio::runtime::{Builder, Runtime};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::{
     app::{App, BackendEvent},

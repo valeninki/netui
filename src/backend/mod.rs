@@ -9,14 +9,14 @@ pub mod unkept;
 pub mod wpa_supplicant;
 
 use async_trait::async_trait;
-use netui_helper::{DnsServers, Invalid, Profile, StaticAddress};
+use netui_helper::{DnsServers, Invalid, Profile, StaticAddress, bus_error};
 use std::{collections::BTreeMap, fmt::Display, io, net::IpAddr, time::Duration};
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use zbus::{Connection, fdo::DBusProxy, names::BusName, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, fdo::DBusProxy, names::BusName};
 
 use crate::app::{BackendEvent, Source};
 
@@ -498,7 +498,7 @@ pub(crate) fn call_error(service: &str, error: impl Into<zbus::Error>) -> Backen
         zbus::Error::InputOutput(error) if error.kind() == io::ErrorKind::TimedOut => {
             BackendError::no_answer(service)
         }
-        error => BackendError::Operation(error.to_string()),
+        error => BackendError::Operation(bus_error::text(&error)),
     }
 }
 
@@ -544,21 +544,14 @@ pub(crate) fn dbus_service_error(service: &'static str, error: zbus::Error) -> B
 }
 
 fn is_service_unavailable_error(error: &zbus::Error) -> bool {
-    match error {
-        zbus::Error::MethodError(name, _, _) => matches!(
+    bus_error::reply(error).is_some_and(|(name, _)| {
+        matches!(
             name.as_str(),
             "org.freedesktop.DBus.Error.ServiceUnknown"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
                 | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
-        ),
-        zbus::Error::FDO(error) => matches!(
-            error.as_ref(),
-            zbus::fdo::Error::ServiceUnknown(_)
-                | zbus::fdo::Error::NameHasNoOwner(_)
-                | zbus::fdo::Error::SpawnServiceNotFound(_)
-        ),
-        _ => false,
-    }
+        )
+    })
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {

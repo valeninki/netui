@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{sync::mpsc, task::JoinHandle};
-use zbus::{Connection, fdo::PropertiesProxy, proxy, zvariant::OwnedObjectPath};
+use zbus::{Connection, OwnedObjectPath, fdo::PropertiesProxy, proxy};
 
 use crate::app::{BackendEvent, Source};
 
@@ -203,9 +203,7 @@ impl NetworkdDbus {
     async fn manager_proxy(&self) -> Result<Network1ManagerProxy<'_>, BackendError> {
         Network1ManagerProxy::builder(&self.connection)
             .destination(NETWORKD_SERVICE)
-            .map_err(dbus_error)?
             .path(NETWORKD_MANAGER_PATH)
-            .map_err(dbus_error)?
             .build()
             .await
             .map_err(dbus_error)
@@ -223,9 +221,7 @@ impl NetworkdDbus {
         for (_, _, path) in links {
             let properties = PropertiesProxy::builder(&self.connection)
                 .destination(NETWORKD_SERVICE)
-                .map_err(dbus_error)?
                 .path(path)
-                .map_err(dbus_error)?
                 .build()
                 .await
                 .map_err(dbus_error)?;

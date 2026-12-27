@@ -36,6 +36,7 @@ use zbus::{
 
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Invalid, Link, Profile, Ssid, StaticAddress,
+    bus_error,
     own_file::{self, Directories},
     store::{self, OwnFile, Store},
 };
@@ -110,7 +111,7 @@ pub enum Error {
     NotRunning(&'static str),
     #[error("{0} did not finish in time")]
     NoAnswer(&'static str),
-    #[error("{service}: {source}")]
+    #[error("{service}: {}", bus_error::text(source))]
     Service {
         service: &'static str,
         source: Box<zbus::Error>,
@@ -126,7 +127,7 @@ pub enum Error {
     },
     #[error("netui-helper is already running")]
     AlreadyRunning,
-    #[error("D-Bus: {0}")]
+    #[error("D-Bus: {}", bus_error::text(.0))]
     Bus(Box<zbus::Error>),
     #[error(transparent)]
     Store(#[from] store::Error),
@@ -183,7 +184,7 @@ impl DBusError for CallError {
     fn create_reply(&self, call: &Header<'_>) -> zbus::Result<Message> {
         match self {
             Self::Standard(error) => error.create_reply(call),
-            Self::Stopping(message) => Message::error(call, self.name())?.build(message),
+            Self::Stopping(message) => Message::error(call, self.name()).build(message),
         }
     }
 
@@ -258,7 +259,7 @@ pub async fn close(bus: Connection, limits: Limits) {
 /// Fails if another helper has the name. No other one can take it away later. zbus would allow
 /// both by default.
 async fn take_name(bus: &Connection) -> Result<(), Error> {
-    let flags = RequestNameFlags::DoNotQueue.into();
+    let flags = RequestNameFlags::DO_NOT_QUEUE;
     match bus.request_name_with_flags(NAME, flags).await {
         Ok(_) => Ok(()),
         Err(zbus::Error::NameTaken) => Err(Error::AlreadyRunning),

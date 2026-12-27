@@ -15,11 +15,7 @@ use std::{
 };
 
 use tokio::sync::Notify;
-use zbus::{
-    Connection, Message,
-    message::Header,
-    zvariant::{ObjectPath, OwnedObjectPath, Value},
-};
+use zbus::{Connection, Message, ObjectPath, OwnedObjectPath, Variant, message::Header};
 
 use super::{Failure, PrivateBus};
 
@@ -250,9 +246,9 @@ impl State {
 
     /// The properties of one interface. A property that iwd's getter declines to fill,
     /// such as `KnownNetwork` on an unsaved network, is simply absent.
-    fn properties(&self, path: &str, interface: &str) -> HashMap<String, Value<'static>> {
+    fn properties(&self, path: &str, interface: &str) -> HashMap<String, Variant<'static>> {
         let mut properties = HashMap::new();
-        let mut set = |name: &str, value: Value<'static>| {
+        let mut set = |name: &str, value: Variant<'static>| {
             properties.insert(name.to_owned(), value);
         };
 
@@ -329,8 +325,8 @@ fn owned(path: String) -> OwnedObjectPath {
     OwnedObjectPath::try_from(path).expect("valid object path")
 }
 
-fn object_path(path: String) -> Value<'static> {
-    Value::from(ObjectPath::try_from(path).expect("valid object path"))
+fn object_path(path: String) -> Variant<'static> {
+    Variant::from(ObjectPath::try_from(path).expect("valid object path"))
 }
 
 fn not_found() -> Failure {
@@ -464,7 +460,7 @@ async fn changed(
     path: &str,
     interface: &str,
     property: &str,
-    value: Value<'_>,
+    value: Variant<'_>,
 ) -> zbus::Result<()> {
     let values = HashMap::from([(property, value)]);
     connection
@@ -604,7 +600,7 @@ impl MockIwd {
             }
             (DAEMON, "GetInfo") if no_arguments => {
                 // `daemon_get_info` in `main.c`.
-                let mut info: HashMap<&str, Value<'_>> = HashMap::from([
+                let mut info: HashMap<&str, Variant<'_>> = HashMap::from([
                     ("Version", "3.12".into()),
                     ("StateDirectory", "/var/lib/iwd".into()),
                 ]);
@@ -677,7 +673,12 @@ impl MockIwd {
         }
     }
 
-    fn get(&self, path: &str, interface: &str, property: &str) -> Result<Value<'static>, Failure> {
+    fn get(
+        &self,
+        path: &str,
+        interface: &str,
+        property: &str,
+    ) -> Result<Variant<'static>, Failure> {
         let state = self.lock();
         if !state.interfaces(path).contains(&interface) {
             return Err(invalid_args(format!("Object has no interface {interface}")));
