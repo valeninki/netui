@@ -79,7 +79,6 @@ fn row(station: u32, ssid: &str, signal: u8, security: WifiSecurity) -> WifiNetw
         ssid_bytes: ssid.into(),
         signal_strength: signal,
         security,
-        secure: security.is_secure(),
         connected: false,
         objects: NetworkObjects {
             adapter: path(station_path(station)),

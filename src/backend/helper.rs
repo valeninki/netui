@@ -13,9 +13,9 @@ use zbus::{Connection, proxy};
 use crate::app::BackendEvent;
 
 use super::{
-    BackendError,
+    AUTHORIZATION_REQUIRED, BackendError,
     bus::{Bus, Cancel, within},
-    call_error, is_service_unavailable_error,
+    call_error, is_service_unavailable_error, no_polkit_agent,
 };
 
 const HELPER: &str = "netui-helper";
@@ -24,7 +24,6 @@ const HELPER: &str = "netui-helper";
 const ATTEMPTS: u32 = 3;
 
 const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
-const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
 
 /// See `netui_helper::service`. The bus starts the helper if it is not running.
 #[proxy(
@@ -192,10 +191,7 @@ fn failure(error: zbus::Error) -> BackendError {
             STOPPING => BackendError::HelperStopping,
             // It has crashed, or was killed.
             NO_REPLY => BackendError::HelperVanished,
-            // netui allows polkit to ask, so this means that nobody is there to do it.
-            AUTHORIZATION_REQUIRED => {
-                BackendError::NotAuthorized("authorization needed, but no polkit agent is running")
-            }
+            AUTHORIZATION_REQUIRED => no_polkit_agent(),
             _ => BackendError::Helper(text.unwrap_or_else(|| name.to_string())),
         },
         error => call_error(HELPER, error),

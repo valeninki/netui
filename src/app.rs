@@ -18,7 +18,6 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::{
     backend::{
         BackendError, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
-        WifiSecurity,
         bus::{Bus, Cancel, CancelHandle},
         resolved::ChangedAdapters,
         unkept::UnkeptModes,
@@ -644,7 +643,7 @@ impl App {
             return None;
         }
 
-        if network.is_known() || !network.secure || matches!(network.security, WifiSecurity::Open) {
+        if network.is_known() || !network.security.is_secure() {
             self.notify(format!("Connecting to {}...", network.ssid));
             return Some(SelectedNetworkAction::Connect {
                 network,

@@ -24,6 +24,8 @@ pub use netui_helper::DnsOverTlsMode;
 
 use bus::{BUS, Bus, Cancel, Timeouts, within};
 
+const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
     /// For messages and display. Lossy if the name is not UTF-8.
@@ -32,7 +34,6 @@ pub struct WifiNetwork {
     pub ssid_bytes: Vec<u8>,
     pub signal_strength: u8,
     pub security: WifiSecurity,
-    pub secure: bool,
     pub connected: bool,
     pub objects: NetworkObjects,
 }
@@ -568,6 +569,12 @@ fn dbus_error(error: zbus::Error) -> BackendError {
     }
 
     call_error(BUS, error)
+}
+
+/// For [`AUTHORIZATION_REQUIRED`]. netui allows polkit to ask, so that error means that nobody is
+/// there to do it.
+fn no_polkit_agent() -> BackendError {
+    BackendError::NotAuthorized("authorization needed, but no polkit agent is running")
 }
 
 fn no_saved_profile(network: &WifiNetwork) -> BackendError {

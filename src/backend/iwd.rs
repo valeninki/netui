@@ -726,7 +726,6 @@ impl WifiBackend for IwdBackend {
                         ssid,
                         signal_strength: iwd_signal_to_percentage(signal),
                         security,
-                        secure: security.is_secure(),
                         connected,
                         objects: NetworkObjects {
                             adapter: adapter.clone(),

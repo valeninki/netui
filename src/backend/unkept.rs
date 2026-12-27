@@ -28,7 +28,7 @@ use zbus::zvariant::OwnedObjectPath;
 use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
     bus::Bus,
-    kept::KeptMode,
+    kept::{KeptMode, parse_ssid},
     resolved::{ChangedAdapters, DnsLink, LinkMode, RESOLVED},
 };
 
@@ -61,12 +61,7 @@ impl Change {
             set: mode("set")?,
             before: mode("before")?,
             original: mode("original")?,
-            ssid: text
-                .get("ssid")?
-                .as_array()?
-                .iter()
-                .map(|byte| byte.as_u64()?.try_into().ok())
-                .collect::<Option<_>>()?,
+            ssid: parse_ssid(&text)?,
         })
     }
 

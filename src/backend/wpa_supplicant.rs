@@ -462,7 +462,6 @@ impl WifiBackend for WpaSupplicantBackend {
                         ssid_bytes: ssid,
                         signal_strength: dbm_to_percentage(signal),
                         security,
-                        secure: security.is_secure(),
                         connected,
                         objects: NetworkObjects {
                             adapter: adapter.clone(),

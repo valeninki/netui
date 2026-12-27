@@ -40,12 +40,9 @@ impl KeptMode {
     fn parse(text: &str) -> Option<Self> {
         let text: Value = serde_json::from_str(text).ok()?;
         let mode = |key: &str| LinkMode::parse(text.get(key)?.as_str()?);
-        let ssid = text.get("ssid")?.as_array()?.iter();
         Some(Self {
             ifindex: text.get("ifindex")?.as_i64()?.try_into().ok()?,
-            ssid: ssid
-                .map(|byte| byte.as_u64()?.try_into().ok())
-                .collect::<Option<_>>()?,
+            ssid: parse_ssid(&text)?,
             mode: mode("mode")?,
             original: mode("original")?,
         })
@@ -102,6 +99,12 @@ impl KeptMode {
             let _ = fs::remove_file(directory.join(format!("{PREFIX}{interface}")));
         }
     }
+}
+
+/// The name of the network in a file of this module or of [`super::unkept`], as bytes.
+pub(super) fn parse_ssid(text: &Value) -> Option<Vec<u8>> {
+    let bytes = text.get("ssid")?.as_array()?.iter();
+    bytes.map(|byte| byte.as_u64()?.try_into().ok()).collect()
 }
 
 #[cfg(test)]

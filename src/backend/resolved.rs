@@ -34,10 +34,11 @@ use tokio::fs;
 use zbus::{Connection, proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
 use super::{
-    BackendError, DnsOverTlsMode, WifiNetwork,
+    AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, WifiNetwork,
     bus::{Bus, Timeouts, within},
     dbus_service_error,
     kept::KeptMode,
+    no_polkit_agent,
 };
 
 pub(super) const RESOLVED: &str = "systemd-resolved";
@@ -45,7 +46,6 @@ const LINK_BUSY: &str = "org.freedesktop.resolve1.LinkBusy";
 const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
-const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
 
 /// The domain that every name is in. `~.` in the configuration.
 const EVERY_NAME: &str = ".";
@@ -848,12 +848,7 @@ fn refusal(error: zbus::Error) -> BackendError {
             ACCESS_DENIED => {
                 return BackendError::NotAuthorized("authorization denied or polkit not running");
             }
-            // netui allows polkit to ask, so this means that nobody is there to do it.
-            AUTHORIZATION_REQUIRED => {
-                return BackendError::NotAuthorized(
-                    "authorization needed, but no polkit agent is running",
-                );
-            }
+            AUTHORIZATION_REQUIRED => return no_polkit_agent(),
             _ => {}
         }
     }

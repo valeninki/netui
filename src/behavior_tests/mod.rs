@@ -122,7 +122,6 @@ pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
         ssid_bytes: ssid.into(),
         signal_strength,
         security: WifiSecurity::WpaPersonal,
-        secure: true,
         connected: false,
         objects: NetworkObjects {
             adapter: test_path("adapter", "1"),
@@ -136,7 +135,6 @@ pub(crate) fn secured(ssid: &str, signal_strength: u8) -> WifiNetwork {
 pub(crate) fn open(ssid: &str, signal_strength: u8) -> WifiNetwork {
     let mut network = WifiNetwork {
         security: WifiSecurity::Open,
-        secure: false,
         ..secured(ssid, signal_strength)
     };
     network.objects.network = test_path("open_network", ssid);

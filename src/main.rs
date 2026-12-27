@@ -7,6 +7,7 @@ mod terminal;
 mod text;
 
 use std::{
+    borrow::Cow,
     error::Error,
     future::Future,
     io,
@@ -383,7 +384,9 @@ fn handle_terminal_event(app: &mut App, event: Event) {
                 KeyCode::Enter if app.is_busy() => app.show_wait_message(),
                 KeyCode::Enter => toggle_selected_item(app),
                 KeyCode::Char('e' | 'E') if app.is_busy() => app.show_wait_message(),
-                KeyCode::Char('e' | 'E') => begin_config_edit(app),
+                KeyCode::Char('e' | 'E') => {
+                    app.begin_config_edit();
+                }
                 KeyCode::Char('d' | 'D') if app.is_busy() => app.show_wait_message(),
                 KeyCode::Char('d' | 'D') => app.forget_selected_network(),
                 KeyCode::Char('l' | 'L') => app.open_log(),
@@ -429,10 +432,6 @@ fn handle_config_edit_event(app: &mut App, key: KeyCode) {
         KeyCode::Char(character) => app.push_input_character(character),
         _ => {}
     }
-}
-
-fn begin_config_edit(app: &mut App) {
-    app.begin_config_edit();
 }
 
 fn toggle_selected_item(app: &mut App) {
@@ -651,17 +650,10 @@ fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
             Style::default().fg(Color::DarkGray),
         ),
     ])
-    .block(
-        Block::default()
-            .title(Span::styled(
-                format!(" Password for {} ", sanitize(&network.ssid)),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
+    .block(dialog_frame(
+        format!(" Password for {} ", sanitize(&network.ssid)),
+        Color::Cyan,
+    ));
 
     frame.render_widget(Clear, modal_area);
     frame.render_widget(modal, modal_area);
@@ -726,20 +718,13 @@ fn render_confirmation(
     ));
 
     let modal_area = modal_area(content_area, 78, lines.len() as u16 + 2);
-    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .title(Span::styled(
-                match action {
-                    ConfirmAction::Disconnect => " Disconnect from this network? ",
-                    ConfirmAction::Forget => " Forget this network? ",
-                },
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow)),
-    );
+    let title = match action {
+        ConfirmAction::Disconnect => " Disconnect from this network? ",
+        ConfirmAction::Forget => " Forget this network? ",
+    };
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(dialog_frame(title, Color::Yellow));
     frame.render_widget(Clear, modal_area);
     frame.render_widget(modal, modal_area);
 }
@@ -775,32 +760,14 @@ fn render_keep_question(
     lines.extend(wrap(&format!("Network: \"{}\"", question.ssid), dimmed));
 
     let modal_area = modal_area(content_area, width, lines.len() as u16 + 2);
-    let modal = Paragraph::new(lines).block(
-        Block::default()
-            .title(Span::styled(
-                " Keep this profile? ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow)),
-    );
+    let modal = Paragraph::new(lines).block(dialog_frame(" Keep this profile? ", Color::Yellow));
     frame.render_widget(Clear, modal_area);
     frame.render_widget(modal, modal_area);
 }
 
 /// The log in place of both panes, newest last. Long entries are wrapped, not cut off.
 fn render_log(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default()
-        .title(Span::styled(
-            " Log, newest last ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+    let block = dialog_frame(" Log, newest last ", Color::Cyan);
     let inner = block.inner(area);
     let mut rows: Vec<String> = app
         .logs()
@@ -861,6 +828,15 @@ fn wrap_entry(entry: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// The border and title of a dialog, or of the log.
+fn dialog_frame<'a>(title: impl Into<Cow<'a, str>>, color: Color) -> Block<'a> {
+    let style = Style::default().fg(color);
+    Block::default()
+        .title(Span::styled(title, style.add_modifier(Modifier::BOLD)))
+        .borders(Borders::ALL)
+        .border_style(style)
+}
+
 /// The place of a dialog: centered, near the bottom, and no larger than `area`.
 fn modal_area(area: Rect, width: u16, height: u16) -> Rect {
     let width = area.width.min(width);
@@ -890,92 +866,38 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
 
     let modal_area = modal_area(content_area, 76, 9);
     let config = app.edit_config();
+    let is_dhcp = config.ipv4_method == backend::Ipv4Method::Dhcp;
+    let unless_dhcp = |value| if is_dhcp { "DHCP (disabled)" } else { value };
     let fields = [
         (ConfigField::Method, ipv4_method_label(config.ipv4_method)),
-        (
-            ConfigField::IpAddress,
-            if config.ipv4_method == backend::Ipv4Method::Static {
-                config.ip_address.as_str()
-            } else {
-                "DHCP (disabled)"
-            },
-        ),
-        (
-            ConfigField::Gateway,
-            if config.ipv4_method == backend::Ipv4Method::Static {
-                config.gateway.as_str()
-            } else {
-                "DHCP (disabled)"
-            },
-        ),
-        (ConfigField::Dns, config.dns_servers.as_str()),
+        (ConfigField::IpAddress, unless_dhcp(&config.ip_address)),
+        (ConfigField::Gateway, unless_dhcp(&config.gateway)),
+        (ConfigField::Dns, &config.dns_servers),
         (ConfigField::DnsOverTls, dot_mode_label(config.dns_over_tls)),
     ];
-    let lines = fields.into_iter().map(|(field, value)| {
-        let marker = if field == active_field { "> " } else { "  " };
-        let disabled = config.ipv4_method == backend::Ipv4Method::Dhcp
-            && matches!(field, ConfigField::IpAddress | ConfigField::Gateway);
-        Line::from(vec![
-            Span::styled(
-                marker,
-                Style::default().fg(if field == active_field {
-                    Color::Cyan
-                } else if disabled {
-                    Color::DarkGray
-                } else {
-                    Color::DarkGray
-                }),
-            ),
-            Span::styled(
-                format!("{:<16}: ", field.label()),
-                Style::default().fg(if disabled {
-                    Color::DarkGray
-                } else if field == active_field {
-                    Color::Cyan
-                } else {
-                    Color::Reset
-                }),
-            ),
-            Span::styled(
-                // Typed or pasted. One character stays one, so the cursor still fits.
-                sanitize(value),
-                Style::default().fg(if disabled {
-                    Color::DarkGray
-                } else {
-                    Color::Reset
-                }),
-            ),
-        ])
-    });
-    let modal = Paragraph::new(
-        lines
-            .chain(std::iter::once(Line::styled(
-                "Tab/Up/Down navigate, Left/Right/Space toggle, Enter saves, Esc cancels",
-                Style::default().fg(Color::DarkGray),
-            )))
-            .collect::<Vec<_>>(),
-    )
-    .block(
-        Block::default()
-            .title(Span::styled(
-                format!(" Connection Profile: {name} "),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
+    let mut lines: Vec<_> = fields
+        .iter()
+        .map(|&(field, value)| {
+            let is_disabled =
+                is_dhcp && matches!(field, ConfigField::IpAddress | ConfigField::Gateway);
+            config_field_line(field, value, field == active_field, is_disabled)
+        })
+        .collect();
+    lines.push(Line::styled(
+        "Tab/Up/Down navigate, Left/Right/Space toggle, Enter saves, Esc cancels",
+        Style::default().fg(Color::DarkGray),
+    ));
+    let title = format!(" Connection Profile: {name} ");
+    let modal = Paragraph::new(lines).block(dialog_frame(title, Color::Cyan));
 
     frame.render_widget(Clear, modal_area);
     frame.render_widget(modal, modal_area);
 
-    let (row, value) = match active_field {
-        ConfigField::Method => (0, ipv4_method_label(config.ipv4_method)),
-        ConfigField::IpAddress => (1, config.ip_address.as_str()),
-        ConfigField::Gateway => (2, config.gateway.as_str()),
-        ConfigField::Dns => (3, config.dns_servers.as_str()),
-        ConfigField::DnsOverTls => (4, dot_mode_label(config.dns_over_tls)),
+    let Some((row, (_, value))) = (0..)
+        .zip(fields)
+        .find(|(_, (field, _))| *field == active_field)
+    else {
+        return;
     };
     let field_prefix_width = 2 + 16 + 2;
     let cursor_x = modal_area
@@ -992,6 +914,33 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
         cursor_x,
         modal_area.y.saturating_add(1).saturating_add(row),
     ));
+}
+
+fn config_field_line(
+    field: ConfigField,
+    value: &str,
+    is_active: bool,
+    is_disabled: bool,
+) -> Line<'static> {
+    let (marker, marker_color) = if is_active {
+        ("> ", Color::Cyan)
+    } else {
+        ("  ", Color::DarkGray)
+    };
+    let (label_color, value_color) = match (is_disabled, is_active) {
+        (true, _) => (Color::DarkGray, Color::DarkGray),
+        (false, true) => (Color::Cyan, Color::Reset),
+        (false, false) => (Color::Reset, Color::Reset),
+    };
+    Line::from(vec![
+        Span::styled(marker, Style::default().fg(marker_color)),
+        Span::styled(
+            format!("{:<16}: ", field.label()),
+            Style::default().fg(label_color),
+        ),
+        // Typed or pasted. One character stays one, so the cursor still fits.
+        Span::styled(sanitize(value), Style::default().fg(value_color)),
+    ])
 }
 
 fn ipv4_method_label(method: backend::Ipv4Method) -> &'static str {
