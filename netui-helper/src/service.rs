@@ -76,6 +76,7 @@ impl Default for Limits {
     }
 }
 
+/// The errors of zbus are boxed, because they are much larger than the others.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -112,7 +113,7 @@ pub enum Error {
     #[error("{service}: {source}")]
     Service {
         service: &'static str,
-        source: zbus::Error,
+        source: Box<zbus::Error>,
     },
     /// Only the last step is missing. It is tried again.
     #[error(
@@ -126,7 +127,7 @@ pub enum Error {
     #[error("netui-helper is already running")]
     AlreadyRunning,
     #[error("D-Bus: {0}")]
-    Bus(#[from] zbus::Error),
+    Bus(Box<zbus::Error>),
     #[error(transparent)]
     Store(#[from] store::Error),
     #[error(transparent)]
@@ -135,9 +136,15 @@ pub enum Error {
     Stopping,
 }
 
+impl From<zbus::Error> for Error {
+    fn from(error: zbus::Error) -> Self {
+        Self::Bus(error.into())
+    }
+}
+
 impl From<fdo::Error> for Error {
     fn from(error: fdo::Error) -> Self {
-        Self::Bus(error.into())
+        zbus::Error::from(error).into()
     }
 }
 

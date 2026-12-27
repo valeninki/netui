@@ -177,11 +177,10 @@ impl Systemd {
 
 /// Whether networkd or resolved does not know the link. networkd uses the same name for this.
 pub fn is_link_gone(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Service { source: zbus::Error::MethodError(name, ..), .. }
-            if name.as_str() == NO_SUCH_LINK
-    )
+    let Error::Service { source, .. } = error else {
+        return false;
+    };
+    matches!(&**source, zbus::Error::MethodError(name, ..) if name.as_str() == NO_SUCH_LINK)
 }
 
 /// Runs `work`, and drops it if `service` takes longer than `limit`. zbus itself would wait
@@ -207,6 +206,9 @@ pub async fn within<T>(
     Err(if is_absent {
         Error::NotRunning(service)
     } else {
-        Error::Service { service, source }
+        Error::Service {
+            service,
+            source: source.into(),
+        }
     })
 }

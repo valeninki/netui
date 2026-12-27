@@ -167,6 +167,14 @@ impl Marker {
     }
 }
 
+impl Drop for Marker {
+    /// Closing the file is not enough: a process that is being started has a copy of it for a
+    /// moment, and the lock would last as long as that. The tests start many.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug)]
 struct OnTrial {
     change: Change,
@@ -543,5 +551,26 @@ pub fn forget_leftover(bus: &Bus, interface: &str) {
         && let Ok(Some(marker)) = Marker::lock(&directory, interface)
     {
         marker.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As in a process that is being started, until it runs its own program.
+    #[test]
+    fn a_copy_of_the_file_does_not_keep_the_lock() {
+        let directory = std::env::temp_dir().join(format!("netui-marker-{}", std::process::id()));
+        let lock = || Marker::lock(&directory, "wlan0").expect("a marker");
+        let marker = lock().expect("a free marker");
+        let _copy = marker.file.try_clone().expect("a copy");
+        assert!(lock().is_none());
+
+        drop(marker);
+
+        let is_free = lock().is_some();
+        std::fs::remove_dir_all(&directory).expect("the directory of the test");
+        assert!(is_free);
     }
 }

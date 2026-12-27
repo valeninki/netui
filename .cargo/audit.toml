@@ -1,0 +1,18 @@
+# For `cargo audit`. These advisories are accepted until netui moves to ratatui 0.30 and zbus 6.
+# There is no fix for them without that. Anything else that shows up has to be looked at.
+[advisories]
+ignore = [
+    # lru 0.12, which only the layout cache of ratatui 0.29 uses.
+    # `pop()` is unsound if dropping a key panics. The keys there are plain data.
+    "RUSTSEC-2026-0253",
+    # `iter_mut()` breaks the aliasing rules. ratatui does not call it.
+    "RUSTSEC-2026-0002",
+
+    # Unmaintained, but without a known fault.
+    # paste, a macro that ratatui 0.29 uses while it is compiled.
+    "RUSTSEC-2024-0436",
+    # zvariant, zbus_names and zvariant_derive, which are parts of zbus 5. They are now in zbus 6.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]

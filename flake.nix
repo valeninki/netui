@@ -133,6 +133,7 @@
             packages = [
               rustToolchain
               pkgs.rust-analyzer
+              pkgs.cargo-audit
               pkgs.gcc
               pkgs.pkg-config
               pkgs.dbus
