@@ -27,7 +27,7 @@ use crate::{
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
         networkd::NetworkdDbus,
-        require_profile_support,
+        require_profile_support, spawn_wifi_listener,
     },
     handle_terminal_event, run_app, start_backends,
 };
@@ -332,9 +332,7 @@ async fn a_scan_that_gets_no_answer_stops_blocking_the_keys() {
     iwd.silence("Scan");
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
     let actions_ended = watch::Sender::new(0);
-    let listener = backend(&bus)
-        .await
-        .spawn_listener(sender, actions_ended.subscribe());
+    let listener = spawn_wifi_listener(bus, sender, actions_ended.subscribe());
 
     let scanning = |event| match event {
         BackendEvent::WifiScanStateChanged(scanning) => Some(scanning),
@@ -647,7 +645,8 @@ async fn a_slow_list_does_not_bring_back_what_an_action_has_changed() {
     let mut session = Session::start(&bus).await;
     // Read last, after `Connected`.
     iwd.delay("KnownNetwork", millis(500));
-    let listener = backend(&bus).await.spawn_listener(
+    let listener = spawn_wifi_listener(
+        bus.clone(),
         session.app.backend_event_sender(),
         session.app.actions_ended(),
     );

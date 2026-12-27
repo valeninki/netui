@@ -63,6 +63,11 @@ struct Status {
 pub enum BackendEvent {
     WifiScanStateChanged(bool),
     WifiTurnedOff,
+    /// netui no longer uses the service that has listed the networks: `stopped` if it is not
+    /// running any more, or else another one that has started, or a bus that was lost.
+    WifiServiceLeft {
+        stopped: Option<&'static str>,
+    },
     WifiNetworksUpdated {
         networks: Vec<WifiNetwork>,
         /// How many actions had ended when the backend began to read the list. If another
@@ -416,10 +421,7 @@ impl App {
                 self.update_busy_state();
             }
             BackendEvent::WifiTurnedOff => {
-                self.wifi_scanning = false;
-                self.wifi_networks.clear();
-                self.cancel_outdated_confirmation();
-                self.update_busy_state();
+                self.clear_wifi_networks();
                 self.recover(Source::Wifi);
                 self.recover(Source::WifiScan);
                 self.reported = true;
@@ -429,6 +431,16 @@ impl App {
                     self.wifi_off = true;
                     self.notice.take_if(|notice| !notice.is_error);
                     self.add_log("[Wi-Fi] turned off".into());
+                }
+            }
+            BackendEvent::WifiServiceLeft { stopped } => {
+                self.clear_wifi_networks();
+                self.wifi_off = false;
+                // It does not work again. It only no longer matters.
+                self.failures.remove(&Source::WifiScan);
+                if let Some(service) = stopped {
+                    self.notice.take_if(|notice| !notice.is_error);
+                    self.fail(Source::Wifi, format!("{service} is not running"));
                 }
             }
             BackendEvent::WifiNetworksUpdated {
@@ -1221,6 +1233,14 @@ impl App {
 
     fn update_busy_state(&mut self) {
         self.is_busy = self.wifi_scanning || self.running_action.is_some();
+    }
+
+    /// Also ends a scan, because nobody is left to say that it is over.
+    fn clear_wifi_networks(&mut self) {
+        self.wifi_scanning = false;
+        self.wifi_networks.clear();
+        self.cancel_outdated_confirmation();
+        self.update_busy_state();
     }
 
     fn sort_wifi_networks(&mut self) {

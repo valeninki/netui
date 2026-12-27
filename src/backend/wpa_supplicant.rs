@@ -1,26 +1,24 @@
-use std::{collections::HashMap, future::Future, pin::Pin};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
+use zbus::{
+    Connection, OwnedObjectPath, OwnedVariant, Variant,
+    names::{BusName, OwnedUniqueName},
+    proxy,
+    proxy::CacheProperties,
 };
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, proxy, proxy::CacheProperties};
-
-use crate::app::BackendEvent;
 
 use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
     add_network,
     bus::Cancel,
     call_error, generic_error, no_saved_profile, unless_gone,
-    wifi_listener::{self, WatchedWifi, WifiState},
+    wifi_listener::{Changes, WatchedWifi, WifiState, signals_from, subscribe},
 };
 
-pub const WPA_SUPPLICANT_SERVICE: &str = "fi.w1.wpa_supplicant1";
-
 const WPA_SUPPLICANT_PATH: &str = "/fi/w1/wpa_supplicant1";
+const MANAGER_INTERFACE: &str = "fi.w1.wpa_supplicant1";
+const WPA_INTERFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 
 #[proxy(
     interface = "fi.w1.wpa_supplicant1",
@@ -30,16 +28,6 @@ const WPA_SUPPLICANT_PATH: &str = "/fi/w1/wpa_supplicant1";
 trait WpaSupplicant {
     #[zbus(property)]
     fn interfaces(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
-
-    #[zbus(signal)]
-    fn interface_added(
-        &self,
-        interface: OwnedObjectPath,
-        properties: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn interface_removed(&self, interface: OwnedObjectPath) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -66,19 +54,6 @@ trait WpaInterface {
 
     fn remove_network(&self, network: OwnedObjectPath) -> zbus::Result<()>;
     fn save_config(&self) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn scan_done(&self, success: bool) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn bss_added(
-        &self,
-        bss: OwnedObjectPath,
-        properties: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn bss_removed(&self, bss: OwnedObjectPath) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -111,27 +86,25 @@ trait WpaNetwork {
     fn properties(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 }
 
-// Every proxy whose properties are read is built with `CacheProperties::No`, as in `iwd.rs`.
+// Every proxy is built for `service`, and with `CacheProperties::No`, as in `iwd.rs`.
 #[derive(Clone)]
 pub struct WpaSupplicantBackend {
     connection: Connection,
+    /// The connection of the wpa_supplicant that was running.
+    service: BusName<'static>,
 }
 
 impl WpaSupplicantBackend {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
-    }
-
-    pub fn spawn_listener(
-        &self,
-        sender: mpsc::Sender<BackendEvent>,
-        actions_ended: watch::Receiver<u64>,
-    ) -> JoinHandle<()> {
-        wifi_listener::spawn(self.clone(), sender, actions_ended)
+    pub(crate) fn new(connection: Connection, owner: OwnedUniqueName) -> Self {
+        Self {
+            connection,
+            service: owner.into(),
+        }
     }
 
     async fn manager_proxy(&self) -> Result<WpaSupplicantProxy<'_>, BackendError> {
         WpaSupplicantProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(WPA_SUPPLICANT_PATH)
             .cache_properties(CacheProperties::No)
             .build()
@@ -144,6 +117,7 @@ impl WpaSupplicantBackend {
         path: OwnedObjectPath,
     ) -> Result<WpaInterfaceProxy<'_>, BackendError> {
         WpaInterfaceProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
@@ -153,6 +127,7 @@ impl WpaSupplicantBackend {
 
     async fn bss_proxy(&self, path: OwnedObjectPath) -> Result<WpaBssProxy<'_>, BackendError> {
         WpaBssProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
@@ -165,6 +140,7 @@ impl WpaSupplicantBackend {
         path: OwnedObjectPath,
     ) -> Result<WpaNetworkProxy<'_>, BackendError> {
         WpaNetworkProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
@@ -222,47 +198,23 @@ impl WatchedWifi for WpaSupplicantBackend {
         Ok(false)
     }
 
-    fn means_off(_error: &BackendError) -> bool {
-        false
-    }
-
-    async fn wait_for_change(&self) -> Result<(), BackendError> {
-        let manager = self.manager_proxy().await?;
-        let mut changes: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>> =
-            FuturesUnordered::new();
-        let mut interface_added = manager
-            .receive_interface_added()
+    async fn changes(&self) -> Result<Changes, BackendError> {
+        let rules = [
+            (MANAGER_INTERFACE, "InterfaceAdded"),
+            (MANAGER_INTERFACE, "InterfaceRemoved"),
+            (WPA_INTERFACE, "ScanDone"),
+            (WPA_INTERFACE, "BSSAdded"),
+            (WPA_INTERFACE, "BSSRemoved"),
+        ]
+        .map(|(interface, member)| {
+            signals_from(&self.service)
+                .interface(interface)
+                .member(member)
+                .build()
+        });
+        subscribe(&self.connection, rules, |_| true)
             .await
-            .map_err(dbus_error)?;
-        let mut interface_removed = manager
-            .receive_interface_removed()
-            .await
-            .map_err(dbus_error)?;
-
-        changes.push(Box::pin(async move {
-            tokio::select! {
-                _ = interface_added.next() => {}
-                _ = interface_removed.next() => {}
-            }
-        }));
-
-        for path in manager.interfaces().await.map_err(dbus_error)? {
-            let interface = self.interface_proxy(path).await?;
-            let mut scan_done = interface.receive_scan_done().await.map_err(dbus_error)?;
-            let mut bss_added = interface.receive_bss_added().await.map_err(dbus_error)?;
-            let mut bss_removed = interface.receive_bss_removed().await.map_err(dbus_error)?;
-
-            changes.push(Box::pin(async move {
-                tokio::select! {
-                    _ = scan_done.next() => {}
-                    _ = bss_added.next() => {}
-                    _ = bss_removed.next() => {}
-                }
-            }));
-        }
-
-        let _ = changes.next().await;
-        Ok(())
+            .map_err(dbus_error)
     }
 }
 

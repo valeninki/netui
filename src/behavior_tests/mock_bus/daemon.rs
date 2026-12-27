@@ -24,10 +24,13 @@ pub struct PrivateBus {
 }
 
 impl PrivateBus {
+    /// Without a `<servicedir>`, so the daemon can never start a real service.
     pub fn start() -> Self {
-        let directory = new_directory();
+        Self::start_in(new_directory(), "")
+    }
 
-        // No <servicedir>, so the daemon can never start a real service.
+    /// `more` goes into the configuration of the bus.
+    pub(super) fn start_in(directory: PathBuf, more: &str) -> Self {
         let config = directory.join("bus.conf");
         std::fs::write(
             &config,
@@ -41,6 +44,7 @@ impl PrivateBus {
                  <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
                  <allow eavesdrop=\"true\"/>\n\
                  </policy>\n\
+                 {more}\n\
                  </busconfig>\n",
                 directory.display()
             ),

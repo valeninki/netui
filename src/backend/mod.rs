@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use netui_helper::{DnsServers, Invalid, Profile, StaticAddress, bus_error};
 use std::{collections::BTreeMap, fmt::Display, io, net::IpAddr, time::Duration};
 use thiserror::Error;
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
+use tokio::sync::mpsc;
+use zbus::{
+    Connection, OwnedObjectPath,
+    fdo::{self, DBusProxy},
+    names::{OwnedUniqueName, WellKnownName},
 };
-use zbus::{Connection, OwnedObjectPath, fdo::DBusProxy, names::BusName};
 
 use crate::{
     app::{BackendEvent, Source},
@@ -25,6 +26,7 @@ use crate::{
 };
 
 pub use netui_helper::DnsOverTlsMode;
+pub use wifi_listener::spawn as spawn_wifi_listener;
 
 use bus::{BUS, Bus, Cancel, Timeouts, within};
 
@@ -227,6 +229,9 @@ pub enum BackendError {
     ServiceUnavailable { service: String },
     #[error("backend operation is not available: {0}")]
     Unavailable(String),
+    /// iwd is running, but there is no adapter, or it is switched off.
+    #[error("iwd has no Wi-Fi adapter to use")]
+    NoStation,
     #[error("backend operation failed: {0}")]
     Operation(String),
     #[error("timed out: {0}")]
@@ -335,21 +340,48 @@ pub trait NetworkdManager: Send + Sync {
     async fn get_interfaces(&self) -> Result<Vec<NetworkInterface>, BackendError>;
 }
 
+/// A Wi-Fi service that netui can use. If both are running, it uses the first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WifiService {
+    Iwd,
+    WpaSupplicant,
+}
+
+impl WifiService {
+    const ALL: [Self; 2] = [Self::Iwd, Self::WpaSupplicant];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Iwd => "iwd",
+            Self::WpaSupplicant => "wpa_supplicant",
+        }
+    }
+
+    fn bus_name(self) -> WellKnownName<'static> {
+        WellKnownName::from_static_str_unchecked(match self {
+            Self::Iwd => "net.connman.iwd",
+            Self::WpaSupplicant => "fi.w1.wpa_supplicant1",
+        })
+    }
+}
+
 pub enum ActiveWifiBackend {
     Iwd(iwd::IwdBackend),
     WpaSupplicant(wpa_supplicant::WpaSupplicantBackend),
 }
 
 impl ActiveWifiBackend {
-    /// `actions_ended` is `App`'s count. See [`BackendEvent::WifiNetworksUpdated`].
-    pub fn spawn_listener(
-        &self,
-        sender: mpsc::Sender<BackendEvent>,
-        actions_ended: watch::Receiver<u64>,
-    ) -> JoinHandle<()> {
-        match self {
-            Self::Iwd(backend) => backend.spawn_listener(sender, actions_ended),
-            Self::WpaSupplicant(backend) => backend.spawn_listener(sender, actions_ended),
+    fn new(
+        service: WifiService,
+        owner: OwnedUniqueName,
+        connection: Connection,
+        timeouts: Timeouts,
+    ) -> Self {
+        match service {
+            WifiService::Iwd => Self::Iwd(iwd::IwdBackend::new(connection, owner, timeouts)),
+            WifiService::WpaSupplicant => {
+                Self::WpaSupplicant(wpa_supplicant::WpaSupplicantBackend::new(connection, owner))
+            }
         }
     }
 }
@@ -485,38 +517,33 @@ pub async fn detect_wifi_backend(
     call_timeout: Duration,
 ) -> Result<Option<ActiveWifiBackend>, BackendError> {
     let connection = bus.connect(call_timeout).await?;
-    let is_running = async |service| {
-        let answer = service_has_owner(&connection, service);
-        within(BUS, bus.timeouts.call, answer).await
-    };
-
-    if is_running(iwd::IWD_SERVICE).await? {
-        return Ok(Some(ActiveWifiBackend::Iwd(
-            iwd::IwdBackend::from_connection(connection, bus.timeouts),
-        )));
-    }
-
-    if is_running(wpa_supplicant::WPA_SUPPLICANT_SERVICE).await? {
-        return Ok(Some(ActiveWifiBackend::WpaSupplicant(
-            wpa_supplicant::WpaSupplicantBackend::from_connection(connection),
-        )));
-    }
-
-    Ok(None)
+    let mut owners = wifi_service_owners(&connection, bus.timeouts.call).await?;
+    Ok(owners
+        .pop_first()
+        .map(|(service, owner)| ActiveWifiBackend::new(service, owner, connection, bus.timeouts)))
 }
 
-fn bus_name(name: &'static str) -> Result<BusName<'static>, BackendError> {
-    BusName::try_from(name).map_err(generic_error)
-}
-
-pub(crate) async fn service_has_owner(
+/// The Wi-Fi services that are running, with their connections to the bus. netui uses the first.
+async fn wifi_service_owners(
     connection: &Connection,
-    service: &'static str,
-) -> Result<bool, BackendError> {
+    limit: Duration,
+) -> Result<BTreeMap<WifiService, OwnedUniqueName>, BackendError> {
     let dbus = DBusProxy::new(connection).await.map_err(dbus_error)?;
-    dbus.name_has_owner(bus_name(service)?)
-        .await
-        .map_err(|error| call_error(BUS, error))
+    let mut owners = BTreeMap::new();
+    for service in WifiService::ALL {
+        let owner = async {
+            // This never starts the service.
+            match dbus.get_name_owner(service.bus_name().into()).await {
+                Ok(owner) => Ok(Some(owner)),
+                Err(fdo::Error::NameHasNoOwner(_)) => Ok(None),
+                Err(error) => Err(call_error(BUS, error)),
+            }
+        };
+        if let Some(owner) = within(BUS, limit, owner).await? {
+            owners.insert(service, owner);
+        }
+    }
+    Ok(owners)
 }
 
 /// The error of a call to `service`, which may be that it did not answer in time.

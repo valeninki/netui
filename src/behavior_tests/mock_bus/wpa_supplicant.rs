@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, fdo, interface};
+use zbus::{
+    Connection, OwnedObjectPath, OwnedVariant, Variant, fdo, interface, names::OwnedUniqueName,
+};
 
 use super::PrivateBus;
 
@@ -246,6 +248,14 @@ impl MockWpaSupplicant {
         let name = "fi.w1.wpa_supplicant1";
         mock.connection.request_name(name).await.expect("bus name");
         mock
+    }
+
+    pub fn owner(&self) -> OwnedUniqueName {
+        self.connection.unique_name().expect("a bus name").clone()
+    }
+
+    pub async fn stop(self) {
+        self.connection.close().await.expect("an open connection");
     }
 
     /// Save a profile under a number, replacing what had that number before.

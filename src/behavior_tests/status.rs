@@ -212,6 +212,55 @@ fn wifi_turning_off_is_reported_once_each_time() {
     );
 }
 
+/// Not the same as Wi-Fi that is turned off (A3).
+#[test]
+fn a_service_that_stopped_is_an_error_until_there_is_a_list_again() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    let stopped = || BackendEvent::WifiServiceLeft {
+        stopped: Some("iwd"),
+    };
+    harness.apply(failed(Source::WifiScan, "scan refused"));
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    harness.apply(stopped());
+    assert_eq!(status(&harness), ("Error: iwd is not running", true));
+    assert!(harness.app.wifi_networks().is_empty());
+    assert!(!harness.app.is_busy());
+
+    harness.networks(vec![known("home", 80)]);
+    assert_eq!(status(&harness), ("Ready", false));
+
+    // It stops while there is no adapter, and starts again with one.
+    harness.apply(BackendEvent::WifiTurnedOff);
+    harness.apply(stopped());
+    assert_eq!(status(&harness), ("Error: iwd is not running", true));
+    harness.networks(Vec::new());
+
+    assert_eq!(
+        logs(&harness),
+        [
+            "[Wi-Fi scan] Error: scan refused",
+            "[Wi-Fi] Error: iwd is not running",
+            "[Wi-Fi] working again",
+            "[Wi-Fi] turned off",
+            "[Wi-Fi] Error: iwd is not running",
+            "[Wi-Fi] working again",
+        ]
+    );
+}
+
+#[test]
+fn another_service_replaces_the_list_without_an_error() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    harness.apply(BackendEvent::WifiServiceLeft { stopped: None });
+
+    assert_eq!(status(&harness), ("Ready", false));
+    assert!(harness.app.wifi_networks().is_empty());
+    assert!(!harness.app.is_busy());
+}
+
 #[test]
 fn a_key_press_takes_the_status_line_from_an_error() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);

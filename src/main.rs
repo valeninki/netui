@@ -22,7 +22,7 @@ use app::{
 };
 use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
-    detect_wifi_backend, forget_network, networkd::NetworkdDbus,
+    forget_network, networkd::NetworkdDbus, spawn_wifi_listener,
 };
 use connect::{start_connection, start_disconnection, undo_leftovers};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -241,20 +241,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 /// Starts the backends without waiting for them. Each has its own task, so that one that
 /// hangs does not hold up the other.
 fn start_backends(app: &App) {
-    let (bus, sender, actions_ended) = (app.bus(), app.backend_event_sender(), app.actions_ended());
-    tokio::spawn(async move {
-        let detect = || detect_wifi_backend(&bus, bus.timeouts.call);
-        match retry(&sender, Source::Wifi, detect).await {
-            Some(Some(backend)) => {
-                backend.spawn_listener(sender, actions_ended);
-            }
-            Some(None) => {
-                let message = "[Wi-Fi] neither iwd nor wpa_supplicant is running";
-                let _ = sender.send(app::BackendEvent::Log(message.into())).await;
-            }
-            None => {}
-        }
-    });
+    spawn_wifi_listener(app.bus(), app.backend_event_sender(), app.actions_ended());
 
     let (bus, sender) = (app.bus(), app.backend_event_sender());
     tokio::spawn(async move {

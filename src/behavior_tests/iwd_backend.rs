@@ -20,6 +20,7 @@ use crate::{
         BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity,
         bus::{Bus, Cancel, Timeouts},
         iwd::IwdBackend,
+        spawn_wifi_listener,
     },
 };
 
@@ -30,7 +31,7 @@ async fn start(
 ) -> (PrivateBus, RunningIwd, IwdBackend) {
     let bus = PrivateBus::start();
     let iwd = MockIwd::start(&bus, stations, out_of_range).await;
-    let backend = IwdBackend::from_connection(bus.connect().await, Timeouts::default());
+    let backend = IwdBackend::new(bus.connect().await, iwd.owner(), Timeouts::default());
     (bus, iwd, backend)
 }
 
@@ -656,14 +657,15 @@ async fn a_name_with_control_characters_is_used_unchanged() {
 
 #[tokio::test]
 async fn the_listener_scans_lists_and_follows_station_changes() {
-    let (_bus, iwd, backend) = start(
+    let (bus, iwd, _) = start(
         vec![station(3, vec![network("home", "psk", -4000).known()])],
         Vec::new(),
     )
     .await;
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
     let actions_ended = watch::Sender::new(0);
-    let listener = backend.spawn_listener(sender, actions_ended.subscribe());
+    let bus = bus.bus(Timeouts::default());
+    let listener = spawn_wifi_listener(bus, sender, actions_ended.subscribe());
     let networks = |event| match event {
         BackendEvent::WifiNetworksUpdated { networks, .. } => Some(networks),
         _ => None,
@@ -674,19 +676,18 @@ async fn the_listener_scans_lists_and_follows_station_changes() {
     assert_eq!(iwd.calls(), [format!("Scan {}", station_path(3))]);
 
     // Well inside the 30 second poll, so only the signal can bring this.
-    wait_for_event(&mut events, networks, async || {
-        iwd.set_station_state(3, "disconnected").await;
-    })
-    .await;
+    iwd.set_station_state(3, "disconnected").await;
+    wait_for_event(&mut events, networks, async || {}).await;
     listener.abort();
 }
 
 #[tokio::test]
 async fn the_listener_reports_wifi_off_when_there_is_no_station() {
-    let (_bus, _iwd, backend) = start(Vec::new(), Vec::new()).await;
+    let (bus, _iwd, _) = start(Vec::new(), Vec::new()).await;
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
     let actions_ended = watch::Sender::new(0);
-    let listener = backend.spawn_listener(sender, actions_ended.subscribe());
+    let bus = bus.bus(Timeouts::default());
+    let listener = spawn_wifi_listener(bus, sender, actions_ended.subscribe());
 
     wait_for_event(
         &mut events,

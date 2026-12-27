@@ -1,16 +1,15 @@
 use std::{collections::HashMap, future::Future, pin::Pin, time::Duration};
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use netui_helper::bus_error;
 use serde::{Serialize, Serializer};
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot};
 use zbus::{
-    Connection, DBusError, OwnedObjectPath, OwnedVariant, Signature, Type, fdo::PropertiesProxy,
-    interface, proxy, proxy::CacheProperties,
+    Connection, DBusError, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Signature, Type,
+    Variant, interface,
+    names::{BusName, OwnedUniqueName},
+    proxy,
+    proxy::CacheProperties,
 };
 
 use crate::{app::BackendEvent, secret::Secret};
@@ -20,14 +19,15 @@ use super::{
     add_network,
     bus::{Cancel, Timeouts, within},
     call_error, no_saved_profile, unless_gone,
-    wifi_listener::{self, RETRY_DELAY, WatchedWifi, WifiState},
+    wifi_listener::{Changes, WatchedWifi, WifiState, signals_from, subscribe},
 };
-
-pub const IWD_SERVICE: &str = "net.connman.iwd";
 
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";
 const PASSWORD_AGENT_PATH: &str = "/org/netui/IwdPasswordAgent";
 const STATION_INTERFACE: &str = "net.connman.iwd.Station";
+const DEVICE_INTERFACE: &str = "net.connman.iwd.Device";
+const INTERFACES_ADDED: &str = "InterfacesAdded";
+const INTERFACES_REMOVED: &str = "InterfacesRemoved";
 /// How long to give iwd to end a canceled `Connect` before asking again.
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -39,9 +39,6 @@ trait IwdStation {
     fn scan(&self) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn get_ordered_networks(&self) -> zbus::Result<Vec<(OwnedObjectPath, i16)>>;
-
-    #[zbus(property)]
-    fn state(&self) -> zbus::Result<String>;
 
     #[zbus(property)]
     fn scanning(&self) -> zbus::Result<bool>;
@@ -222,37 +219,34 @@ impl Prompt {
     }
 }
 
+// Every proxy is built for `service`, never for iwd's own name: a call to that name would start an
+// iwd that the user has stopped.
+//
 // Every proxy whose properties are read is built with `CacheProperties::No`. zbus applies the
 // connection's method timeout to a plain `Get`, but would fill the cache without any limit.
-#[derive(Clone)]
 pub struct IwdBackend {
     connection: Connection,
+    /// The connection of the iwd that was running. Once that one has gone, every call fails.
+    service: BusName<'static>,
     timeouts: Timeouts,
 }
 
 impl IwdBackend {
     /// To connect to a network, the method timeout of `connection` has to be longer than
     /// `timeouts.join` and `timeouts.cancel` together.
-    pub(crate) fn from_connection(connection: Connection, timeouts: Timeouts) -> Self {
+    pub(crate) fn new(connection: Connection, owner: OwnedUniqueName, timeouts: Timeouts) -> Self {
         Self {
             connection,
+            service: owner.into(),
             timeouts,
         }
-    }
-
-    pub fn spawn_listener(
-        &self,
-        sender: mpsc::Sender<BackendEvent>,
-        actions_ended: watch::Receiver<u64>,
-    ) -> JoinHandle<()> {
-        wifi_listener::spawn(self.clone(), sender, actions_ended)
     }
 
     async fn station_paths(&self) -> Result<Vec<String>, BackendError> {
         let root = self.introspect(IWD_ROOT_PATH).await?;
         let mut stations = Vec::new();
 
-        // iwd does not provide ObjectManager, so walk root -> adapter -> device.
+        // Walk root -> adapter -> device.
         for adapter in child_nodes(&root) {
             let adapter_path = format!("{IWD_ROOT_PATH}/{adapter}");
             let Some(adapter_xml) = unless_gone(self.introspect(&adapter_path).await)? else {
@@ -281,6 +275,7 @@ impl IwdBackend {
 
     async fn introspect(&self, path: &str) -> Result<String, BackendError> {
         IntrospectableProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .build()
             .await
@@ -295,6 +290,7 @@ impl IwdBackend {
         path: &'a str,
     ) -> Result<IwdStationProxy<'a>, BackendError> {
         IwdStationProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
@@ -302,32 +298,12 @@ impl IwdBackend {
             .map_err(dbus_error)
     }
 
-    async fn is_wifi_active(&self) -> Result<bool, BackendError> {
-        let station_paths = self.station_paths().await?;
-        if station_paths.is_empty() {
-            return Ok(false);
-        }
-
-        for path in station_paths {
-            let state = self
-                .station_proxy(&path)
-                .await?
-                .state()
-                .await
-                .map_err(dbus_error)?;
-            if !state.eq_ignore_ascii_case("off") {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
     async fn network_proxy(
         &self,
         path: OwnedObjectPath,
     ) -> Result<IwdNetworkProxy<'_>, BackendError> {
         IwdNetworkProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .cache_properties(CacheProperties::No)
             .build()
@@ -337,6 +313,7 @@ impl IwdBackend {
 
     async fn agent_manager_proxy(&self) -> Result<IwdAgentManagerProxy<'_>, BackendError> {
         IwdAgentManagerProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(IWD_ROOT_PATH)
             .build()
             .await
@@ -348,6 +325,7 @@ impl IwdBackend {
         path: OwnedObjectPath,
     ) -> Result<IwdKnownNetworkProxy<'_>, BackendError> {
         IwdKnownNetworkProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(path)
             .build()
             .await
@@ -578,6 +556,7 @@ impl IwdBackend {
     /// The kernel's name for an adapter.
     async fn device_name(&self, adapter: &OwnedObjectPath) -> Result<String, BackendError> {
         IwdDeviceProxy::builder(&self.connection)
+            .destination(&self.service)
             .path(adapter.clone())
             .cache_properties(CacheProperties::No)
             .build()
@@ -591,7 +570,9 @@ impl IwdBackend {
     /// Fails if iwd sets addresses, routes and DNS servers itself, or does not say whether it
     /// does. Together with a profile, the link would have both. netui never changes that setting.
     pub async fn require_no_own_addresses(&self) -> Result<(), BackendError> {
-        let daemon = IwdDaemonProxy::new(&self.connection)
+        let daemon = IwdDaemonProxy::builder(&self.connection)
+            .destination(&self.service)
+            .build()
             .await
             .map_err(dbus_error)?;
         let info = daemon.get_info().await.map_err(dbus_error)?;
@@ -612,15 +593,13 @@ impl IwdBackend {
 #[async_trait]
 impl WatchedWifi for IwdBackend {
     async fn state(&self) -> Result<WifiState, BackendError> {
-        match self.is_wifi_active().await {
-            Ok(true) => Ok(WifiState::On {
-                // iwd has just answered, so not knowing this is no reason to stop.
-                scanning: self.is_scan_running().await.unwrap_or(false),
-            }),
-            Ok(false) => Ok(WifiState::Off),
-            Err(error) if Self::means_off(&error) => Ok(WifiState::Off),
-            Err(error) => Err(error),
+        if self.station_paths().await?.is_empty() {
+            return Ok(WifiState::Off);
         }
+        Ok(WifiState::On {
+            // iwd has just answered, so not knowing this is no reason to stop.
+            scanning: self.is_scan_running().await.unwrap_or(false),
+        })
     }
 
     async fn is_scan_running(&self) -> Result<bool, BackendError> {
@@ -639,35 +618,31 @@ impl WatchedWifi for IwdBackend {
         Ok(false)
     }
 
-    fn means_off(error: &BackendError) -> bool {
-        wifi_is_off_error(error)
-    }
-
-    async fn wait_for_change(&self) -> Result<(), BackendError> {
-        let mut changes = FuturesUnordered::new();
-
-        for path in self.station_paths().await? {
-            let properties = PropertiesProxy::builder(&self.connection)
-                .destination(IWD_SERVICE)
-                .path(path)
-                .build()
-                .await
-                .map_err(dbus_error)?;
-            let mut changed = properties
-                .receive_properties_changed()
-                .await
-                .map_err(dbus_error)?;
-
-            changes.push(async move { changed.next().await });
+    async fn changes(&self) -> Result<Changes, BackendError> {
+        let mut rules = Vec::new();
+        // Of every adapter, also one that comes later.
+        for interface in [STATION_INTERFACE, DEVICE_INTERFACE] {
+            rules.push(
+                signals_from(&self.service)
+                    .path_namespace(IWD_ROOT_PATH)
+                    .interface("org.freedesktop.DBus.Properties")
+                    .member("PropertiesChanged")
+                    .add_arg(interface)
+                    .build(),
+            );
         }
-
-        if changes.is_empty() {
-            tokio::time::sleep(RETRY_DELAY).await;
-        } else {
-            let _ = changes.next().await;
+        for member in [INTERFACES_ADDED, INTERFACES_REMOVED] {
+            rules.push(
+                signals_from(&self.service)
+                    .path("/")
+                    .interface("org.freedesktop.DBus.ObjectManager")
+                    .member(member)
+                    .build(),
+            );
         }
-
-        Ok(())
+        subscribe(&self.connection, rules, may_change_the_list)
+            .await
+            .map_err(dbus_error)
     }
 }
 
@@ -676,30 +651,12 @@ impl WifiBackend for IwdBackend {
     async fn scan(&self) -> Result<(), BackendError> {
         let station_paths = self.station_paths().await?;
         if station_paths.is_empty() {
-            return Err(BackendError::Unavailable(
-                "iwd is not managing a station interface".into(),
-            ));
+            return Err(BackendError::NoStation);
         }
 
-        let mut active_station = false;
         for path in station_paths {
             let station = self.station_proxy(&path).await?;
-            if station
-                .state()
-                .await
-                .map_err(dbus_error)?
-                .eq_ignore_ascii_case("off")
-            {
-                continue;
-            }
-            active_station = true;
             station.scan().await.map_err(dbus_error)?;
-        }
-
-        if !active_station {
-            return Err(BackendError::Unavailable(
-                "iwd is not managing an active station interface".into(),
-            ));
         }
 
         Ok(())
@@ -836,44 +793,17 @@ fn dbus_error(error: impl Into<zbus::Error>) -> BackendError {
     call_error("iwd", error)
 }
 
-fn wifi_is_off_error(error: &BackendError) -> bool {
-    if error.is_service_unavailable() {
-        return true;
-    }
-
-    let message = error.to_string().to_ascii_lowercase();
-    [
-        "iwd is not managing",
-        "not managing a station",
-        "no station interface",
-        "no such device",
-        "device not found",
-        "powered off",
-        "serviceunknown",
-        "namehasnoowner",
-    ]
-    .iter()
-    .any(|phrase| message.contains(phrase))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::wifi_is_off_error;
-    use crate::backend::BackendError;
-
-    #[test]
-    fn recognizes_non_fatal_iwd_off_states() {
-        assert!(wifi_is_off_error(&BackendError::Unavailable(
-            "iwd is not managing a station interface".into()
-        )));
-        assert!(wifi_is_off_error(&BackendError::Operation(
-            "device not found".into()
-        )));
-        assert!(wifi_is_off_error(&BackendError::ServiceUnavailable {
-            service: "net.connman.iwd".into(),
-        }));
-        assert!(!wifi_is_off_error(&BackendError::Operation(
-            "permission denied".into()
-        )));
+/// Whether a signal is about an adapter. iwd also announces every network and access point that a
+/// scan finds, one by one. The end of the scan covers those.
+fn may_change_the_list(signal: &Message) -> bool {
+    let body = signal.body();
+    match signal.header().member().map(|member| member.as_str()) {
+        Some(INTERFACES_ADDED) => body
+            .deserialize::<(ObjectPath<'_>, HashMap<&str, HashMap<&str, Variant<'_>>>)>()
+            .is_ok_and(|(_, interfaces)| interfaces.contains_key(STATION_INTERFACE)),
+        Some(INTERFACES_REMOVED) => body
+            .deserialize::<(ObjectPath<'_>, Vec<&str>)>()
+            .is_ok_and(|(_, interfaces)| interfaces.contains(&STATION_INTERFACE)),
+        _ => true,
     }
 }

@@ -19,7 +19,7 @@ type Interfaces = Vec<(Vec<Bss>, Vec<(&'static str, &'static str)>)>;
 async fn start(interfaces: Interfaces) -> (PrivateBus, MockWpaSupplicant, WpaSupplicantBackend) {
     let bus = PrivateBus::start();
     let mock = MockWpaSupplicant::start(&bus, interfaces).await;
-    let backend = WpaSupplicantBackend::from_connection(bus.connect().await);
+    let backend = WpaSupplicantBackend::new(bus.connect().await, mock.owner());
     (bus, mock, backend)
 }
 

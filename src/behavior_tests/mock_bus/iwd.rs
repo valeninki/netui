@@ -5,8 +5,8 @@
 //! layer (introspection, properties, unknown methods) follow ell 0.83
 //! `ell/dbus-service.c`, the library iwd is built on.
 //!
-//! Left out because netui never touches it: `ObjectManager`, BSS objects, the `Adapter`
-//! members, and those of `Device` except `Name`.
+//! Left out because netui never touches it: the methods of `ObjectManager`, BSS objects, the
+//! `Adapter` members, and those of `Device` except `Name`.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -16,7 +16,10 @@ use std::{
 
 use netui_helper::bus_error;
 use tokio::sync::Notify;
-use zbus::{Connection, Message, ObjectPath, OwnedObjectPath, Variant, message::Header};
+use zbus::{
+    Connection, Message, ObjectPath, OwnedObjectPath, Variant, message::Header,
+    names::OwnedUniqueName,
+};
 
 use super::{Failure, PrivateBus};
 
@@ -28,6 +31,7 @@ const NETWORK: &str = "net.connman.iwd.Network";
 const KNOWN_NETWORK: &str = "net.connman.iwd.KnownNetwork";
 const AGENT_MANAGER: &str = "net.connman.iwd.AgentManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 
 /// A network an access point offers to one station.
@@ -371,6 +375,67 @@ pub struct RunningIwd {
 }
 
 impl RunningIwd {
+    pub fn owner(&self) -> OwnedUniqueName {
+        self.connection.unique_name().expect("a bus name").clone()
+    }
+
+    /// Ends iwd as a crash does. Calls that still wait get no answer from it.
+    pub async fn stop(self) {
+        self.connection.close().await.expect("an open connection");
+    }
+
+    /// Adds an adapter that is switched on, and announces it.
+    pub async fn plug_in(&self, station: Station) {
+        let path = station.path();
+        self.mock.lock().stations.push(station);
+        self.announce_object(&path, &[DEVICE, STATION]).await;
+    }
+
+    /// Switches an adapter off, and announces that. iwd keeps its device then, which this mock
+    /// does not.
+    pub async fn unplug(&self, index: u32) {
+        let mut stations = std::mem::take(&mut self.mock.lock().stations);
+        stations.retain(|station| station.index != index);
+        self.mock.lock().stations = stations;
+        let removed = (owned(station_path(index)), vec![STATION]);
+        self.connection
+            .emit_signal(
+                None::<&str>,
+                "/",
+                OBJECT_MANAGER,
+                "InterfacesRemoved",
+                &removed,
+            )
+            .await
+            .expect("signal");
+    }
+
+    /// A network comes into range, and iwd announces its object.
+    pub async fn discover(&self, index: u32, network: Network) {
+        let path = network_path(index, network.ssid, network.kind);
+        for station in &mut self.mock.lock().stations {
+            if station.index == index {
+                station.networks.push(network.clone());
+            }
+        }
+        self.announce_object(&path, &[NETWORK]).await;
+    }
+
+    async fn announce_object(&self, path: &str, interfaces: &[&str]) {
+        let added: HashMap<_, _> = {
+            let state = self.mock.lock();
+            let interfaces = interfaces.iter();
+            interfaces
+                .map(|interface| (*interface, state.properties(path, interface)))
+                .collect()
+        };
+        let added = (owned(path.into()), added);
+        self.connection
+            .emit_signal(None::<&str>, "/", OBJECT_MANAGER, "InterfacesAdded", &added)
+            .await
+            .expect("signal");
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.mock.lock().calls.clone()
     }

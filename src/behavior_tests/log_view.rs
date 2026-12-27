@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, Source},
-    backend::{WifiBackend, bus::Timeouts, detect_wifi_backend},
+    backend::{WifiBackend, bus::Timeouts, detect_wifi_backend, spawn_wifi_listener},
     handle_terminal_event, render,
 };
 
@@ -267,13 +267,9 @@ async fn the_listener_reports_that_a_scan_request_worked() {
     let home = network("home", "psk", -4000);
     let _iwd = MockIwd::start(&private, vec![station(3, vec![home])], Vec::new()).await;
     let bus = private.bus(Timeouts::default());
-    let backend = detect_wifi_backend(&bus, bus.timeouts.call)
-        .await
-        .unwrap()
-        .expect("a running backend");
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
     let actions_ended = watch::Sender::new(0);
-    let listener = backend.spawn_listener(sender, actions_ended.subscribe());
+    let listener = spawn_wifi_listener(bus, sender, actions_ended.subscribe());
 
     wait_for_event(
         &mut events,

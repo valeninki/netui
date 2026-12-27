@@ -25,7 +25,30 @@ use crate::backend::bus::{Bus, Timeouts};
 pub use daemon::PrivateBus;
 use daemon::{CALL_TIMEOUT, new_directory};
 
+const ACTIVATIONS: &str = "activations";
+
 impl PrivateBus {
+    /// A bus that starts `service` when somebody calls it while it is not running, as the real one
+    /// does for iwd. All that this one "starts" is a script that leaves a trace.
+    pub fn start_with_activation(service: &str) -> Self {
+        let directory = new_directory();
+        let services = directory.join("services");
+        std::fs::create_dir_all(&services).expect("directory");
+        let trace = directory.join(ACTIVATIONS);
+        let file = format!(
+            "[D-BUS Service]\nName={service}\nExec=/bin/sh -c 'echo {service} >> {}'\n",
+            trace.display()
+        );
+        std::fs::write(services.join(format!("{service}.service")), file).expect("file");
+        let more = format!("<servicedir>{}</servicedir>", services.display());
+        Self::start_in(directory, &more)
+    }
+
+    /// Which services the bus was made to start, one per line.
+    pub fn activations(&self) -> String {
+        self.read(ACTIVATIONS)
+    }
+
     /// How netui itself reaches this bus.
     pub fn bus(&self, timeouts: Timeouts) -> Bus {
         // The adapters of the mock iwd's stations. They must not be found in /sys.
@@ -144,8 +167,8 @@ pub struct Failure(pub &'static str, pub String);
 /// Wait for `wanted` to return something for a backend event, running `poke` while
 /// nothing arrives.
 ///
-/// netui subscribes to signals only after it has read the data (`AUDIT.md`, B8), so a
-/// single change can be missed. `poke` repeats it until netui is listening.
+/// For networkd, netui subscribes to signals only after it has read the data (`AUDIT.md`, B8), so
+/// a single change can be missed. `poke` repeats it until netui is listening.
 pub async fn wait_for_event<E, T>(
     events: &mut tokio::sync::mpsc::Receiver<E>,
     mut wanted: impl FnMut(E) -> Option<T>,
