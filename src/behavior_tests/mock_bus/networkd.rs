@@ -2,16 +2,18 @@
 //!
 //! `ListLinks`, `DescribeLink`, link object paths, `PropertiesChanged` and error names
 //! follow systemd's `src/network/networkd-manager-bus.c`, `networkd-link-bus.c` and
-//! `networkd-json.c`. The JSON holds only a subset of the keys networkd writes.
+//! `networkd-json.c`. The JSON holds only a subset of the keys networkd writes. When links come
+//! and go follows `networkd-link.c`: nothing but `PropertiesChanged` on the link's object says so.
 
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
-use zbus::{Connection, Message, OwnedObjectPath, Variant};
+use zbus::{Connection, Message, OwnedObjectPath, Variant, names::OwnedUniqueName};
 
 use super::{Failure, PrivateBus};
 
@@ -115,24 +117,73 @@ fn link_path(index: i32) -> String {
     )
 }
 
+#[derive(Default)]
+struct State {
+    links: Vec<Link>,
+    /// The error of every `DescribeLink`, whatever the link.
+    failure: Option<&'static str>,
+    /// How long after a call `DescribeLink` is answered. The answer is from before that.
+    delay: Duration,
+}
+
 pub struct RunningNetworkd {
-    links: Arc<Mutex<Vec<Link>>>,
+    state: Arc<Mutex<State>>,
     connection: Connection,
 }
 
 impl RunningNetworkd {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("mock links")
+    }
+
+    /// The connection that netui has to call.
+    pub fn owner(&self) -> OwnedUniqueName {
+        self.connection.unique_name().expect("a bus name").clone()
+    }
+
+    /// Ends networkd as a crash does.
+    pub async fn stop(self) {
+        self.connection.close().await.expect("an open connection");
+    }
+
+    pub fn fail_descriptions(&self, error: Option<&'static str>) {
+        self.state().failure = error;
+    }
+
+    pub fn delay_descriptions(&self, delay: Duration) {
+        self.state().delay = delay;
+    }
+
+    pub async fn plug_in(&self, link: Link) {
+        let (index, operational) = (link.index, link.operational_state);
+        self.state().links.push(link);
+        self.announce(index, &[("OperationalState", operational)])
+            .await;
+    }
+
+    pub async fn unplug(&self, index: i32) {
+        self.state().links.retain(|link| link.index != index);
+        self.announce(index, &[("AdministrativeState", "linger")])
+            .await;
+    }
+
     /// Change a link's states and announce it on the link object.
     pub async fn set_states(&self, index: i32, operational: &'static str, carrier: &'static str) {
-        for link in self.links.lock().expect("mock links").iter_mut() {
+        for link in self.state().links.iter_mut() {
             if link.index == index {
                 link.operational_state = operational;
                 link.carrier_state = carrier;
             }
         }
-        let values = HashMap::from([
-            ("OperationalState", Variant::from(operational)),
-            ("CarrierState", Variant::from(carrier)),
-        ]);
+        let changed = [("OperationalState", operational), ("CarrierState", carrier)];
+        self.announce(index, &changed).await;
+    }
+
+    async fn announce(&self, index: i32, changed: &[(&str, &str)]) {
+        let values: HashMap<_, _> = changed
+            .iter()
+            .map(|(name, value)| (*name, Variant::from(*value)))
+            .collect();
         self.connection
             .emit_signal(
                 None::<&str>,
@@ -150,23 +201,27 @@ pub struct MockNetworkd;
 
 impl MockNetworkd {
     pub async fn start(bus: &PrivateBus, links: Vec<Link>) -> RunningNetworkd {
-        let links = Arc::new(Mutex::new(links));
-        let served = links.clone();
+        let state = Arc::new(Mutex::new(State {
+            links,
+            ..State::default()
+        }));
+        let served = state.clone();
         let connection = bus
             .serve("org.freedesktop.network1", move |connection, call| {
-                let links = served.clone();
-                async move {
-                    let links = links.lock().expect("mock links").clone();
-                    dispatch(connection, call, links).await
-                }
+                let state = served.clone();
+                async move { dispatch(connection, call, &state).await }
             })
             .await;
 
-        RunningNetworkd { links, connection }
+        RunningNetworkd { state, connection }
     }
 }
 
-async fn dispatch(connection: Connection, call: Message, links: Vec<Link>) -> zbus::Result<()> {
+async fn dispatch(connection: Connection, call: Message, state: &Mutex<State>) -> zbus::Result<()> {
+    let (links, failure, delay) = {
+        let state = state.lock().expect("mock links");
+        (state.links.clone(), state.failure, state.delay)
+    };
     let header = call.header();
     let path = header.path().map(|p| p.as_str()).unwrap_or_default();
     let interface = header.interface().map(|i| i.as_str()).unwrap_or_default();
@@ -184,6 +239,12 @@ async fn dispatch(connection: Connection, call: Message, links: Vec<Link>) -> zb
             return connection.reply(&header, &(listed,)).await;
         }
         (MANAGER_PATH, MANAGER, "DescribeLink") => {
+            tokio::time::sleep(delay).await;
+            if let Some(error) = failure {
+                return connection
+                    .reply_error(&header, error, &"mock failure")
+                    .await;
+            }
             let index: i32 = call.body().deserialize()?;
             let link = links.iter().find(|l| l.index == index && !l.vanished);
             match link {

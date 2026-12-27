@@ -18,8 +18,10 @@ use super::{
     BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
     add_network,
     bus::{Cancel, Timeouts, within},
-    call_error, no_saved_profile, unless_gone,
-    wifi_listener::{Changes, WatchedWifi, WifiState, signals_from, subscribe},
+    call_error, no_saved_profile,
+    signals::{Changes, signals_from, subscribe},
+    unless_gone,
+    wifi_listener::{WatchedWifi, WifiState},
 };
 
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";

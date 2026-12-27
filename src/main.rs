@@ -22,7 +22,7 @@ use app::{
 };
 use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
-    forget_network, networkd::NetworkdDbus, spawn_wifi_listener,
+    forget_network, networkd, spawn_wifi_listener,
 };
 use connect::{start_connection, start_disconnection, undo_leftovers};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -247,7 +247,7 @@ fn start_backends(app: &App) {
     tokio::spawn(async move {
         let connect = || bus.connect(bus.timeouts.call);
         if let Some(connection) = retry(&sender, Source::Networkd, connect).await {
-            NetworkdDbus::from_connection(connection).spawn_listener(sender);
+            networkd::spawn_listener(connection, bus.timeouts.call, sender);
         }
     });
 }
@@ -1054,8 +1054,10 @@ fn render_interfaces(frame: &mut Frame, app: &mut App, area: ratatui::layout::Re
             .map(|interface| {
                 let loopback = interface.is_loopback || interface.name == "lo";
                 let state_label = if loopback
-                    && matches!(interface.operational_state, OperationalState::Unknown)
-                {
+                    && matches!(
+                        interface.operational_state,
+                        OperationalState::Unknown | OperationalState::Carrier
+                    ) {
                     "loopback"
                 } else {
                     operational_state_label(interface.operational_state)
@@ -1064,11 +1066,14 @@ fn render_interfaces(frame: &mut Frame, app: &mut App, area: ratatui::layout::Re
                     Color::Cyan
                 } else {
                     match interface.operational_state {
-                        OperationalState::Routable => Color::Green,
+                        OperationalState::Routable | OperationalState::Enslaved => Color::Green,
                         OperationalState::Degraded
+                        | OperationalState::Missing
                         | OperationalState::Off
                         | OperationalState::NoCarrier => Color::Red,
-                        OperationalState::Dormant => Color::Yellow,
+                        OperationalState::Dormant
+                        | OperationalState::DegradedCarrier
+                        | OperationalState::Carrier => Color::Yellow,
                         OperationalState::Unknown => Color::Cyan,
                     }
                 };
@@ -1215,10 +1220,14 @@ fn wifi_security_label(security: WifiSecurity) -> &'static str {
 fn operational_state_label(state: OperationalState) -> &'static str {
     match state {
         OperationalState::Unknown => "unknown",
+        OperationalState::Missing => "missing",
         OperationalState::Off => "off",
         OperationalState::NoCarrier => "no-carrier",
         OperationalState::Dormant => "dormant",
+        OperationalState::DegradedCarrier => "degraded-carrier",
+        OperationalState::Carrier => "carrier",
         OperationalState::Degraded => "degraded",
+        OperationalState::Enslaved => "enslaved",
         OperationalState::Routable => "routable",
     }
 }

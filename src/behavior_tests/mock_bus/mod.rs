@@ -166,9 +166,6 @@ pub struct Failure(pub &'static str, pub String);
 
 /// Wait for `wanted` to return something for a backend event, running `poke` while
 /// nothing arrives.
-///
-/// For networkd, netui subscribes to signals only after it has read the data (`AUDIT.md`, B8), so
-/// a single change can be missed. `poke` repeats it until netui is listening.
 pub async fn wait_for_event<E, T>(
     events: &mut tokio::sync::mpsc::Receiver<E>,
     mut wanted: impl FnMut(E) -> Option<T>,

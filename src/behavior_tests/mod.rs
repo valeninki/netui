@@ -182,7 +182,7 @@ fn ethernet(name: &str) -> NetworkInterface {
 
 fn loopback() -> NetworkInterface {
     NetworkInterface {
-        operational_state: OperationalState::Unknown,
+        operational_state: OperationalState::Carrier,
         is_loopback: true,
         ..interface("lo", &["127.0.0.1"])
     }

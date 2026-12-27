@@ -6,26 +6,22 @@
 
 use std::{
     collections::BTreeMap,
-    future::pending,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use futures_util::{
     FutureExt, StreamExt,
-    future::ready,
-    stream::{BoxStream, SelectAll, select_all},
+    stream::{BoxStream, select_all},
 };
 use tokio::{
     sync::{Notify, mpsc, watch},
     task::JoinHandle,
 };
 use zbus::{
-    Connection, MatchRule, Message, MessageStream,
+    Connection,
     fdo::{DBusProxy, NameOwnerChanged},
-    match_rule,
-    message::Type,
-    names::{BusName, OwnedUniqueName},
+    names::OwnedUniqueName,
 };
 
 use crate::app::{BackendEvent, Source};
@@ -33,7 +29,9 @@ use crate::app::{BackendEvent, Source};
 use super::{
     ActiveWifiBackend, BackendError, WifiBackend, WifiService,
     bus::{BUS, Bus, within},
-    call_error, send_failure, wifi_service_owners,
+    call_error, send_failure,
+    signals::{Changes, note_changes},
+    wifi_service_owners,
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -48,9 +46,6 @@ pub(super) enum WifiState {
     On { scanning: bool },
 }
 
-/// Yields something each time the list may have become out of date.
-pub(super) type Changes = BoxStream<'static, ()>;
-
 /// What [`listen`] needs from a service besides [`WifiBackend`]. Everything in which the services
 /// differ is in here.
 #[async_trait]
@@ -60,26 +55,6 @@ pub(super) trait WatchedWifi: WifiBackend {
     async fn is_scan_running(&self) -> Result<bool, BackendError>;
     /// Covers everything from the moment that this returns, also adapters that come later.
     async fn changes(&self) -> Result<Changes, BackendError>;
-}
-
-/// The start of a rule for [`subscribe`].
-pub(super) fn signals_from<'a>(service: &'a BusName<'_>) -> match_rule::Builder<'a> {
-    MatchRule::builder().msg_type(Type::Signal).sender(service)
-}
-
-/// The signals that match one of `rules` and are `wanted`.
-pub(super) async fn subscribe<'a>(
-    connection: &Connection,
-    rules: impl IntoIterator<Item = zbus::Result<MatchRule<'a>>>,
-    wanted: fn(&Message) -> bool,
-) -> zbus::Result<Changes> {
-    let mut signals = SelectAll::new();
-    for rule in rules {
-        let rule = rule?.into_owned();
-        signals.push(MessageStream::for_match_rule(rule, connection, None).await?);
-    }
-    let signals = signals.filter_map(move |signal| ready(signal.ok().filter(wanted).map(drop)));
-    Ok(signals.boxed())
 }
 
 /// Runs until netui quits. `actions_ended` is `App`'s count. See
@@ -229,7 +204,7 @@ async fn listen<B: WatchedWifi>(
     sender: &mpsc::Sender<BackendEvent>,
     actions_ended: &mut watch::Receiver<u64>,
 ) {
-    let mut changes = loop {
+    let changes = loop {
         match backend.changes().await {
             Ok(changes) => break changes,
             Err(error) => {
@@ -241,19 +216,9 @@ async fn listen<B: WatchedWifi>(
         }
     };
 
-    // Holds at most one change, so a hundred of them during a round lead to one more round.
     let changed = Notify::new();
-    // Goes on while the list is being read: zbus delivers nothing else on this connection, also no
-    // answers, once the queue of a signal is full.
-    let note_changes = async {
-        while changes.next().await.is_some() {
-            changed.notify_one();
-        }
-        // The connection is lost, which `follow_services` notices as well.
-        pending().await
-    };
     tokio::select! {
-        () = note_changes => {}
+        () = note_changes(changes, &changed) => {}
         () = refresh(backend, sender, actions_ended, &changed) => {}
     }
 }

@@ -5,6 +5,7 @@ pub mod kept;
 pub mod networkd;
 pub mod profile;
 pub mod resolved;
+mod signals;
 pub mod unkept;
 mod wifi_listener;
 pub mod wpa_supplicant;
@@ -16,7 +17,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zbus::{
     Connection, OwnedObjectPath,
-    fdo::{self, DBusProxy},
+    fdo::DBusProxy,
     names::{OwnedUniqueName, WellKnownName},
 };
 
@@ -28,7 +29,8 @@ use crate::{
 pub use netui_helper::DnsOverTlsMode;
 pub use wifi_listener::spawn as spawn_wifi_listener;
 
-use bus::{BUS, Bus, Cancel, Timeouts, within};
+use bus::{BUS, Bus, Cancel, Timeouts};
+use signals::name_owner;
 
 const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
 
@@ -208,18 +210,27 @@ pub struct NetworkInterface {
     pub operational_state: OperationalState,
     pub carrier: bool,
     pub ip_addresses: Vec<IpAddr>,
+    /// An Ethernet port. Virtual links are not, although some have the same type.
     pub is_wired: bool,
     pub is_wireless: bool,
     pub is_loopback: bool,
 }
 
+/// The names are networkd's, see `networkctl(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationalState {
     Unknown,
+    Missing,
     Off,
     NoCarrier,
     Dormant,
+    /// It has a carrier, but one of the links in it has none.
+    DegradedCarrier,
+    /// It has a carrier and no address.
+    Carrier,
     Degraded,
+    /// It works as a part of another link, such as a bridge.
+    Enslaved,
     Routable,
 }
 
@@ -531,15 +542,7 @@ async fn wifi_service_owners(
     let dbus = DBusProxy::new(connection).await.map_err(dbus_error)?;
     let mut owners = BTreeMap::new();
     for service in WifiService::ALL {
-        let owner = async {
-            // This never starts the service.
-            match dbus.get_name_owner(service.bus_name().into()).await {
-                Ok(owner) => Ok(Some(owner)),
-                Err(fdo::Error::NameHasNoOwner(_)) => Ok(None),
-                Err(error) => Err(call_error(BUS, error)),
-            }
-        };
-        if let Some(owner) = within(BUS, limit, owner).await? {
+        if let Some(owner) = name_owner(&dbus, service.bus_name(), limit).await? {
             owners.insert(service, owner);
         }
     }

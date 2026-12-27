@@ -411,6 +411,36 @@ fn rows_are_colored_by_their_state() {
 }
 
 #[test]
+fn b14_links_with_a_carrier_and_no_address_of_their_own_are_not_unknown() {
+    let mut harness = Harness::new();
+    let link = |name, operational_state, carrier| NetworkInterface {
+        operational_state,
+        carrier,
+        ..ethernet(name)
+    };
+    harness.interfaces(vec![
+        loopback(),
+        link("eth0", OperationalState::Enslaved, true),
+        link("eth1", OperationalState::Carrier, true),
+        link("eth2", OperationalState::DegradedCarrier, true),
+        link("eth3", OperationalState::Missing, false),
+    ]);
+    let terminal = draw(&mut harness, 136, 11);
+    let screen = screen(&mut harness, 136, 11);
+
+    for (row, color) in [
+        ("loopback    Carrier: On ", Color::Cyan),
+        ("enslaved    Carrier: On ", Color::Green),
+        ("carrier     Carrier: On ", Color::Yellow),
+        ("degraded-...Carrier: On ", Color::Yellow),
+        ("missing     Carrier: Off", Color::Red),
+    ] {
+        row_with(&screen, row);
+        assert_eq!(color_of(&terminal, row), color, "{row}");
+    }
+}
+
+#[test]
 fn the_status_line_color_follows_its_kind() {
     let mut harness = Harness::new();
     let terminal = draw(&mut harness, 136, 8);

@@ -5,22 +5,35 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::mpsc, task::JoinHandle};
-use zbus::{Connection, OwnedObjectPath, fdo::PropertiesProxy, proxy};
+use futures_util::{FutureExt, StreamExt};
+use netui_helper::bus_error;
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
+use zbus::{
+    Connection, OwnedObjectPath,
+    fdo::{DBusProxy, NameOwnerChangedStream},
+    names::{BusName, OwnedUniqueName, WellKnownName},
+    proxy,
+};
 
 use crate::app::{BackendEvent, Source};
 
 use super::{
     BackendError, NetworkInterface, NetworkdManager, OperationalState,
-    bus::{Bus, within},
+    bus::{BUS, Bus, within},
     call_error, dbus_service_error, send_failure,
+    signals::{Changes, name_owner, note_changes, signals_from, subscribe},
 };
 
 pub(super) const NETWORKD: &str = "systemd-networkd";
 
 const NETWORKD_SERVICE: &str = "org.freedesktop.network1";
-const NETWORKD_MANAGER_PATH: &str = "/org/freedesktop/network1";
+/// One object per link.
+const LINKS_PATH: &str = "/org/freedesktop/network1/link";
+/// networkd uses the name that resolved has given this error.
+const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const LINK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -146,159 +159,225 @@ impl LinkReader {
     }
 }
 
-#[derive(Clone)]
+/// Keeps the list of links up to date until netui quits. Calls on `connection` fail after `limit`.
+///
+/// No call here can start networkd: the bus is only asked who owns its name, and everything else
+/// goes to that owner.
+pub fn spawn_listener(
+    connection: Connection,
+    limit: Duration,
+    sender: mpsc::Sender<BackendEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Err(error) = follow_networkd(&connection, limit, &sender).await {
+            if !send_failure(&sender, Source::Networkd, error.to_string()).await {
+                return;
+            }
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+    })
+}
+
+/// Listens to networkd whenever it is running. Fails if the bus does, and otherwise returns only
+/// if netui quits.
+async fn follow_networkd(
+    connection: &Connection,
+    limit: Duration,
+    sender: &mpsc::Sender<BackendEvent>,
+) -> Result<(), BackendError> {
+    let failed = |error| call_error(BUS, error);
+    let dbus = DBusProxy::new(connection).await.map_err(failed)?;
+    let name = WellKnownName::from_static_str_unchecked(NETWORKD_SERVICE);
+    // Before asking for the owner, so that no change can come in between.
+    let mut changes = within(BUS, limit, async {
+        dbus.receive_name_owner_changed_with_args(&[(0, name.as_str())])
+            .await
+            .map_err(failed)
+    })
+    .await?;
+    let mut owner = name_owner(&dbus, name, limit).await?;
+
+    loop {
+        let next = next_owner(&mut changes, &owner);
+        owner = match owner.clone() {
+            Some(owner) => {
+                let networkd = NetworkdDbus::new(connection.clone(), owner);
+                tokio::select! {
+                    // First, because a service that goes also fails the calls that wait for it.
+                    biased;
+                    next = next => next?,
+                    () = networkd.listen(sender) => return Ok(()),
+                }
+            }
+            None => {
+                let error = format!("{NETWORKD} is not running");
+                if !send_failure(sender, Source::Networkd, error).await {
+                    return Ok(());
+                }
+                next.await?
+            }
+        };
+    }
+}
+
+/// Waits until networkd has another connection than `current`, or none.
+async fn next_owner(
+    changes: &mut NameOwnerChangedStream,
+    current: &Option<OwnedUniqueName>,
+) -> Result<Option<OwnedUniqueName>, BackendError> {
+    while let Some(change) = changes.next().await {
+        let change = change.args().map_err(|error| call_error(BUS, error))?;
+        let next = change.new_owner().as_ref();
+        let next = next.map(|owner| OwnedUniqueName::from(owner.to_owned()));
+        if next != *current {
+            return Ok(next);
+        }
+    }
+    Err(BackendError::Operation(format!(
+        "the connection to {BUS} was lost"
+    )))
+}
+
+/// The networkd that owns the connection `service`. Calls fail once it has stopped, also if
+/// another one runs by then.
 pub struct NetworkdDbus {
     connection: Connection,
+    service: BusName<'static>,
 }
 
 impl NetworkdDbus {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+    pub(crate) fn new(connection: Connection, owner: OwnedUniqueName) -> Self {
+        Self {
+            connection,
+            service: owner.into_inner().into(),
+        }
     }
 
-    pub fn spawn_listener(&self, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
-        let manager = self.clone();
-
-        tokio::spawn(async move {
-            loop {
-                match manager.get_interfaces().await {
-                    Ok(interfaces) => {
-                        if sender
-                            .send(BackendEvent::InterfacesUpdated(interfaces))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+    /// Returns only if netui quits.
+    async fn listen(&self, sender: &mpsc::Sender<BackendEvent>) {
+        // Before the first read, so that no change can come in between.
+        let changes = loop {
+            match self.changes().await {
+                Ok(changes) => break changes,
+                Err(error) => {
+                    if !send_failure(sender, Source::Networkd, error.to_string()).await {
+                        return;
                     }
-                    Err(error) => {
-                        let unanswered = error.is_timeout();
-                        if !send_failure(&sender, Source::Networkd, error.to_string()).await {
-                            return;
-                        }
-                        // It may only be slow. Waiting for a link to change could take the
-                        // whole refresh interval.
-                        if unanswered {
-                            tokio::time::sleep(RETRY_DELAY).await;
-                            continue;
-                        }
-                    }
-                }
-
-                match tokio::time::timeout(LINK_REFRESH_INTERVAL, manager.wait_for_link_change())
-                    .await
-                {
-                    Ok(Ok(())) | Err(_) => {}
-                    Ok(Err(error)) => {
-                        if !send_failure(&sender, Source::Networkd, error.to_string()).await {
-                            return;
-                        }
-                        tokio::time::sleep(RETRY_DELAY).await;
-                    }
+                    tokio::time::sleep(RETRY_DELAY).await;
                 }
             }
-        })
+        };
+        let changed = Notify::new();
+        tokio::select! {
+            () = note_changes(changes, &changed) => {}
+            () = self.refresh(sender, &changed) => {}
+        }
     }
 
-    async fn manager_proxy(&self) -> Result<Network1ManagerProxy<'_>, BackendError> {
-        Network1ManagerProxy::builder(&self.connection)
-            .destination(NETWORKD_SERVICE)
-            .path(NETWORKD_MANAGER_PATH)
-            .build()
+    /// Reads the links again and again. Returns only if netui quits.
+    async fn refresh(&self, sender: &mpsc::Sender<BackendEvent>, changed: &Notify) {
+        loop {
+            // What has changed until now is about to be read.
+            let _ = changed.notified().now_or_never();
+
+            match self.get_interfaces().await {
+                Ok(interfaces) => {
+                    let event = BackendEvent::InterfacesUpdated(interfaces);
+                    if sender.send(event).await.is_err() {
+                        return;
+                    }
+                    // networkd does not announce everything, for example a second address.
+                    let _ = tokio::time::timeout(LINK_REFRESH_INTERVAL, changed.notified()).await;
+                }
+                Err(error) => {
+                    if !send_failure(sender, Source::Networkd, error.to_string()).await {
+                        return;
+                    }
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    /// Covers every link from the moment that this returns, also one that comes later: networkd
+    /// has no signal for a new or removed link, but both change the properties of its object.
+    async fn changes(&self) -> Result<Changes, BackendError> {
+        let rule = signals_from(&self.service)
+            .path_namespace(LINKS_PATH)
+            .interface("org.freedesktop.DBus.Properties")
+            .member("PropertiesChanged")
+            .build();
+        subscribe(&self.connection, [rule], |_| true)
             .await
             .map_err(dbus_error)
-    }
-
-    async fn wait_for_link_change(&self) -> Result<(), BackendError> {
-        let links = self
-            .manager_proxy()
-            .await?
-            .list_links()
-            .await
-            .map_err(dbus_error)?;
-        let mut changes = FuturesUnordered::new();
-
-        for (_, _, path) in links {
-            let properties = PropertiesProxy::builder(&self.connection)
-                .destination(NETWORKD_SERVICE)
-                .path(path)
-                .build()
-                .await
-                .map_err(dbus_error)?;
-            let mut changed = properties
-                .receive_properties_changed()
-                .await
-                .map_err(dbus_error)?;
-
-            changes.push(async move { changed.next().await });
-        }
-
-        if changes.is_empty() {
-            tokio::time::sleep(RETRY_DELAY).await;
-        } else {
-            let _ = changes.next().await;
-        }
-
-        Ok(())
     }
 }
 
 #[async_trait]
 impl NetworkdManager for NetworkdDbus {
     async fn get_interfaces(&self) -> Result<Vec<NetworkInterface>, BackendError> {
-        let manager = self.manager_proxy().await?;
+        let manager = Network1ManagerProxy::builder(&self.connection)
+            .destination(&self.service)
+            .build()
+            .await
+            .map_err(dbus_error)?;
         let links = manager.list_links().await.map_err(dbus_error)?;
         let mut interfaces = Vec::with_capacity(links.len());
 
         for (ifindex, name, _) in links {
-            let description = manager.describe_link(ifindex).await.map_err(dbus_error)?;
-            let description: serde_json::Value =
-                serde_json::from_str(&description).map_err(json_error)?;
-            let operational_state = description
-                .get("OperationalState")
-                .and_then(serde_json::Value::as_str)
-                .map(parse_operational_state)
-                .unwrap_or(OperationalState::Unknown);
-            let carrier = description
-                .get("CarrierState")
-                .and_then(serde_json::Value::as_str)
-                == Some("carrier");
-            let link_type = description
-                .get("Type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let is_loopback = name == "lo" || link_type == "loopback";
-            let ip_addresses = description
-                .get("Addresses")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|address| address.get("AddressString"))
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|address| address.parse::<IpAddr>().ok())
-                .collect();
-
-            interfaces.push(NetworkInterface {
-                name,
-                operational_state,
-                carrier,
-                ip_addresses,
-                is_wired: link_type == "ether",
-                is_wireless: link_type == "wlan",
-                is_loopback,
-            });
+            let description = match manager.describe_link(ifindex).await {
+                Ok(description) => description,
+                // It has gone since it was listed.
+                Err(error) if bus_error::is(&error, NO_SUCH_LINK) => continue,
+                Err(error) => return Err(dbus_error(error)),
+            };
+            interfaces.push(parse_interface(name, &description)?);
         }
 
         Ok(interfaces)
     }
 }
 
+fn parse_interface(name: String, description: &str) -> Result<NetworkInterface, BackendError> {
+    let description: serde_json::Value = serde_json::from_str(description).map_err(json_error)?;
+    let text = |key: &str| description.get(key).and_then(serde_json::Value::as_str);
+    let link_type = text("Type").unwrap_or_default();
+    let ip_addresses = description
+        .get("Addresses")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|address| address.get("AddressString"))
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|address| address.parse::<IpAddr>().ok())
+        .collect();
+
+    Ok(NetworkInterface {
+        operational_state: parse_operational_state(text("OperationalState").unwrap_or_default()),
+        carrier: matches!(
+            text("CarrierState"),
+            Some("carrier" | "degraded-carrier" | "enslaved")
+        ),
+        ip_addresses,
+        // networkd has a `Kind` for virtual links only. That of a veth or tap is all that tells
+        // it from a port.
+        is_wired: link_type == "ether" && text("Kind").is_none(),
+        is_wireless: link_type == "wlan",
+        is_loopback: name == "lo" || link_type == "loopback",
+        name,
+    })
+}
+
 fn parse_operational_state(state: &str) -> OperationalState {
     match state {
+        "missing" => OperationalState::Missing,
         "off" => OperationalState::Off,
         "no-carrier" => OperationalState::NoCarrier,
         "dormant" => OperationalState::Dormant,
+        "degraded-carrier" => OperationalState::DegradedCarrier,
+        "carrier" => OperationalState::Carrier,
         "degraded" => OperationalState::Degraded,
+        "enslaved" => OperationalState::Enslaved,
         "routable" => OperationalState::Routable,
         _ => OperationalState::Unknown,
     }

@@ -63,8 +63,7 @@ impl Others {
     }
 }
 
-/// Applies what the backends report until `done`, running `poke` while nothing arrives. A single
-/// signal can be missed, see `wait_for_event`.
+/// Applies what the backends report until `done`, running `poke` while nothing arrives.
 async fn listen_until(app: &mut App, done: impl Fn(&App) -> bool, mut poke: impl AsyncFnMut()) {
     let listening = async {
         while !done(app) {

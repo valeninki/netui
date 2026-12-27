@@ -25,8 +25,7 @@ use crate::{
     backend::{
         ActiveWifiBackend, BackendError, WifiBackend, WifiNetwork,
         bus::{Bus, Cancel, Timeouts},
-        detect_wifi_backend, disconnect_network, forget_network, initiate_connection,
-        networkd::NetworkdDbus,
+        detect_wifi_backend, disconnect_network, forget_network, initiate_connection, networkd,
         require_profile_support, spawn_wifi_listener,
     },
     handle_terminal_event, run_app, start_backends,
@@ -262,7 +261,7 @@ async fn networkd_that_does_not_answer_is_an_error() {
     let connection = private.bus(SHORT).connect(SHORT.call).await.unwrap();
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
 
-    let listener = NetworkdDbus::from_connection(connection).spawn_listener(sender);
+    let listener = networkd::spawn_listener(connection, SHORT.call, sender);
 
     let error = |event| match event {
         BackendEvent::Failed {
