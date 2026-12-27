@@ -87,7 +87,7 @@ impl Session {
     /// As at the start of netui, after [`Session::restart`].
     pub async fn clean_up(&mut self) {
         undo_leftovers(&mut self.app);
-        assert!(self.app.action_is_running(), "nothing was left behind");
+        assert!(self.app.is_busy(), "nothing was left behind");
         self.until_action_ends().await;
     }
 
@@ -728,7 +728,7 @@ async fn the_next_netui_undoes_the_mode_of_one_that_was_killed() {
     // Only once.
     session.restart();
     undo_leftovers(&mut session.app);
-    assert!(!session.app.action_is_running());
+    assert!(!session.app.is_busy());
 }
 
 /// Back to the mode before, as when netui does it itself.
@@ -750,7 +750,7 @@ async fn the_mode_of_a_netui_that_is_still_running_is_left_alone() {
     let mut other = start_asking(&session).await;
 
     undo_leftovers(&mut session.app);
-    assert!(!session.app.action_is_running());
+    assert!(!session.app.is_busy());
     // Two of them could not know what to go back to.
     session.connect("home").await;
     let shown = "Error: DoT not set to strict: backend operation is not available: another netui \
@@ -870,7 +870,7 @@ async fn a_damaged_marker_changes_nothing() {
 
         undo_leftovers(&mut session.app);
 
-        assert!(!session.app.action_is_running(), "{text}");
+        assert!(!session.app.is_busy(), "{text}");
         assert_eq!(session.dns.mode_in_use(), "no");
     }
 }

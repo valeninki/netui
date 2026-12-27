@@ -368,7 +368,7 @@ async fn send_log(sender: &mpsc::Sender<BackendEvent>, message: &str) -> bool {
 }
 
 /// Reports an error that leaves nothing else to do than to try again. That also ends a scan,
-/// because `App` lets no action start during one.
+/// because the footer shows one instead of the error.
 async fn send_unusable(
     sender: &mpsc::Sender<BackendEvent>,
     source: Source,

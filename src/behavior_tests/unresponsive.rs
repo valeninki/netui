@@ -108,7 +108,7 @@ impl Session {
 
     async fn until_idle(&mut self) {
         soon(async {
-            while self.app.action_is_running() {
+            while self.app.is_busy() {
                 let event = self.app.recv_backend_event().await.expect("event");
                 self.app.apply_backend_event(event);
             }

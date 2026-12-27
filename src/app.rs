@@ -313,7 +313,6 @@ pub struct App {
     active_pane: ActivePane,
     wifi_scanning: bool,
     show_ipv6: bool,
-    is_busy: bool,
     running_action: Option<CancelHandle>,
     actions_ended: watch::Sender<u64>,
     /// The last connection or disconnection on each adapter. After its action has ended,
@@ -365,7 +364,6 @@ impl App {
             active_pane: ActivePane::Wifi,
             wifi_scanning: false,
             show_ipv6: false,
-            is_busy: false,
             running_action: None,
             actions_ended: watch::Sender::new(0),
             adapter_tasks: HashMap::new(),
@@ -416,10 +414,7 @@ impl App {
 
     pub fn apply_backend_event(&mut self, event: BackendEvent) {
         match event {
-            BackendEvent::WifiScanStateChanged(scanning) => {
-                self.wifi_scanning = scanning;
-                self.update_busy_state();
-            }
+            BackendEvent::WifiScanStateChanged(scanning) => self.wifi_scanning = scanning,
             BackendEvent::WifiTurnedOff => {
                 self.clear_wifi_networks();
                 self.recover(Source::Wifi);
@@ -501,7 +496,6 @@ impl App {
                 self.close_questions();
                 self.running_action = None;
                 self.actions_ended.send_modify(|ended| *ended += 1);
-                self.update_busy_state();
 
                 match result {
                     Ok(status) => {
@@ -914,7 +908,7 @@ impl App {
     }
 
     pub fn begin_config_edit(&mut self) -> Option<ConfigTarget> {
-        if self.is_busy {
+        if self.is_busy() {
             self.show_wait_message();
             return None;
         }
@@ -1139,26 +1133,23 @@ impl App {
         self.wifi_scanning
     }
 
+    /// Whether an action is running, which blocks others. A scan does not: iwd takes requests
+    /// during one.
     pub fn is_busy(&self) -> bool {
-        self.is_busy
+        self.running_action.is_some()
     }
 
     /// `None` if something else is still running. Otherwise the caller has to send exactly
     /// one [`BackendEvent::ActionCompleted`].
     pub fn begin_backend_action(&mut self) -> Option<Cancel> {
-        if self.is_busy {
+        if self.is_busy() {
             self.show_wait_message();
             return None;
         }
 
         let (handle, cancel) = Cancel::new();
         self.running_action = Some(handle);
-        self.update_busy_state();
         Some(cancel)
-    }
-
-    pub fn action_is_running(&self) -> bool {
-        self.running_action.is_some()
     }
 
     /// Asks the running action to stop. It goes on until it reports back, because a new one
@@ -1237,16 +1228,11 @@ impl App {
         }
     }
 
-    fn update_busy_state(&mut self) {
-        self.is_busy = self.wifi_scanning || self.running_action.is_some();
-    }
-
     /// Also ends a scan, because nobody is left to say that it is over.
     fn clear_wifi_networks(&mut self) {
         self.wifi_scanning = false;
         self.wifi_networks.clear();
         self.cancel_outdated_confirmation();
-        self.update_busy_state();
     }
 
     fn sort_wifi_networks(&mut self) {

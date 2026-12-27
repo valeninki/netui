@@ -366,7 +366,7 @@ fn handle_terminal_event(app: &mut App, event: Event) {
             handle_log_event(app, key.code);
         } else {
             match key.code {
-                KeyCode::Esc if app.action_is_running() => app.cancel_action(),
+                KeyCode::Esc if app.is_busy() => app.cancel_action(),
                 KeyCode::Char('q') | KeyCode::Esc => app.quit(),
                 KeyCode::Tab => app.toggle_active_pane(),
                 KeyCode::Down | KeyCode::Char('j') => app.next_selection(),
@@ -519,7 +519,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         CONFIG_KEY_HINTS
     } else if matches!(app.input_mode(), InputMode::Log { .. }) {
         LOG_KEY_HINTS
-    } else if app.action_is_running() {
+    } else if app.is_busy() {
         ACTION_KEY_HINTS
     } else {
         NORMAL_KEY_HINTS

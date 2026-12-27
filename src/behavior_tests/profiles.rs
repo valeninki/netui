@@ -131,7 +131,6 @@ async fn a_profile_is_only_for_its_own_network() {
     assert_eq!(session.profile_of("cafe"), None);
 }
 
-/// Scanning makes netui busy, which blocks other keys.
 #[tokio::test]
 async fn the_question_can_be_answered_during_a_scan() {
     let mut session = with_everything(Script::default()).await;

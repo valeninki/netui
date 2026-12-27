@@ -218,7 +218,7 @@ async fn join(app: &mut App, passphrase: &str) {
         press(app, KeyCode::Char(character));
     }
     press(app, KeyCode::Enter);
-    while app.action_is_running() {
+    while app.is_busy() {
         let event = app.recv_backend_event().await.expect("event");
         app.apply_backend_event(event);
     }

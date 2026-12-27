@@ -2,7 +2,7 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{Harness, ethernet, known, loopback, open, secured};
+use super::{Harness, connected, ethernet, known, loopback, open, secured};
 use crate::{
     app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
     backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
@@ -552,46 +552,89 @@ fn q_quits_during_an_action() {
     assert!(harness.app.should_quit());
 }
 
-#[test]
-fn b13_a_scan_blocks_actions_that_do_not_touch_the_radio() {
-    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+fn scanning(networks: Vec<WifiNetwork>) -> Harness {
+    let mut harness = Harness::with_networks(networks);
     harness.apply(BackendEvent::WifiScanStateChanged(true));
+    harness
+}
+
+#[test]
+fn b13_a_scan_blocks_no_key() {
+    let mut connect = scanning(vec![known("home", 80)]);
+    connect.press(KeyCode::Enter);
+    assert_eq!(connect.app.status_message(), "Connecting to home...");
+    assert_eq!(connect.spawned(), 1);
+
+    let mut prompt = scanning(vec![secured("home", 80)]);
+    prompt.press(KeyCode::Enter);
+    assert_eq!(prompt.app.input_mode(), &prompt_for(secured("home", 80)));
+
+    let mut editor = scanning(vec![known("home", 80)]);
+    editor.press(KeyCode::Char('e'));
+    assert!(editor.app.is_editing_config());
+
+    let mut question = scanning(vec![known("home", 80)]);
+    question.press(KeyCode::Char('d'));
+    assert_eq!(question.app.status_message(), "Forget home?");
+    assert!(matches!(
+        question.app.input_mode(),
+        InputMode::Confirm { .. }
+    ));
+}
+
+/// Also if the scan begins while the dialog is open.
+#[test]
+fn b13_a_scan_does_not_hold_up_an_open_dialog() {
+    let mut prompt = Harness::with_networks(vec![secured("home", 80)]);
+    prompt.press(KeyCode::Enter);
+    prompt.type_text("secret");
+    prompt.apply(BackendEvent::WifiScanStateChanged(true));
+    prompt.press(KeyCode::Enter);
+    assert_eq!(prompt.app.input_mode(), &InputMode::Normal);
+    assert_eq!(prompt.app.status_message(), "Connecting to home...");
+    assert_eq!(prompt.spawned(), 1);
+
+    let mut editor = Harness::with_networks(vec![secured("home", 80)]);
+    editor.press(KeyCode::Char('e'));
+    editor.apply(BackendEvent::WifiScanStateChanged(true));
+    editor.press(KeyCode::Enter);
+    assert!(!editor.app.is_editing_config());
+    assert_eq!(
+        editor.app.status_message(),
+        "Profile saved, not in use until you connect again"
+    );
+
+    for (network, key, status) in [
+        (
+            known("home", 80),
+            KeyCode::Char('d'),
+            "Forgetting network home...",
+        ),
+        (
+            connected("home", 80),
+            KeyCode::Enter,
+            "Disconnecting from home...",
+        ),
+    ] {
+        let mut question = Harness::with_networks(vec![network]);
+        question.press(key);
+        question.apply(BackendEvent::WifiScanStateChanged(true));
+        question.press(KeyCode::Char('y'));
+        assert_eq!(question.app.status_message(), status);
+        assert_eq!(question.spawned(), 1);
+    }
+}
+
+/// Leaving out the scan must not leave out the action.
+#[test]
+fn an_action_blocks_others_during_a_scan_too() {
+    let mut harness = scanning(vec![known("home", 80)]);
+    harness.press(KeyCode::Enter);
 
     for code in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d')] {
         harness.press(code);
         assert_eq!(harness.app.status_message(), "Please wait...", "{code:?}");
         assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     }
-    assert_eq!(harness.spawned(), 0);
-}
-
-#[test]
-fn b13_a_scan_blocks_submitting_an_open_dialog() {
-    let mut prompt = Harness::with_networks(vec![secured("home", 80)]);
-    prompt.press(KeyCode::Enter);
-    prompt.type_text("secret");
-    prompt.apply(BackendEvent::WifiScanStateChanged(true));
-    prompt.press(KeyCode::Enter);
-    assert_eq!(prompt.app.input_mode(), &prompt_for(secured("home", 80)));
-    assert_eq!(prompt.app.input_buffer(), "secret");
-    assert_eq!(prompt.app.status_message(), "Please wait...");
-    assert_eq!(prompt.spawned(), 0);
-
-    let mut editor = Harness::with_networks(vec![secured("home", 80)]);
-    editor.press(KeyCode::Char('e'));
-    editor.apply(BackendEvent::WifiScanStateChanged(true));
-    editor.press(KeyCode::Enter);
-    assert!(editor.app.is_editing_config());
-    assert_eq!(editor.app.status_message(), "Please wait...");
-
-    let mut question = Harness::with_networks(vec![known("home", 80)]);
-    question.press(KeyCode::Char('d'));
-    question.apply(BackendEvent::WifiScanStateChanged(true));
-    question.press(KeyCode::Char('y'));
-    assert!(matches!(
-        question.app.input_mode(),
-        InputMode::Confirm { .. }
-    ));
-    assert_eq!(question.app.status_message(), "Please wait...");
-    assert_eq!(question.spawned(), 0);
+    assert_eq!(harness.spawned(), 1);
 }

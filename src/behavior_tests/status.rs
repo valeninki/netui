@@ -57,15 +57,19 @@ fn a_backend_error_is_shown_as_an_error() {
 }
 
 #[test]
-fn busy_lasts_until_both_the_scan_and_the_action_end() {
+fn busy_lasts_as_long_as_the_action_whatever_the_scan_does() {
     let mut harness = Harness::new();
-    assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiScanStateChanged(true));
+    assert!(!harness.app.is_busy());
 
-    harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
-    assert!(harness.app.is_busy());
-
+    assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiScanStateChanged(false));
+    assert!(harness.app.is_busy());
+    assert!(harness.app.begin_backend_action().is_none());
+
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+    harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
+    assert!(harness.app.wifi_scanning());
     assert!(!harness.app.is_busy());
 }
 
@@ -75,7 +79,6 @@ fn wifi_turning_off_ends_a_scan_but_not_an_action() {
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     harness.apply(BackendEvent::WifiTurnedOff);
     assert!(!harness.app.wifi_scanning());
-    assert!(!harness.app.is_busy());
 
     assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiTurnedOff);
@@ -225,7 +228,7 @@ fn a_service_that_stopped_is_an_error_until_there_is_a_list_again() {
     harness.apply(stopped());
     assert_eq!(status(&harness), ("Error: iwd is not running", true));
     assert!(harness.app.wifi_networks().is_empty());
-    assert!(!harness.app.is_busy());
+    assert!(!harness.app.wifi_scanning());
 
     harness.networks(vec![known("home", 80)]);
     assert_eq!(status(&harness), ("Ready", false));
@@ -258,7 +261,7 @@ fn another_service_replaces_the_list_without_an_error() {
 
     assert_eq!(status(&harness), ("Ready", false));
     assert!(harness.app.wifi_networks().is_empty());
-    assert!(!harness.app.is_busy());
+    assert!(!harness.app.wifi_scanning());
 }
 
 #[test]

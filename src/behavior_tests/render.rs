@@ -458,6 +458,7 @@ fn the_status_line_color_follows_its_kind() {
 #[test]
 fn b13_the_scanning_text_hides_the_wait_message() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.press(KeyCode::Enter);
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     harness.press(KeyCode::Char('d'));
     assert_eq!(harness.app.status_message(), "Please wait...");
