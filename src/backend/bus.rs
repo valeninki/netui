@@ -31,6 +31,9 @@ pub struct Timeouts {
     /// The helper undoes it as well if netui takes too long. Its limit has to be longer than
     /// everything between applying and keeping a profile.
     pub keep: Duration,
+    /// For undoing a mode when a signal or a panic ends netui. If a person has to type a
+    /// password, that can take longer. The next start then undoes it.
+    pub exit: Duration,
 }
 
 impl Default for Timeouts {
@@ -43,6 +46,7 @@ impl Default for Timeouts {
             settle: Duration::from_secs(1),
             check: Duration::from_secs(15),
             keep: Duration::from_secs(30),
+            exit: Duration::from_secs(10),
         }
     }
 }
@@ -70,7 +74,7 @@ pub struct Bus {
 #[derive(Debug, Clone)]
 struct Replaced {
     address: String,
-    /// Holds `net`, `arp`, and `etc` and `run` with the `.network` files.
+    /// Holds `net`, `arp`, `etc` and `run` with the `.network` files, and `markers`.
     directory: PathBuf,
 }
 
@@ -120,6 +124,20 @@ impl Bus {
             netui: networkd[1].clone(),
             networkd,
         }
+    }
+
+    /// The directory for what the next netui has to know if this one crashes. It is the user's
+    /// own, and gone after logging out. Fails if there is none.
+    pub fn markers(&self) -> io::Result<PathBuf> {
+        if let Some(system) = &self.replaced {
+            return Ok(system.directory.join("markers"));
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        runtime
+            // The specification says to ignore anything else.
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join("netui"))
+            .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))
     }
 
     /// Whether `host`, which is in the subnet of `interface`, has answered there. To be called

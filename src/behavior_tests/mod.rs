@@ -7,6 +7,7 @@ mod config;
 mod confirm;
 mod dns_over_tls;
 mod iwd_backend;
+mod kept;
 mod keys;
 mod log_view;
 mod mock_bus;
@@ -16,6 +17,7 @@ mod render;
 mod selection;
 mod session;
 mod status;
+mod unkept;
 mod unresponsive;
 mod wpa_supplicant_backend;
 

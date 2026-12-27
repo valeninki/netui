@@ -22,7 +22,7 @@ use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
     detect_wifi_backend, forget_network, networkd::NetworkdDbus,
 };
-use connect::{start_connection, start_disconnection};
+use connect::{start_connection, start_disconnection, undo_leftovers};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -213,13 +213,24 @@ const LOG_PAGE_ROWS: isize = 10;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    terminal::handle_panics_and_signals()?;
+    let mut app = App::new(Bus::default());
+    let (bus, unkept) = (app.bus(), app.unkept_modes());
+    let undo = move || unkept.undo_at_once(&bus);
+    terminal::handle_panics_and_signals(undo.clone())?;
     let (_restore_guard, mut terminal) = terminal::enter()?;
-    let app = App::new(Bus::default());
+    undo_leftovers(&mut app);
     start_backends(&app);
     let result = run_app(&mut terminal, app, next_terminal_event).await;
     let restore_result = terminal::restore();
 
+    let last_words = match &result {
+        Ok(last_words) => last_words.clone(),
+        // The terminal has failed, so nobody can answer any more.
+        Err(_) => undo(),
+    };
+    if let Some(text) = last_words {
+        terminal::print_last_words(&text);
+    }
     result?;
     restore_result?;
     Ok(())
@@ -292,11 +303,12 @@ fn next_terminal_event() -> io::Result<Option<Event>> {
     }
 }
 
+/// Returns what the user has to know after netui has ended.
 async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     mut app: App,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -312,7 +324,7 @@ async fn run_app<B: Backend>(
         }
     }
 
-    Ok(())
+    Ok(app.take_last_words())
 }
 
 fn handle_terminal_event(app: &mut App, event: Event) {
@@ -322,7 +334,11 @@ fn handle_terminal_event(app: &mut App, event: Event) {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
-            app.quit();
+            if app.is_quitting() {
+                app.quit_at_once();
+            } else {
+                app.quit();
+            }
             return;
         }
 

@@ -14,6 +14,8 @@
 use std::{
     collections::{BTreeSet, HashMap},
     net::Ipv4Addr,
+    os::unix::fs::symlink,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -22,6 +24,7 @@ use netui_helper::{InterfaceName, Link, Profile, Ssid, store};
 use serde_json::json;
 use zbus::{
     Connection, Message,
+    fdo::DBusProxy,
     message::Flags,
     zvariant::{ObjectPath, OwnedObjectPath, Value},
 };
@@ -68,6 +71,8 @@ pub struct Setup {
     pub handover: Option<Duration>,
     /// networkd takes over the link this long after resolved has accepted a mode.
     pub takeover: Option<Duration>,
+    /// resolved accepts a mode, but goes on with the one it has.
+    pub ignores_modes: bool,
     /// The answer to `ResetServerFeatures`, which is a polkit action of its own.
     pub reset_polkit: Polkit,
     /// When DHCP starts to give out a DNS server. `None` if it never does.
@@ -101,6 +106,7 @@ impl Default for Setup {
             address_state: "configured",
             handover: Some(Duration::from_millis(100)),
             takeover: None,
+            ignores_modes: false,
             reset_polkit: Polkit::Allows,
             servers_after: Some(Duration::ZERO),
             static_server: false,
@@ -125,12 +131,16 @@ pub(super) struct State {
     mode: String,
     /// What the helper has put into use, by network, and when.
     profiles: HashMap<String, (Profile, Instant)>,
+    /// Where the helper writes the files of these profiles.
+    files: PathBuf,
     /// The DNS servers and the mode of the link that resolved last knew of.
     known: (Vec<Ipv4Addr>, String),
     /// The DNS servers that resolved has used without TLS, and goes on using like that.
     plain: BTreeSet<Ipv4Addr>,
     started: Instant,
     calls: Vec<String>,
+    /// The calls that set a mode and wait for a password.
+    questions: Vec<(Connection, Message)>,
 }
 
 impl State {
@@ -213,6 +223,15 @@ impl State {
         }
     }
 
+    /// resolved takes a mode, once polkit has allowed it.
+    fn accept(&mut self, mode: &str) {
+        if self.mode != mode && !self.setup.ignores_modes {
+            self.mode = mode.into();
+            // resolved builds the link's scope again, and starts over with its servers.
+            self.forget_features();
+        }
+    }
+
     /// resolved starts over with every DNS server.
     pub(super) fn forget_features(&mut self) {
         self.plain.clear();
@@ -222,9 +241,18 @@ impl State {
     /// Puts a profile into use, or takes it out of use. Returns the previous one.
     pub(super) fn set_profile(&mut self, ssid: &str, profile: Option<Profile>) -> Option<Profile> {
         self.look_up();
+        let file = self.files.join(profile_file(ssid));
         let before = match profile {
-            Some(profile) => self.profiles.insert(ssid.into(), (profile, Instant::now())),
-            None => self.profiles.remove(ssid),
+            Some(profile) => {
+                // It leads to the user's own file, which is not there.
+                std::fs::create_dir_all(&self.files).expect("directory");
+                let _ = symlink("base", file);
+                self.profiles.insert(ssid.into(), (profile, Instant::now()))
+            }
+            None => {
+                let _ = std::fs::remove_file(file);
+                self.profiles.remove(ssid)
+            }
         };
         self.look_up();
         before.map(|(profile, _)| profile)
@@ -246,11 +274,8 @@ impl State {
         description["NetworkFile"] = match (profile, self.setup.earlier_file) {
             (_, Some(file)) => file.into(),
             (Some(_), None) => {
-                let link = Link::Wifi {
-                    interface: InterfaceName::new("wlan3").expect("interface name"),
-                    ssid: Ssid::new(self.joined().expect("a network").as_bytes()).expect("SSID"),
-                };
-                format!("/run/systemd/network/{}", store::file_name(&link)).into()
+                let file = profile_file(self.joined().expect("a network"));
+                format!("/run/systemd/network/{file}").into()
             }
             (None, None) => OWN_FILE.into(),
         };
@@ -290,6 +315,11 @@ impl RunningDns {
         self.0.clone()
     }
 
+    /// The same mock, for another thread.
+    pub fn probe(&self) -> Self {
+        Self(self.0.clone())
+    }
+
     /// The attempts to set a mode, as `<service> <mode>`, and to reset the server features.
     pub fn calls(&self) -> Vec<String> {
         lock(&self.0).calls.clone()
@@ -297,6 +327,29 @@ impl RunningDns {
 
     pub fn set_polkit(&self, polkit: Polkit) {
         lock(&self.0).setup.polkit = polkit;
+    }
+
+    /// Someone types the password for every mode that waits for one. Returns how many modes this
+    /// has set.
+    ///
+    /// polkit drops a question once the caller has left the bus, see
+    /// `polkit_backend_interactive_authority_system_bus_name_owner_changed` there.
+    pub async fn type_password(&self) -> usize {
+        let questions = std::mem::take(&mut lock(&self.0).questions);
+        let mut count = 0;
+        for (connection, call) in questions {
+            let header = call.header();
+            let caller = header.sender().expect("a caller").to_owned();
+            let bus = DBusProxy::new(&connection).await.expect("the bus");
+            if !bus.name_has_owner(caller.into()).await.expect("an answer") {
+                continue;
+            }
+            let (_, mode): (i32, String) = call.body().deserialize().expect("a mode");
+            lock(&self.0).accept(&mode);
+            connection.reply(&header, &()).await.expect("a reply");
+            count += 1;
+        }
+        count
     }
 
     pub fn change(&self, change: impl FnOnce(&mut Setup)) {
@@ -333,6 +386,14 @@ impl RunningDns {
     }
 }
 
+/// The name of the file for a network on `wlan3`.
+fn profile_file(ssid: &str) -> String {
+    store::file_name(&Link::Wifi {
+        interface: InterfaceName::new("wlan3").expect("interface name"),
+        ssid: Ssid::new(ssid.as_bytes()).expect("SSID"),
+    })
+}
+
 pub(super) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().expect("mock DNS state")
 }
@@ -355,10 +416,12 @@ impl MockDns {
             joined: Box::new(joined),
             mode: String::new(),
             profiles: HashMap::new(),
+            files: bus.directory.join("run"),
             known: (Vec::new(), String::new()),
             plain: BTreeSet::new(),
             started: Instant::now(),
             calls: Vec::new(),
+            questions: Vec::new(),
         }));
         for (service, _) in runs.into_iter().filter(|(_, runs)| *runs) {
             let served = state.clone();
@@ -410,7 +473,11 @@ async fn dispatch(
                     return follow_up(&state).await;
                 }
                 Some(Err(failure)) => failure,
-                None => return Ok(()),
+                None => {
+                    let question = (connection.clone(), call.clone());
+                    lock(&state).questions.push(question);
+                    return Ok(());
+                }
             }
         }
         "GetLink" if is_manager && is_resolved => match call.body().deserialize()? {
@@ -539,10 +606,8 @@ fn set(
         )));
     }
     let answer = ask_polkit(state.setup.polkit, call);
-    if matches!(answer, Some(Ok(()))) && state.mode != mode {
-        state.mode = mode.into();
-        // resolved builds the link's scope again, and starts over with its servers.
-        state.forget_features();
+    if matches!(answer, Some(Ok(()))) {
+        state.accept(mode);
     }
     answer
 }

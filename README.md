@@ -79,7 +79,8 @@ until you reboot. netui cannot apply Ethernet profiles yet.
 
 Without the helper, or on a link that networkd does not manage, netui does not connect to a
 network whose profile it cannot apply. DNS-over-TLS alone works without the helper on such a
-link. If netui is killed there before you answer, nothing undoes the change.
+link. netui itself undoes the change there, also if you quit or it gets a signal before you
+answer. If it is killed, the next start of netui undoes it, unless you have logged out since.
 
 D-Bus starts it when needed, and it asks polkit for an administrator before it changes
 anything. It needs `systemd-networkd`, `systemd-resolved` and polkit.

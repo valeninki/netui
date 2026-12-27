@@ -43,6 +43,16 @@ impl PrivateBus {
         std::fs::write(path, text).expect("file");
     }
 
+    /// The text of a file, see [`Self::write`]. Empty if there is none.
+    pub fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.directory.join(name)).unwrap_or_default()
+    }
+
+    /// For a netui in another process: the address of the bus, and the directory of the files.
+    pub fn location(&self) -> (&str, &std::path::Path) {
+        (&self.address, &self.directory)
+    }
+
     /// Who has answered on `wlan3`, as the kernel reports it. Anyone else has not.
     pub fn set_reachable(&self, hosts: &[&str]) {
         let mut table = String::from(

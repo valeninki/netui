@@ -22,7 +22,7 @@
 //! See `src/resolve/resolved-dns-server.c` and `dns_scope_good_domain` in systemd.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     future::Future,
     pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -37,6 +37,7 @@ use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
     bus::{Bus, Timeouts, within},
     dbus_service_error,
+    kept::KeptMode,
 };
 
 pub(super) const RESOLVED: &str = "systemd-resolved";
@@ -112,108 +113,203 @@ trait ResolvedLink {
     fn default_route(&self) -> zbus::Result<bool>;
 }
 
-/// The adapters whose mode netui has changed through resolved and not reset since.
+/// What resolved can be told about a link. Others than netui also use modes that
+/// [`DnsOverTlsMode`] does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkMode(&'static str);
+
+impl LinkMode {
+    /// The global mode applies.
+    pub const UNSET: Self = Self("");
+
+    pub fn parse(mode: &str) -> Option<Self> {
+        let known = ["", "no", "opportunistic", "yes"];
+        known.into_iter().find(|known| *known == mode).map(Self)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl From<DnsOverTlsMode> for LinkMode {
+    fn from(mode: DnsOverTlsMode) -> Self {
+        Self(mode.resolved_mode())
+    }
+}
+
+/// The adapters whose mode netui has changed through resolved and not reset since, each with the
+/// mode from before the first change.
 #[derive(Debug, Clone, Default)]
-pub struct ChangedAdapters(Arc<Mutex<HashSet<OwnedObjectPath>>>);
+pub struct ChangedAdapters(Arc<Mutex<HashMap<OwnedObjectPath, LinkMode>>>);
 
 impl ChangedAdapters {
     pub fn contains(&self, adapter: &OwnedObjectPath) -> bool {
-        self.adapters().contains(adapter)
+        self.adapters().contains_key(adapter)
     }
 
-    pub fn insert(&self, adapter: &OwnedObjectPath) {
-        self.adapters().insert(adapter.clone());
+    pub(super) fn mode_before(&self, adapter: &OwnedObjectPath) -> Option<LinkMode> {
+        self.adapters().get(adapter).copied()
     }
 
-    fn adapters(&self) -> MutexGuard<'_, HashSet<OwnedObjectPath>> {
+    pub(super) fn insert(&self, adapter: &OwnedObjectPath, before: LinkMode) {
+        self.adapters().insert(adapter.clone(), before);
+    }
+
+    pub(super) fn remove(&self, adapter: &OwnedObjectPath) {
+        self.adapters().remove(adapter);
+    }
+
+    fn adapters(&self) -> MutexGuard<'_, HashMap<OwnedObjectPath, LinkMode>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The links that netui has last seen in the strict mode, with every lookup encrypted.
+/// A mode for the adapter of a network that resolved was not told yet.
 ///
-/// The mode alone does not say that, because resolved may have learned to use plain DNS before
-/// the link had it.
-#[derive(Debug, Clone, Default)]
-pub struct EncryptedLinks(Arc<Mutex<HashSet<String>>>);
+/// Preparing it takes a while, but changes nothing, so it can be dropped at any time. Once it is
+/// sent, someone can allow it.
+pub struct ModeChange {
+    bus: Bus,
+    changed: ChangedAdapters,
+    link: DnsLink,
+    adapter: OwnedObjectPath,
+    interface: String,
+    ssid: Vec<u8>,
+    mode: DnsOverTlsMode,
+    /// The mode from before netui changed it for any network.
+    original: LinkMode,
+}
 
-impl EncryptedLinks {
-    pub fn insert(&self, interface: &str) {
-        self.links().insert(interface.into());
+impl ModeChange {
+    pub async fn prepare(
+        bus: &Bus,
+        changed: &ChangedAdapters,
+        network: &WifiNetwork,
+        mode: DnsOverTlsMode,
+    ) -> Result<Self, BackendError> {
+        let (adapter, interface) = (&network.objects.adapter, &network.objects.interface);
+        let link = DnsLink::open(bus, interface).await?;
+        let original = match changed.mode_before(adapter) {
+            Some(original) => original,
+            // An earlier netui can have changed it.
+            None => match KeptMode::find(bus, interface).await? {
+                Some(kept) => kept.original,
+                None => link.own_mode().await?,
+            },
+        };
+        Ok(Self {
+            bus: bus.clone(),
+            changed: changed.clone(),
+            link,
+            adapter: adapter.clone(),
+            interface: interface.clone(),
+            ssid: network.ssid_bytes.clone(),
+            mode,
+            original,
+        })
     }
 
-    /// Whether `interface` was one of them. It no longer is, because it is about to change.
-    pub fn take(&self, interface: &str) -> bool {
-        self.links().remove(interface)
-    }
+    /// Fails if networkd manages the link: the mode then belongs into the profile. `is_kept` is
+    /// whether the user has kept the mode before, so that it stays if netui ends.
+    ///
+    /// `Ok` for [`DnsOverTlsMode::Strict`] means that every lookup resolved sends to a DNS server
+    /// is encrypted, and that ordinary ones go to this link. If the mode was accepted, but netui
+    /// cannot tell that much, the error is [`BackendError::is_unconfirmed`]. For the others, `Ok`
+    /// means that resolved uses the mode. That of a reset is the global one, or what networkd
+    /// has set if it manages the link by now.
+    ///
+    /// All of this is as it was when this returns, and can change at any time.
+    pub async fn send(self, is_kept: bool) -> Result<(), BackendError> {
+        let Self {
+            bus,
+            changed,
+            link,
+            adapter,
+            interface,
+            ssid,
+            mode,
+            original,
+        } = self;
+        // Before the call, because this task can be ended while polkit is still asking, and the
+        // answer then can still count.
+        let is_first_change = !changed.contains(&adapter);
+        if is_first_change {
+            changed.insert(&adapter, original);
+        }
+        let is_managed = match link.set(mode.into()).await {
+            Ok(()) => false,
+            // networkd has taken over the link since, and resolved has dropped what it was told.
+            Err(BackendError::ManagedByNetworkd) if mode == DnsOverTlsMode::Default => true,
+            Err(error) => {
+                if is_first_change && !error.is_timeout() {
+                    changed.remove(&adapter);
+                }
+                return Err(error);
+            }
+        };
 
-    fn links(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        // It was accepted, so from here on it may be in use whatever goes wrong.
+        if mode == DnsOverTlsMode::Default {
+            // If this fails, netui has to try again later.
+            if !is_managed {
+                link.require_mode(LinkMode::UNSET).await?;
+            }
+            changed.remove(&adapter);
+            KeptMode::forget(&bus, &interface);
+            return Ok(());
+        }
+        if is_kept {
+            let kept = KeptMode {
+                ifindex: link.ifindex(),
+                ssid,
+                mode: mode.into(),
+                original,
+            };
+            // It was written before, when the user kept the mode, and netui has said so if that
+            // failed.
+            let _ = kept.write(&bus, &interface);
+        }
+        let in_use = link.settled_mode(mode.into()).await;
+        let in_use = in_use.map_err(BackendError::into_unconfirmed)?;
+        if in_use != mode.resolved_mode() {
+            return Err(BackendError::OtherDnsOverTlsMode { in_use });
+        }
+        if mode == DnsOverTlsMode::Strict {
+            // resolved starts over with the servers by itself.
+            let memory = ServerMemory::Empty;
+            let encrypted = link
+                .require_encrypted_lookups(&bus, &interface, &memory, bus.timeouts.call)
+                .await;
+            encrypted.map_err(BackendError::into_unconfirmed)?;
+        }
+        Ok(())
     }
 }
 
-/// Sets `mode` on the adapter that `network` belongs to. Fails if networkd manages the link:
-/// the mode then belongs into the profile.
-///
-/// `Ok` for [`DnsOverTlsMode::Strict`] means that every lookup resolved sends to a DNS server
-/// is encrypted, and that ordinary ones go to this link. If the mode was accepted, but netui
-/// cannot tell that much, the error is [`BackendError::is_unconfirmed`]. For `Off`, `Ok` means
-/// that resolved uses the mode, and for a reset, that it was accepted: there is no telling which
-/// mode should be in use after that.
-pub async fn set_dns_over_tls(
+/// Fails unless `interface` has the mode right now.
+pub async fn require_mode(
     bus: &Bus,
-    changed: &ChangedAdapters,
-    network: &WifiNetwork,
+    interface: &str,
     mode: DnsOverTlsMode,
 ) -> Result<(), BackendError> {
-    let (adapter, interface) = (&network.objects.adapter, &network.objects.interface);
     let link = DnsLink::open(bus, interface).await?;
-
-    // Before the call, because this task can be ended while polkit is still asking, and the
-    // answer then still counts.
-    let is_first_change = changed.adapters().insert(adapter.clone());
-    match link.set(mode).await {
-        Ok(()) => {}
-        // networkd has taken over the link since, and resolved has dropped what it was told.
-        Err(BackendError::ManagedByNetworkd) if mode == DnsOverTlsMode::Default => {}
-        Err(error) => {
-            if is_first_change && !error.is_timeout() {
-                changed.adapters().remove(adapter);
-            }
-            return Err(error);
-        }
-    }
-    if mode == DnsOverTlsMode::Default {
-        changed.adapters().remove(adapter);
-        return Ok(());
-    }
-
-    // It was accepted, so from here on it may be in use whatever goes wrong.
-    let in_use = link.settled_mode(mode).await;
-    let in_use = in_use.map_err(BackendError::into_unconfirmed)?;
-    if in_use != mode.resolved_mode() {
-        return Err(BackendError::OtherDnsOverTlsMode { in_use });
-    }
-    if mode == DnsOverTlsMode::Strict {
-        // resolved starts over with the servers by itself.
-        let memory = ServerMemory::Empty;
-        let encrypted = link
-            .require_encrypted_lookups(bus, interface, &memory)
-            .await;
-        encrypted.map_err(BackendError::into_unconfirmed)?;
-    }
-    Ok(())
+    link.require_mode(mode.into()).await
 }
 
 /// Why no ordinary lookup goes to the DNS servers of `interface`, so that they and its mode are
-/// without effect. `None` if some do. Changes nothing.
-pub async fn find_bypass(bus: &Bus, interface: &str) -> Result<Option<String>, BackendError> {
+/// without effect. `None` if some do. Changes nothing. The link has until `patience` is over to
+/// get a DNS server.
+pub async fn find_bypass(
+    bus: &Bus,
+    interface: &str,
+    patience: Duration,
+) -> Result<Option<String>, BackendError> {
     let link = DnsLink::open(bus, interface).await?;
-    // DHCP comes after joining, and can bring domains for this link. If it brings no DNS
-    // server, what others claim still counts.
-    link.wait_for_servers().await?;
+    // DHCP comes after joining, and can bring domains for this link.
+    link.wait_for_servers(patience).await?;
     let lookups = within(RESOLVED, bus.timeouts.call, link.lookups(bus)).await?;
-    Ok(lookups.bypass())
+    Ok(lookups.bypass(interface))
 }
 
 /// The address family and the address of a DNS server.
@@ -223,6 +319,10 @@ type Server = (i32, Vec<u8>);
 ///
 /// resolved goes on with that for a server for as long as the link has it, also if the link
 /// joins another network with the same server and a stricter mode in between.
+///
+/// It does not matter whether netui has confirmed the strict mode on the link before. iwd can
+/// have joined another network and come back since. The mode is then strict again, but resolved
+/// goes on with plain DNS, and it does not say so.
 pub enum ServerMemory {
     /// It has not, or was told to try again.
     Empty,
@@ -235,18 +335,11 @@ pub enum ServerMemory {
 }
 
 impl ServerMemory {
-    /// As it is now, before `interface` joins another network. `was_encrypted` is what
-    /// [`EncryptedLinks`] says about it.
-    pub async fn read(bus: &Bus, interface: &str, was_encrypted: bool) -> Self {
+    /// As it is now, before `interface` joins another network.
+    pub async fn read(bus: &Bus, interface: &str) -> Self {
         let read = async {
             let link = DnsLink::open(bus, interface).await?;
-            // As long as it stays strict, resolved cannot learn to use plain DNS.
-            let is_strict = link.mode_in_use().await? == DnsOverTlsMode::Strict.resolved_mode();
-            let servers = if was_encrypted && is_strict {
-                Vec::new()
-            } else {
-                link.servers().await?
-            };
+            let servers = link.servers().await?;
             Ok((link, servers))
         };
         match read.await {
@@ -323,16 +416,20 @@ struct Servers {
 struct Lookups {
     /// Those of the link that is being set as well.
     servers: Vec<Servers>,
+    link_has_servers: bool,
     link_claims_every_name: bool,
+    /// Whether the link gets the lookups that no domain claims.
+    link_is_default_route: bool,
 }
 
 impl Lookups {
     /// Why no ordinary lookup goes to the link, if that is so.
     ///
     /// resolved asks the servers whose domain matches a name best. Those without a matching
-    /// one are only asked if there are no such servers.
-    fn bypass(&self) -> Option<String> {
-        if self.link_claims_every_name {
+    /// one are only asked if there are no such servers, and if they are a default route. The
+    /// global servers always are one.
+    fn bypass(&self, interface: &str) -> Option<String> {
+        if self.link_has_servers && self.link_claims_every_name {
             return None;
         }
         let others: Vec<&str> = self
@@ -341,8 +438,18 @@ impl Lookups {
             .filter(|servers| servers.claims_every_name)
             .map(|servers| servers.whose.as_str())
             .collect();
-        (!others.is_empty())
-            .then(|| format!("Domains=~. sends all lookups to {}", others.join(" and ")))
+        if !others.is_empty() {
+            let others = others.join(" and ");
+            Some(format!("Domains=~. sends all lookups to {others}"))
+        } else if !self.link_has_servers {
+            Some(format!("{interface} has no DNS servers yet"))
+        } else if !self.link_is_default_route {
+            Some(format!(
+                "{interface} is not a default route for DNS, so ordinary lookups do not use it"
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -362,10 +469,87 @@ impl DnsLink {
         })
     }
 
-    async fn set(&self, mode: DnsOverTlsMode) -> Result<(), BackendError> {
+    pub(super) fn ifindex(&self) -> i32 {
+        self.ifindex
+    }
+
+    /// What the link itself is set to. resolved only tells the mode in use, so a link that is
+    /// set to the global mode looks like one that is not set. The effect is the same.
+    pub async fn own_mode(&self) -> Result<LinkMode, BackendError> {
+        let (in_use, global) = self.modes().await?;
+        if in_use == global {
+            return Ok(LinkMode::UNSET);
+        }
+        LinkMode::parse(&in_use).ok_or_else(|| {
+            BackendError::Unavailable(format!("{RESOLVED} uses the unknown mode {in_use:?}"))
+        })
+    }
+
+    /// Whether the mode in use is the one that the link has if it is set to `mode`.
+    pub(super) async fn is_set_to(&self, mode: LinkMode) -> Result<bool, BackendError> {
+        let (in_use, global) = self.modes().await?;
+        Ok(if mode == LinkMode::UNSET {
+            in_use == global
+        } else {
+            in_use == mode.as_str()
+        })
+    }
+
+    /// Whether the link has `mode` now or gets it within a moment.
+    pub(super) async fn gets_mode(&self, mode: LinkMode) -> Result<bool, BackendError> {
+        let started = Instant::now();
+        loop {
+            let is_set = self.is_set_to(mode).await?;
+            if is_set || started.elapsed() >= self.timeouts.settle {
+                return Ok(is_set);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Fails unless the link has `mode` right now, see [`Self::is_set_to`].
+    pub(super) async fn require_mode(&self, mode: LinkMode) -> Result<(), BackendError> {
+        if self.is_set_to(mode).await? {
+            return Ok(());
+        }
+        let in_use = within(RESOLVED, self.timeouts.call, self.mode_in_use()).await?;
+        Err(BackendError::OtherDnsOverTlsMode { in_use })
+    }
+
+    /// The mode in use, and the global one.
+    async fn modes(&self) -> Result<(String, String), BackendError> {
+        within(RESOLVED, self.timeouts.call, async {
+            let in_use = self.mode_in_use().await?;
+            let global = self.resolved().await?.dns_over_tls().await;
+            Ok((in_use, global.map_err(unreadable)?))
+        })
+        .await
+    }
+
+    /// Goes back to a mode that the link had before. `Ok` does not say that lookups are
+    /// encrypted, even if that mode is the strict one.
+    pub(super) async fn restore(&self, before: LinkMode) -> Result<(), BackendError> {
+        match self.set(before).await {
+            // networkd has taken over the link since, and resolved has dropped what it was told.
+            Err(BackendError::ManagedByNetworkd) => return Ok(()),
+            result => result?,
+        }
+        if before == LinkMode::UNSET {
+            return self.require_mode(before).await;
+        }
+        let in_use = self.settled_mode(before).await?;
+        if in_use == before.as_str() {
+            Ok(())
+        } else {
+            Err(BackendError::OtherDnsOverTlsMode { in_use })
+        }
+    }
+
+    /// After a timeout, the link cannot be used any more.
+    async fn set(&self, mode: LinkMode) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
         let call = async {
-            let mode = mode.resolved_mode();
+            let mode = mode.as_str();
             match resolved.set_link_dns_over_tls(self.ifindex, mode).await {
                 // resolved checks this before it asks for authorization.
                 Err(zbus::Error::MethodError(name, ..)) if name.as_str() == LINK_BUSY => {
@@ -374,16 +558,23 @@ impl DnsLink {
                 result => result.map_err(refusal),
             }
         };
-        within(RESOLVED, self.timeouts.authorize, call).await
+        let result = within(RESOLVED, self.timeouts.authorize, call).await;
+        if result.as_ref().is_err_and(BackendError::is_timeout) {
+            // polkit may still be asking for a password, and that would make the call count
+            // after all. It drops the question once the caller has left the bus, see
+            // `polkit_backend_interactive_authority_system_bus_name_owner_changed` there.
+            let _ = self.connection.clone().close().await;
+        }
+        result
     }
 
     /// The mode in use once `wanted` has lasted for a moment, or any other mode that is in use
     /// instead. networkd can take over the link in that time, and resolved then drops `wanted`.
-    async fn settled_mode(&self, wanted: DnsOverTlsMode) -> Result<String, BackendError> {
+    async fn settled_mode(&self, wanted: LinkMode) -> Result<String, BackendError> {
         let started = Instant::now();
         loop {
             let mode = within(RESOLVED, self.timeouts.call, self.mode_in_use()).await?;
-            if mode != wanted.resolved_mode() || started.elapsed() >= self.timeouts.settle {
+            if mode != wanted.as_str() || started.elapsed() >= self.timeouts.settle {
                 return Ok(mode);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -446,22 +637,29 @@ impl DnsLink {
     /// weaker mode counts, even if it is only used for some names.
     ///
     /// If the servers in `memory` matter, polkit may ask for a password, without a time limit.
+    /// The link has until `patience` is over to get lookups.
     pub async fn require_encrypted_lookups(
         &self,
         bus: &Bus,
         interface: &str,
         memory: &ServerMemory,
+        patience: Duration,
     ) -> Result<(), BackendError> {
-        self.wait_until_used(interface).await?;
+        self.wait_until_used(interface, patience).await?;
         if memory.may_have_one_of(&self.servers().await?) {
             self.reprobe_servers().await?;
         }
-        within(RESOLVED, self.timeouts.call, self.find_weaker_servers(bus)).await
+        let weaker = self.find_weaker_servers(bus, interface);
+        within(RESOLVED, self.timeouts.call, weaker).await
     }
 
     /// Waits until ordinary lookups go to this link. Right after joining a network, it has no
     /// address and no DNS servers yet.
-    async fn wait_until_used(&self, interface: &str) -> Result<(), BackendError> {
+    async fn wait_until_used(
+        &self,
+        interface: &str,
+        patience: Duration,
+    ) -> Result<(), BackendError> {
         let started = Instant::now();
         loop {
             let link = self.own_link().await?;
@@ -469,7 +667,7 @@ impl DnsLink {
             if has_servers && link.default_route().await.map_err(unreadable)? {
                 return Ok(());
             }
-            if started.elapsed() >= self.timeouts.call {
+            if started.elapsed() >= patience {
                 return Err(BackendError::UnconfirmedDnsOverTls(if has_servers {
                     format!("ordinary lookups do not go to {interface}")
                 } else {
@@ -480,7 +678,7 @@ impl DnsLink {
         }
     }
 
-    async fn find_weaker_servers(&self, bus: &Bus) -> Result<(), BackendError> {
+    async fn find_weaker_servers(&self, bus: &Bus, interface: &str) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
         let mode = resolved.resolv_conf_mode().await.map_err(unreadable)?;
         if !["stub", "static", "missing"].contains(&mode.as_str()) {
@@ -490,7 +688,7 @@ impl DnsLink {
         }
 
         let lookups = self.lookups(bus).await?;
-        if let Some(reason) = lookups.bypass() {
+        if let Some(reason) = lookups.bypass(interface) {
             return Err(BackendError::UnconfirmedDnsOverTls(reason));
         }
         for Servers { whose, mode, .. } in lookups.servers {
@@ -511,6 +709,10 @@ impl DnsLink {
                 .iter()
                 .any(|(owner, domain, _)| *owner == ifindex && domain == EVERY_NAME)
         };
+
+        let own_link = self.own_link().await?;
+        let link_has_servers = !own_link.dns().await.map_err(unreadable)?.is_empty();
+        let link_is_default_route = own_link.default_route().await.map_err(unreadable)?;
 
         let mut servers = Vec::new();
         let mut on_links = 0;
@@ -561,7 +763,9 @@ impl DnsLink {
         }
         Ok(Lookups {
             servers,
+            link_has_servers,
             link_claims_every_name: claims_every_name(self.ifindex),
+            link_is_default_route,
         })
     }
 
@@ -578,12 +782,12 @@ impl DnsLink {
         }
     }
 
-    /// Waits for the link to have a DNS server, but not forever.
-    async fn wait_for_servers(&self) -> Result<(), BackendError> {
+    /// Waits for the link to have a DNS server, but not longer than `patience`.
+    async fn wait_for_servers(&self, patience: Duration) -> Result<(), BackendError> {
         let started = Instant::now();
         loop {
             let servers = self.own_link().await?.dns().await;
-            if !servers.map_err(unreadable)?.is_empty() || started.elapsed() >= self.timeouts.call {
+            if !servers.map_err(unreadable)?.is_empty() || started.elapsed() >= patience {
                 return Ok(());
             }
             tokio::time::sleep(POLL_INTERVAL).await;

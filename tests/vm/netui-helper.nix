@@ -1,7 +1,7 @@
 # netui-helper with the real systemd, networkd, resolved, polkit, iwd and dbus-broker, on
-# simulated Wi-Fi with two access points. It runs in the Nix sandbox, needs KVM and cannot
-# reach the host's network. It takes about a quarter of an hour, as it waits for the real
-# time limits of the helper.
+# simulated Wi-Fi with two access points. One part is about netui itself. It runs in the Nix
+# sandbox, needs KVM and cannot reach the host's network. It takes about 20 minutes, as it
+# waits for the real time limits of the helper.
 #
 #   nix build -L .#checks.x86_64-linux.netui-helper-vm
 { pkgs, module }:
@@ -149,6 +149,19 @@ pkgs.testers.runNixOSTest {
         polkit.addRule(function(action, subject) {
           if (action.id == "dev.valentinus.netui1.change-profile" && subject.user == "alice")
             return polkit.Result.YES;
+        });
+        // For the parts that are not about the password.
+        polkit.addRule(function(action, subject) {
+          var actions = [
+            "dev.valentinus.netui1.change-profile",
+            "org.freedesktop.resolve1.set-dns-over-tls"
+          ];
+          if (subject.user == "carol" && actions.indexOf(action.id) >= 0) {
+            try {
+              polkit.spawn(["${pkgs.coreutils}/bin/test", "-e", "/run/allow-carol"]);
+              return polkit.Result.YES;
+            } catch (error) {}
+          }
         });
       '';
 
@@ -533,6 +546,173 @@ pkgs.testers.runNixOSTest {
         assert_back(timeout=90)
         caller.fails("keep", "no change of yours")
         caller.stop()
+
+    class Netui(Caller):
+        """netui itself, in the login session of carol."""
+
+        def __init__(self):
+            Caller.count += 1
+            self.name = f"netui{Caller.count}"
+            machine.succeed(f"{tmux} new-window -d -n {self.name} 'netui; echo ended with $?; sleep 3600'")
+            self.wait_screen("Home")
+            self.pid = machine.succeed("pgrep -n -x netui").strip()
+
+        def press_when_idle(self, key):
+            """While netui scans, it only says that it is busy (B13)."""
+            for _ in range(60):
+                self.press(key)
+                machine.sleep(1)
+                if "Please wait..." not in self.screen():
+                    return
+            raise Exception(f"still busy:\n{self.screen()}")
+
+        def edit_home(self):
+            """Opens the editor, with the default settings."""
+            for _ in range(10):
+                self.press_when_idle("e")
+                screen = self.screen()
+                if "Connection Profile: Home on wlan0 " in screen:
+                    return
+                # Without an editor, Escape would quit.
+                if "Connection Profile: " in screen:
+                    self.press("Escape")
+                    machine.sleep(1)
+                self.press("Down")
+            raise Exception(f"no row for Home:\n{self.screen()}")
+
+        def choose_strict(self):
+            self.edit_home()
+            for key in ["Down", "Down", "Right", "Right"]:
+                self.press(key)
+            machine.sleep(1)
+            print(self.screen())
+            self.press("Enter")
+            self.wait_screen("Profile saved")
+
+        def connect(self):
+            self.press_when_idle("Enter")
+
+    def leave_home():
+        machine.execute("iwctl station wlan0 disconnect")
+        machine.wait_until_succeeds("iwctl station wlan0 show | grep -q disconnected", timeout=30)
+
+    def dot():
+        return machine.succeed("resolvectl dnsovertls wlan0").rsplit(":", 1)[1].strip()
+
+    def marker():
+        return machine.succeed("cat /run/user/$(id -u carol)/netui/unkept-dot-wlan0 2>/dev/null || true").strip()
+
+    with subtest("netui undoes a DoT mode where networkd does not manage the link"):
+        unmanaged = f"{d}/00-a-unmanaged.network"
+        machine.succeed(f"printf '[Match]\nName=wlan0\n[Link]\nUnmanaged=yes\n' > {unmanaged}")
+        machine.succeed("networkctl reload")
+        machine.wait_until_succeeds("networkctl --json=short status wlan0 | grep -q '\"AdministrativeState\":\"unmanaged\"'", timeout=30)
+        machine.succeed("touch /run/allow-carol")
+
+        def ask(before):
+            """netui has set Strict, and asks whether to keep it."""
+            leave_home()
+            machine.succeed("resolvectl revert wlan0")
+            if before == "opportunistic":
+                machine.succeed("resolvectl dnsovertls wlan0 opportunistic")
+            assert dot() == before
+            netui = Netui()
+            netui.choose_strict()
+            netui.connect()
+            netui.wait_screen("Keep DoT strict on wlan0?")
+            assert dot() == "yes"
+            print("marker:", marker())
+            assert f'"before":"{before if before != "no" else ""}"' in marker()
+            return netui
+
+        # The global mode is "no", and netui itself cannot set "opportunistic".
+        for before, end in [
+            ("opportunistic", "n"),
+            ("no", "C-c"),
+            ("opportunistic", "C-c"),
+            ("opportunistic", "TERM"),
+            ("no", "HUP"),
+            ("no", "KILL"),
+            ("opportunistic", "KILL"),
+        ]:
+            netui = ask(before)
+            if end in ["n", "C-c"]:
+                netui.press(end)
+            else:
+                machine.succeed(f"kill -{end} {netui.pid}")
+            if end == "KILL":
+                netui.wait_screen("ended with 137")
+                assert dot() == "yes" and marker()
+                netui = Netui()
+                netui.wait_screen("DoT mode of wlan0 undone, because nobody had kept it")
+            elif end == "n":
+                netui.wait_screen("Profile undone. Connected to Home")
+            else:
+                netui.wait_screen("ended with")
+            print(netui.screen())
+            assert dot() == before, f"{end}: {dot()} instead of {before}"
+            assert marker() == "", f"{end}: {marker()}"
+            if end in ["n", "KILL"]:
+                netui.press("q")
+                netui.wait_screen("ended with 0")
+
+    with subtest("the undo of a signal does not ask for the password again"):
+        machine.succeed("rm /run/allow-carol")
+        leave_home()
+        machine.succeed("resolvectl dnsovertls wlan0 opportunistic")
+        netui = Netui()
+        netui.choose_strict()
+        machine.succeed(f"{tmux} new-window -d -n agent 'pkttyagent --process {netui.pid}; sleep 3600'")
+        machine.sleep(2)
+        netui.connect()
+        machine.wait_until_succeeds(f"{tmux} capture-pane -p -J -t agent | grep -qF 'Password:'", timeout=60)
+        machine.succeed(f"{tmux} send-keys -t agent carol-password Enter")
+        netui.wait_screen("Keep DoT strict on wlan0?")
+        assert dot() == "yes"
+        machine.succeed(f"kill -TERM {netui.pid}")
+        netui.wait_screen("ended with")
+        print(netui.screen())
+        print(machine.succeed(f"{tmux} capture-pane -p -J -t agent"))
+        assert dot() == "opportunistic" and marker() == "", f"{dot()} {marker()}"
+        machine.succeed("resolvectl revert wlan0")
+
+    with subtest("saved defaults replace a profile that netui does not know about"):
+        machine.succeed(f"rm {unmanaged}")
+        machine.succeed("networkctl reload")
+        machine.succeed("touch /run/allow-carol")
+        machine.succeed(f"test -e {wifi_profile(home)}")
+        leave_home()
+        netui = Netui()
+        netui.edit_home()
+        netui.press("Enter")
+        netui.wait_screen("Profile saved")
+        netui.connect()
+        netui.wait_screen("Keep the default settings on wlan0?")
+        print(netui.screen())
+        wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+        assert not has_address("wlan0", a)
+        netui.press("n")
+        netui.wait_screen("Profile undone. Connected to Home")
+        assert_back()
+
+        leave_home()
+        # Until netui knows, Enter would disconnect.
+        machine.sleep(3)
+        netui.connect()
+        netui.wait_screen("Keep the default settings on wlan0?")
+        netui.press("y")
+        netui.wait_screen("the default settings kept on wlan0")
+        netui.press("q")
+        netui.wait_screen("ended with 0")
+        machine.sleep(3)
+        assert not has_address("wlan0", a)
+        wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+        machine.succeed("rm /run/allow-carol")
+        # As it was, for what follows.
+        caller = hold(home_at(a))
+        caller.ok("keep")
+        caller.stop()
+        wait_address("wlan0", a)
 
     with subtest("profiles are gone after a reboot"):
         caller = hold()

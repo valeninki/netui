@@ -10,7 +10,7 @@ use super::{
     mock_bus::{
         dns::{IFINDEX, Polkit, Setup},
         helper::Script,
-        iwd::Radio,
+        iwd::{Radio, network_path},
     },
     session::{DEFAULTS, STRICT, Session, Settings, soon},
 };
@@ -170,8 +170,7 @@ async fn a_failure_is_shown_and_never_looks_like_success() {
                 polkit: Polkit::Waits,
                 ..unmanaged()
             },
-            "DoT not confirmed: timed out: systemd-resolved did not answer. Not confirmed that \
-             the profile was undone: timed out: systemd-resolved did not answer",
+            "DoT not confirmed: timed out: systemd-resolved did not answer",
         ),
         (
             Setup {
@@ -314,9 +313,74 @@ async fn a_strict_network_before_is_no_proof_that_resolved_uses_tls() {
     assert!(session.app.status_is_error());
 }
 
-/// Moving between such networks must not ask for a password each time.
+#[zbus::proxy(
+    interface = "net.connman.iwd.Network",
+    default_service = "net.connman.iwd"
+)]
+trait Network {
+    fn connect(&self) -> zbus::Result<()>;
+}
+
+/// iwd joins a saved network without netui.
+async fn iwd_joins(session: &Session, ssid: &str) {
+    let connection = session.private.connect().await;
+    let network = NetworkProxy::builder(&connection)
+        .path(network_path(3, ssid, "psk"))
+        .expect("a path")
+        .build()
+        .await
+        .expect("iwd");
+    network.connect().await.expect("joined");
+}
+
+/// iwd can have been somewhere else since, so that resolved uses plain DNS again. The mode
+/// does not show that, because it is strict again.
 #[tokio::test]
-async fn resolved_need_not_start_over_after_a_network_that_was_confirmed() {
+async fn strict_is_not_confirmed_because_it_was_before() {
+    for reset_polkit in [Polkit::Allows, Polkit::Denies] {
+        for is_kept in [false, true] {
+            let setup = Setup {
+                static_server: true,
+                ..Setup::default()
+            };
+            let mut session = Session::with_home(setup, Script::default(), STRICT).await;
+            session.save("eduroam", STRICT);
+            if is_kept {
+                session.connect_and_keep("eduroam").await;
+            }
+            session.connect_and_keep("home").await;
+            assert_eq!(session.status(), (CONFIRMED, false));
+
+            iwd_joins(&session, "cafe").await;
+            assert!(session.dns.sends_plain_queries());
+            iwd_joins(&session, "home").await;
+            assert_eq!(session.dns.mode_in_use(), "yes");
+            assert!(session.dns.sends_plain_queries());
+
+            session
+                .dns
+                .change(|setup| setup.reset_polkit = reset_polkit);
+            if is_kept {
+                session.connect("eduroam").await;
+            } else {
+                session.connect_and_keep("eduroam").await;
+            }
+
+            // Either resolved has started over, or netui says that it is not confirmed.
+            let is_encrypted = reset_polkit == Polkit::Allows;
+            assert_eq!(session.dns.sends_plain_queries(), !is_encrypted);
+            assert_eq!(session.app.status_is_error(), !is_encrypted);
+            let doubt = "Error: DoT not confirmed: queries may stay unencrypted";
+            let is_doubted = session.app.status_message().starts_with(doubt);
+            assert_eq!(is_doubted, !is_encrypted, "{:?}", session.status());
+        }
+    }
+}
+
+/// Nothing has happened between these networks, but netui cannot tell. So this can ask for a
+/// password each time.
+#[tokio::test]
+async fn resolved_starts_over_between_strict_networks_with_the_same_server() {
     let setup = Setup {
         static_server: true,
         ..Setup::default()
@@ -329,7 +393,7 @@ async fn resolved_need_not_start_over_after_a_network_that_was_confirmed() {
     session.connect_and_keep("cafe").await;
     session.connect("home").await;
 
-    assert_eq!(session.dns.calls().len(), calls);
+    assert_eq!(session.dns.calls().len(), calls + 2);
     assert!(!session.app.status_is_error());
 }
 
@@ -564,6 +628,64 @@ async fn a_profile_without_effect_is_warned_about() {
     }
 }
 
+/// Neither the servers of the link nor its mode are used for ordinary lookups then.
+#[tokio::test]
+async fn a_link_without_ordinary_lookups_is_warned_about() {
+    const NO_ROUTE: &str =
+        "wlan3 is not a default route for DNS, so ordinary lookups do not use it";
+    let no_route = Setup {
+        default_route: false,
+        ..Setup::default()
+    };
+    let with_global_server = Setup {
+        global_server: Some(0),
+        ..no_route.clone()
+    };
+    let without_servers = Setup {
+        servers_after: None,
+        ..Setup::default()
+    };
+    for (setup, reason) in [
+        (no_route, NO_ROUTE),
+        (with_global_server, NO_ROUTE),
+        (without_servers, "wlan3 has no DNS servers yet"),
+    ] {
+        let unmanaged = Setup {
+            managed: false,
+            ..setup.clone()
+        };
+        let mut cases = vec![
+            (setup.clone(), OFF, "DoT mode of wlan3"),
+            (unmanaged, OFF, "DoT mode of wlan3"),
+        ];
+        if reason == NO_ROUTE {
+            cases.push((setup, SERVERS, "DNS servers of wlan3"));
+        }
+        for (setup, settings, what) in cases {
+            let mut session = Session::with_home(setup, Script::default(), settings).await;
+
+            let question = session.connect_and_keep("home").await;
+
+            let doubt = format!("No effect: {what}. {reason}");
+            assert_eq!(question.doubts, std::slice::from_ref(&doubt));
+            let shown = format!("Error: {doubt}. Connected to home, profile kept");
+            assert_eq!(session.status(), (shown.as_str(), true));
+        }
+    }
+
+    // The link claims every name, so it gets the lookups nevertheless.
+    let setup = Setup {
+        default_route: false,
+        every_name: &[IFINDEX],
+        global_server: Some(0),
+        ..Setup::default()
+    };
+    let mut session = Session::with_home(setup, Script::default(), SERVERS).await;
+    let question = session.connect_and_keep("home").await;
+    assert!(question.doubts.is_empty(), "{:?}", question.doubts);
+    assert!(!session.app.status_is_error());
+}
+
 #[tokio::test]
 async fn nothing_is_warned_about_while_the_profile_has_its_effect() {
     // Nothing is asked for, so nothing is without effect.
@@ -645,7 +767,7 @@ async fn a_refused_mode_is_not_reset_but_an_unanswered_one_is() {
         session.dns.set_polkit(Polkit::Allows);
         session.connect("cafe").await;
 
-        // Someone can still allow what netui has stopped waiting for.
+        // netui cannot see that nobody can allow what it has stopped waiting for.
         assert_eq!(session.dns.calls().len() > before, is_reset);
         assert!(!session.app.status_is_error());
     }
@@ -704,13 +826,16 @@ async fn canceling_while_the_mode_is_set_takes_it_back() {
     session.dns.set_polkit(Polkit::Allows);
     session.press(KeyCode::Esc);
     session.until_action_ends().await;
-    assert_eq!(session.dns.calls(), [r#"resolved "yes""#, r#"resolved """#]);
+    // The mode was never set, so nobody is asked for another password to undo it.
+    assert_eq!(session.dns.calls(), [r#"resolved "yes""#]);
+    assert_eq!(session.dns.mode_in_use(), "opportunistic");
     let shown = "Error: DoT not confirmed: timed out: systemd-resolved did not answer. \
                  Connected to home";
     assert_eq!(session.status(), (shown, true));
-    // That question can still be answered, so the next network does not rely on it.
+    // netui cannot see that polkit has dropped the question, so the next network does not rely
+    // on it.
     session.connect("cafe").await;
-    assert_eq!(session.dns.calls().len(), 3);
+    assert_eq!(session.dns.calls().len(), 2);
 }
 
 /// Then there is nothing to take back.

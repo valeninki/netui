@@ -12,7 +12,7 @@ use super::{
     BackendError,
     bus::{Bus, within},
     networkd::{LinkReader, NETWORKD},
-    resolved::{DnsLink, EncryptedLinks, RESOLVED, ServerMemory, find_bypass},
+    resolved::{DnsLink, RESOLVED, ServerMemory, find_bypass},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -20,14 +20,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Waits until `link` uses `profile`, and fails if it does not. Returns what the user should
 /// know nevertheless: each item is a reason to doubt that the profile does what it is for.
 ///
-/// `memory` is of the link before it joined the network. If all lookups are encrypted, the link
-/// is added to `encrypted_links`.
+/// This is only true when it returns. Check [`require_in_use`] and [`doubt_now`] before saying so
+/// later.
+///
+/// `memory` is of the link before it joined the network.
 pub async fn confirm(
     bus: &Bus,
     link: &Link,
     profile: &Profile,
     memory: &ServerMemory,
-    encrypted_links: &EncryptedLinks,
 ) -> Result<Vec<String>, BackendError> {
     let interface = link.interface().as_str();
     let deadline = Instant::now() + bus.timeouts.check;
@@ -44,21 +45,59 @@ pub async fn confirm(
         // both are over before the helper undoes the profile.
         let encrypted = within(RESOLVED, bus.timeouts.keep, async {
             let link = DnsLink::open(bus, interface).await?;
-            link.require_encrypted_lookups(bus, interface, memory).await
+            link.require_encrypted_lookups(bus, interface, memory, bus.timeouts.call)
+                .await
         });
-        match encrypted.await {
-            Ok(()) => encrypted_links.insert(interface),
-            Err(error) => doubts.push(format!("DoT not confirmed: {error}")),
+        if let Err(error) = encrypted.await {
+            doubts.push(format!("DoT not confirmed: {error}"));
         }
     } else {
-        doubts.extend(doubt_about_lookups(bus, interface, profile).await);
+        let patience = bus.timeouts.call;
+        doubts.extend(doubt_about_lookups(bus, interface, profile, patience).await);
     }
+    // All of that can have taken a while.
+    require_in_use(bus, link, profile).await?;
     Ok(doubts)
+}
+
+/// Fails unless `link` uses `profile` right now.
+pub async fn require_in_use(bus: &Bus, link: &Link, profile: &Profile) -> Result<(), BackendError> {
+    let interface = link.interface().as_str();
+    let networkd = LinkReader::open(bus, interface).await?;
+    let resolved = DnsLink::open(bus, interface).await?;
+    match difference(&networkd, &resolved, link, profile).await? {
+        None => Ok(()),
+        Some(different) => Err(BackendError::ProfileNotInUse(different)),
+    }
+}
+
+/// Why the DNS settings in `profile` may have no effect right now. For a profile that nothing
+/// spoke against before the user was asked. Neither waits for anything nor asks for a password.
+pub async fn doubt_now(bus: &Bus, interface: &str, profile: &Profile) -> Option<String> {
+    let patience = Duration::ZERO;
+    if profile.dns_over_tls != DnsOverTlsMode::Strict {
+        return doubt_about_lookups(bus, interface, profile, patience).await;
+    }
+    let encrypted = async {
+        let link = DnsLink::open(bus, interface).await?;
+        // It was made to start over if there was a need for that.
+        let memory = ServerMemory::Empty;
+        link.require_encrypted_lookups(bus, interface, &memory, patience)
+            .await
+    };
+    let error = encrypted.await.err()?;
+    Some(format!("DoT not confirmed: {error}"))
 }
 
 /// Whether the DNS settings in `profile` have an effect, if there are any. For
 /// [`DnsOverTlsMode::Strict`], [`DnsLink::require_encrypted_lookups`] looks at this and more.
-pub async fn doubt_about_lookups(bus: &Bus, interface: &str, profile: &Profile) -> Option<String> {
+/// The link has until `patience` is over to get a DNS server.
+pub async fn doubt_about_lookups(
+    bus: &Bus,
+    interface: &str,
+    profile: &Profile,
+    patience: Duration,
+) -> Option<String> {
     let has_servers = !profile.dns_servers.as_slice().is_empty();
     let has_mode = profile.dns_over_tls != DnsOverTlsMode::Default;
     let what = match (has_servers, has_mode) {
@@ -67,7 +106,8 @@ pub async fn doubt_about_lookups(bus: &Bus, interface: &str, profile: &Profile) 
         (false, true) => "DoT mode",
         (false, false) => return None,
     };
-    match within(RESOLVED, bus.timeouts.keep, find_bypass(bus, interface)).await {
+    let bypass = find_bypass(bus, interface, patience);
+    match within(RESOLVED, bus.timeouts.keep, bypass).await {
         Ok(None) => None,
         Ok(Some(reason)) => Some(format!("No effect: {what} of {interface}. {reason}")),
         Err(error) => Some(format!(

@@ -20,7 +20,8 @@ use crate::{
         BackendError, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
         WifiSecurity,
         bus::{Bus, Cancel, CancelHandle},
-        resolved::{ChangedAdapters, EncryptedLinks},
+        resolved::ChangedAdapters,
+        unkept::UnkeptModes,
     },
     text::sanitize,
 };
@@ -157,6 +158,9 @@ pub struct WantedProfile {
     pub kept: Option<Profile>,
     /// Whether it has to be applied and kept first.
     pub is_changed: bool,
+    /// The user has saved the default settings, but netui does not know what was kept before it
+    /// was started. So it has to look whether `is_changed` is true.
+    pub may_replace: bool,
     /// Whether the user has saved it. Otherwise it is netui's own choice for the network.
     pub is_chosen: bool,
     /// If nothing was saved for this adapter: another one with settings for this network.
@@ -303,7 +307,7 @@ pub struct App {
     /// it may still be setting the DNS policy.
     adapter_tasks: HashMap<OwnedObjectPath, AbortHandle>,
     changed_adapters: ChangedAdapters,
-    encrypted_links: EncryptedLinks,
+    unkept_modes: UnkeptModes,
     input_mode: InputMode,
     input_buffer: String,
     edit_config: WifiConfig,
@@ -312,7 +316,11 @@ pub struct App {
     kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
     /// Takes the answer to the question of [`InputMode::Keep`].
     keep_answer: Option<mpsc::Sender<bool>>,
+    /// Quit as soon as the running action has ended.
+    is_quitting: bool,
     should_quit: bool,
+    /// What the user has to know after netui has ended.
+    last_words: Option<String>,
     /// The result of the last action or key press.
     notice: Option<Status>,
     /// The error of each source that is failing.
@@ -347,14 +355,16 @@ impl App {
             actions_ended: watch::Sender::new(0),
             adapter_tasks: HashMap::new(),
             changed_adapters: ChangedAdapters::default(),
-            encrypted_links: EncryptedLinks::default(),
+            unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
             kept_profiles: HashMap::new(),
             keep_answer: None,
+            is_quitting: false,
             should_quit: false,
+            last_words: None,
             notice: None,
             failures: HashMap::new(),
             statuses: 0,
@@ -372,8 +382,8 @@ impl App {
         self.changed_adapters.clone()
     }
 
-    pub fn encrypted_links(&self) -> EncryptedLinks {
-        self.encrypted_links.clone()
+    pub fn unkept_modes(&self) -> UnkeptModes {
+        self.unkept_modes.clone()
     }
 
     pub fn actions_ended(&self) -> watch::Receiver<u64> {
@@ -464,8 +474,12 @@ impl App {
                         let message = format!("Error: {error}");
                         self.notify_error(message.clone());
                         self.add_log(message);
+                        if self.is_quitting {
+                            self.last_words = Some(error);
+                        }
                     }
                 }
+                self.should_quit |= self.is_quitting;
             }
             BackendEvent::DnsOverTlsSet { pending, result } => match result {
                 Ok(status) => {
@@ -844,6 +858,7 @@ impl App {
         let is_chosen = self.session_profiles.contains_key(&target);
         let kept = self.kept_profiles.get(&target);
         Ok(WantedProfile {
+            may_replace: is_chosen && kept.is_none() && profile == Profile::default(),
             is_changed: match kept {
                 Some(kept) => kept.as_ref() != Some(&profile),
                 None => profile != Profile::default(),
@@ -1085,8 +1100,39 @@ impl App {
         self.should_quit
     }
 
+    /// Quits, but not before a mode on trial is kept or undone. On a link that networkd does not
+    /// manage, nobody else would undo it.
     pub fn quit(&mut self) {
+        if !self.unkept_modes.close() {
+            self.should_quit = true;
+            return;
+        }
+        if self.is_quitting {
+            return;
+        }
+        self.is_quitting = true;
+        // Does nothing if the user has just answered. That answer still counts.
+        self.answer_keep_question(false);
+        if let Some(action) = &self.running_action {
+            action.cancel();
+        }
+        self.notify("Quitting once the DoT mode is undone. Ctrl-C quits at once");
+    }
+
+    /// Whether netui still waits for something before it quits.
+    pub fn is_quitting(&self) -> bool {
+        self.is_quitting
+    }
+
+    /// Does not wait any longer. The next start of netui does what is left.
+    pub fn quit_at_once(&mut self) {
         self.should_quit = true;
+        self.last_words = self.unkept_modes.left_behind();
+    }
+
+    /// What the user has to know after netui has ended. To be asked once it should quit.
+    pub fn take_last_words(&mut self) -> Option<String> {
+        self.last_words.take()
     }
 
     /// Gives each pane a selection as soon as it has rows. Later updates leave it alone.

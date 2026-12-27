@@ -44,6 +44,7 @@ const SHORT: Timeouts = Timeouts {
     settle: Duration::from_millis(100),
     check: Duration::from_millis(500),
     keep: Duration::from_millis(500),
+    exit: Duration::from_millis(500),
 };
 
 fn millis(millis: u64) -> Duration {

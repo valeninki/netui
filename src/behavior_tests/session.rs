@@ -35,6 +35,7 @@ pub const TIMEOUTS: Timeouts = Timeouts {
     settle: Duration::from_millis(200),
     check: Duration::from_millis(1500),
     keep: Duration::from_millis(1000),
+    exit: Duration::from_millis(1500),
 };
 
 /// Longer than anything here takes, so that a test fails instead of hanging.
@@ -132,6 +133,21 @@ impl Session {
         session
     }
 
+    /// Another netui, which knows nothing about the last one. To be called while no action is
+    /// running.
+    pub fn restart(&mut self) {
+        self.restart_on(self.app.bus());
+    }
+
+    pub fn restart_with(&mut self, timeouts: Timeouts) {
+        self.restart_on(self.private.bus(timeouts));
+    }
+
+    fn restart_on(&mut self, bus: Bus) {
+        self.app = App::new(bus);
+        list_networks(&mut self.app, self.networks.clone());
+    }
+
     pub fn helper(&self) -> &RunningHelper {
         self.helper.as_ref().expect("an installed helper")
     }
@@ -216,6 +232,11 @@ impl Session {
         let (status, is_error) = self.status();
         if !is_error && status.contains("DoT strict") {
             assert!(!self.dns.sends_plain_queries(), "{status}");
+        }
+        for (claim, mode) in [("DoT strict", "yes"), ("DoT off", "no")] {
+            if !is_error && status.contains(claim) {
+                assert_eq!(self.dns.mode_in_use(), mode, "{status}");
+            }
         }
     }
 
@@ -322,7 +343,8 @@ pub async fn soon(expected: &str, is_true: impl Fn() -> bool) {
         .unwrap_or_else(|_| panic!("{expected}"));
 }
 
-async fn listed(bus: &Bus) -> Vec<WifiNetwork> {
+/// The networks as iwd lists them.
+pub async fn listed(bus: &Bus) -> Vec<WifiNetwork> {
     detect_wifi_backend(bus, bus.timeouts.call)
         .await
         .unwrap()

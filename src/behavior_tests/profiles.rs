@@ -521,6 +521,132 @@ async fn without_a_profile_netui_works_without_the_helper() {
 }
 
 // ---------------------------------------------------------------------------
+// What an earlier netui has kept
+// ---------------------------------------------------------------------------
+
+const OFF: Settings = Settings {
+    dns_over_tls: DnsOverTlsMode::Off,
+    ..DEFAULTS
+};
+
+fn unmanaged() -> Setup {
+    Setup {
+        managed: false,
+        ..Setup::default()
+    }
+}
+
+#[tokio::test]
+async fn saved_defaults_replace_what_was_kept_before_a_restart() {
+    for (setup, settings, mode) in [
+        (Setup::default(), EVERYTHING, "yes"),
+        (unmanaged(), OFF, "no"),
+    ] {
+        let is_managed = setup.managed;
+        let mut session = Session::with_home(setup, Script::default(), settings).await;
+        session.connect_and_keep("home").await;
+        session.disconnect("home").await;
+        session.restart();
+        session.save("home", DEFAULTS);
+
+        // It is a change like any other, so it can be undone.
+        let question = session.connect_until_asked("home").await;
+        assert_eq!(question.settings, "the default settings");
+        assert_eq!(session.dns.mode_in_use(), "opportunistic");
+        session.press(KeyCode::Char('n'));
+        session.until_action_ends().await;
+        assert!(!session.app.status_is_error());
+        let is_back = || session.dns.mode_in_use() == mode;
+        soon("the kept mode is back", is_back).await;
+
+        session.disconnect("home").await;
+        session.connect_and_keep("home").await;
+        let kept = "Connected to home, the default settings kept on wlan3";
+        assert_eq!(session.status(), (kept, false));
+        assert_eq!(session.dns.mode_in_use(), "opportunistic");
+        if is_managed {
+            assert_eq!(session.profile_of("home"), Some(Profile::default()));
+        }
+
+        // From now on, there is nothing left to do.
+        session.disconnect("home").await;
+        let calls = (session.helper().calls().len(), session.dns.calls().len());
+        session.connect("home").await;
+        assert_eq!(session.status(), ("Connected to home", false));
+        let now = (session.helper().calls().len(), session.dns.calls().len());
+        assert_eq!(now, calls);
+    }
+}
+
+/// Nobody should have to type a password for nothing.
+#[tokio::test]
+async fn saved_defaults_change_nothing_if_nothing_was_kept() {
+    for setup in [
+        Setup::default(),
+        unmanaged(),
+        Setup {
+            networkd_runs: false,
+            ..unmanaged()
+        },
+        Setup {
+            resolved_runs: false,
+            ..unmanaged()
+        },
+    ] {
+        let mut session = Session::with_home(setup, Script::default(), OFF).await;
+        session.save("home", DEFAULTS);
+
+        session.connect("home").await;
+
+        assert_eq!(session.status(), ("Connected to home", false));
+        assert!(session.helper().calls().is_empty());
+        assert!(session.dns.calls().is_empty());
+    }
+
+    // The profile of another network stays as it is.
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.restart();
+    session.save("cafe", DEFAULTS);
+    session.connect("cafe").await;
+    assert_eq!(session.status(), ("Connected to cafe", false));
+    assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+}
+
+/// Otherwise netui would connect with the settings that the user no longer wants.
+#[tokio::test]
+async fn netui_says_so_if_it_cannot_replace_what_was_kept() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session.restart();
+    session.save("home", DEFAULTS);
+    session
+        .helper()
+        .change(|script| script.polkit = Polkit::Denies);
+    session.connect("home").await;
+    let shown = "Error: Profile not applied: Not authorized: polkit does not allow it. Not \
+                 connected";
+    assert_eq!(session.status(), (shown, true));
+
+    // netui cannot even tell whether there is something.
+    let setup = Setup {
+        networkd_runs: false,
+        ..Setup::default()
+    };
+    let mut session = Session::with_home(setup, Script::default(), DEFAULTS).await;
+    let _networkd = session
+        .private
+        .serve_silence("org.freedesktop.network1")
+        .await;
+    session.connect("home").await;
+    let shown = "Error: Not confirmed that the default settings are in use: timed out: \
+                 systemd-networkd did not answer. Connected to home";
+    assert_eq!(session.status(), (shown, true));
+}
+
+// ---------------------------------------------------------------------------
 // A helper that is stopping
 // ---------------------------------------------------------------------------
 
