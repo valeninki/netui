@@ -1,11 +1,16 @@
 //! The status line, the busy flag and the messages behind them.
 
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
 use crossterm::event::KeyCode;
 use netui_helper::Profile;
 
 use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
-    app::{BackendEvent, SelectedNetworkAction, Source},
+    app::{BackendEvent, NEWS_DURATION, SelectedNetworkAction, Source},
     backend::Ipv4Method,
     secret::Secret,
 };
@@ -69,7 +74,7 @@ fn busy_lasts_as_long_as_the_action_whatever_the_scan_does() {
 
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
-    assert!(harness.app.wifi_scanning());
+    assert!(shows_scan(&harness).1);
     assert!(!harness.app.is_busy());
 }
 
@@ -78,7 +83,7 @@ fn wifi_turning_off_ends_a_scan_but_not_an_action() {
     let mut harness = Harness::new();
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     harness.apply(BackendEvent::WifiTurnedOff);
-    assert!(!harness.app.wifi_scanning());
+    assert!(!shows_scan(&harness).1);
 
     assert!(harness.app.begin_backend_action().is_some());
     harness.apply(BackendEvent::WifiTurnedOff);
@@ -228,7 +233,7 @@ fn a_service_that_stopped_is_an_error_until_there_is_a_list_again() {
     harness.apply(stopped());
     assert_eq!(status(&harness), ("Error: iwd is not running", true));
     assert!(harness.app.wifi_networks().is_empty());
-    assert!(!harness.app.wifi_scanning());
+    assert!(!shows_scan(&harness).1);
 
     harness.networks(vec![known("home", 80)]);
     assert_eq!(status(&harness), ("Ready", false));
@@ -261,7 +266,7 @@ fn another_service_replaces_the_list_without_an_error() {
 
     assert_eq!(status(&harness), ("Ready", false));
     assert!(harness.app.wifi_networks().is_empty());
-    assert!(!harness.app.wifi_scanning());
+    assert!(!shows_scan(&harness).1);
 }
 
 #[test]
@@ -272,6 +277,81 @@ fn a_key_press_takes_the_status_line_from_an_error() {
     harness.press(KeyCode::Char('6'));
 
     assert_eq!(status(&harness), ("IPv6 display: enabled", false));
+}
+
+/// Whether the footer shows the scan now, and whether it does once no message is new any more.
+fn shows_scan(harness: &Harness) -> (bool, bool) {
+    let now = Instant::now();
+    (
+        harness.app.shows_scan(now),
+        harness.app.shows_scan(now + NEWS_DURATION),
+    )
+}
+
+#[test]
+fn a_scan_is_shown_if_there_is_nothing_else_to_say() {
+    let mut harness = Harness::new();
+    assert_eq!(shows_scan(&harness), (false, false));
+
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+    assert_eq!(shows_scan(&harness), (true, true));
+
+    harness.networks(vec![known("home", 80)]);
+    assert_eq!(shows_scan(&harness), (true, true));
+
+    harness.apply(BackendEvent::WifiScanStateChanged(false));
+    assert_eq!(shows_scan(&harness), (false, false));
+}
+
+#[test]
+fn a_message_hides_a_scan_only_while_it_is_new() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    harness.press(KeyCode::Char('6'));
+    assert_eq!(shows_scan(&harness), (false, true));
+
+    // The dialog itself still says what it asks.
+    harness.press(KeyCode::Char('d'));
+    assert_eq!(status(&harness), ("Forget home?", false));
+    assert_eq!(shows_scan(&harness), (false, true));
+
+    harness.apply(BackendEvent::WifiScanStateChanged(false));
+    assert_eq!(status(&harness), ("Forget home?", false));
+    assert_eq!(shows_scan(&harness), (false, false));
+}
+
+#[test]
+fn a_running_action_hides_a_scan_until_its_result_is_old() {
+    let mut harness = Harness::with_networks(vec![known("home", 80)]);
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    harness.press(KeyCode::Enter);
+    assert_eq!(status(&harness), ("Connecting to home...", false));
+    assert_eq!(shows_scan(&harness), (false, false));
+
+    harness.apply(BackendEvent::ActionCompleted(Err("refused".into())));
+    assert_eq!(status(&harness), ("Error: refused", true));
+    assert_eq!(shows_scan(&harness), (false, true));
+}
+
+#[test]
+fn an_error_is_shown_during_a_scan_and_again_after_it() {
+    let mut harness = Harness::new();
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+
+    harness.apply(failed(Source::Networkd, "networkd went away"));
+    let appeared = Instant::now();
+    assert_eq!(shows_scan(&harness), (false, true));
+
+    // Repeating does not make it new, or the scan would never be shown.
+    sleep(Duration::from_millis(2));
+    harness.apply(failed(Source::Networkd, "networkd went away"));
+    assert!(harness.app.shows_scan(appeared + NEWS_DURATION));
+
+    harness.apply(BackendEvent::WifiScanStateChanged(false));
+    assert_eq!(status(&harness), ("Error: networkd went away", true));
+    assert_eq!(shows_scan(&harness), (false, false));
 }
 
 #[test]

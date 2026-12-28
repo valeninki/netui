@@ -446,17 +446,22 @@ fn the_status_line_color_follows_its_kind() {
     let terminal = draw(&mut harness, 136, 8);
     assert_eq!(color_of(&terminal, "Waiting for"), Color::Green);
 
+    harness.apply(BackendEvent::WifiScanStateChanged(true));
+    let terminal = draw(&mut harness, 136, 8);
+    assert_eq!(color_of(&terminal, "Scanning..."), Color::Cyan);
+
+    // Also during a scan.
     harness.apply(failed("bus gone"));
     let terminal = draw(&mut harness, 136, 8);
     assert_eq!(color_of(&terminal, "Error: bus gone"), Color::Red);
 
-    harness.apply(BackendEvent::WifiScanStateChanged(true));
+    harness.press(KeyCode::Char('6'));
     let terminal = draw(&mut harness, 136, 8);
-    assert_eq!(color_of(&terminal, "Scanning..."), Color::Cyan);
+    assert_eq!(color_of(&terminal, "IPv6 display"), Color::Green);
 }
 
 #[test]
-fn b13_the_scanning_text_hides_the_wait_message() {
+fn b13_the_wait_message_is_shown_during_a_scan() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
     harness.press(KeyCode::Enter);
     harness.apply(BackendEvent::WifiScanStateChanged(true));
@@ -465,8 +470,8 @@ fn b13_the_scanning_text_hides_the_wait_message() {
 
     let screen = screen(&mut harness, 136, 8);
 
-    row_with(&screen, "Scanning...");
-    assert!(!screen.iter().any(|row| row.contains("Please wait")));
+    row_with(&screen, "Please wait...");
+    assert!(!screen.iter().any(|row| row.contains("Scanning")));
 }
 
 #[test]

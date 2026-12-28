@@ -531,17 +531,12 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(status_area);
 
-    let status_color = if app.wifi_scanning() {
-        Color::Cyan
+    let (status_message, status_color) = if app.shows_scan(Instant::now()) {
+        ("Scanning...", Color::Cyan)
     } else if app.status_is_error() {
-        Color::Red
+        (app.status_message(), Color::Red)
     } else {
-        Color::Green
-    };
-    let status_message = if app.wifi_scanning() {
-        "Scanning..."
-    } else {
-        app.status_message()
+        (app.status_message(), Color::Green)
     };
     frame.render_widget(
         Paragraph::new(Line::from(truncate_line(

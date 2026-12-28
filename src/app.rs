@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use netui_helper::{InterfaceName, Invalid, Link, Profile, Ssid};
@@ -30,6 +30,9 @@ pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// The oldest entries are dropped beyond this.
 const LOG_CAPACITY: usize = 200;
+
+/// How long a message keeps the footer from showing a scan. Long enough to read it.
+pub const NEWS_DURATION: Duration = Duration::from_secs(5);
 
 /// What works or fails on its own. The error of one stays until that one works again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +60,7 @@ struct Status {
     is_error: bool,
     /// Higher for what appeared later.
     order: u64,
+    since: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -541,6 +545,7 @@ impl App {
             text,
             is_error,
             order: self.statuses,
+            since: Instant::now(),
         }
     }
 
@@ -1129,8 +1134,14 @@ impl App {
         *scroll
     }
 
-    pub fn wifi_scanning(&self) -> bool {
+    /// Whether the footer shows the scan instead of [`Self::status_message`], which is back once
+    /// the scan is over. What is new comes first, and so does what a running action says for as
+    /// long as it runs.
+    pub fn shows_scan(&self, now: Instant) -> bool {
         self.wifi_scanning
+            && self.shown_status().is_none_or(|status| {
+                !self.is_busy() && now.saturating_duration_since(status.since) >= NEWS_DURATION
+            })
     }
 
     /// Whether an action is running, which blocks others. A scan does not: iwd takes requests
