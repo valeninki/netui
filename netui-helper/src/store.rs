@@ -66,7 +66,8 @@ pub struct OwnFile {
 pub struct Recovery {
     /// Links for which networkd may have loaded something else than what is there now.
     pub changed: Vec<Link>,
-    /// Profiles that were left as they are. The others are fine.
+    /// Why some profiles are not finished. The next recovery tries again. Their links are in
+    /// `changed` as well if networkd no longer finds the profile.
     pub failures: Vec<Error>,
 }
 
@@ -314,13 +315,25 @@ impl Store {
             failures: Vec::new(),
         };
         for link in self.links()? {
-            match self.settle(&Names::new(&link)) {
-                Ok(true) => recovery.changed.push(link),
-                Ok(false) => {}
-                Err(error) => recovery.failures.push(error),
+            let names = Names::new(&link);
+            let is_changed = self.settle(&names).unwrap_or_else(|error| {
+                recovery.failures.push(error);
+                self.is_out_of_use(&names)
+            });
+            if is_changed {
+                recovery.changed.push(link);
             }
         }
         Ok(recovery)
+    }
+
+    /// Whether networkd would no longer find a profile that could not be settled. It may still
+    /// have it loaded.
+    ///
+    /// Otherwise the version in use is one that was not kept. networkd may not have loaded that
+    /// yet, and must not be made to.
+    fn is_out_of_use(&self, names: &Names) -> bool {
+        self.look(names).is_ok_and(|found| !found.is_linked)
     }
 
     /// Leaves a kept version in use, or none. Returns whether networkd may have loaded

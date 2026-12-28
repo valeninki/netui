@@ -3,6 +3,7 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -232,6 +233,22 @@ fn a_kept_profile_has_the_files_of_the_design() {
     assert_eq!(directories.tree(), expected);
     // By which netui recognizes it.
     assert_eq!(file_name(&home()), HOME);
+}
+
+/// networkd does not run as root and has to read everything. The umask belongs to the whole
+/// process, so the test above runs again in one of its own.
+#[test]
+fn the_umask_does_not_change_who_can_read_the_files() {
+    let test = "store::tests::a_kept_profile_has_the_files_of_the_design";
+    let output = Command::new("/bin/sh")
+        .args(["-c", "umask 0077 && exec \"$0\" --exact \"$1\""])
+        .arg(std::env::current_exe().unwrap())
+        .arg(test)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
 }
 
 #[test]
@@ -474,7 +491,7 @@ fn is_on_trial(directories: &Directories) -> bool {
 
 /// Wherever a change is stopped, and wherever the recovery after it is stopped too: networkd
 /// never finds a part of a version, the last kept version comes back, and networkd is told if
-/// it may have loaded something else.
+/// it may have loaded something else. The same goes for a recovery that fails there and goes on.
 #[test]
 fn every_change_can_be_stopped_anywhere() {
     for case in INTERRUPTED {
@@ -520,10 +537,20 @@ fn stop_and_recover(
             &stopped
         };
 
-        let (_, is_recovery_stopped) =
+        let (recovery, is_recovery_stopped) =
             stop::after(recovery_changes, || directories.open().recover());
         let halfway = directories.loaded();
         assert!([&stopped, expected].contains(&&halfway), "{context}");
+        let must_reload = recovery.unwrap().must_reload();
+        if is_on_trial(&directories) && !halfway.is_empty() {
+            // networkd may not have loaded this version yet, and it was not kept.
+            assert!(!must_reload, "{context}: networkd is told too early");
+        } else {
+            assert!(
+                must_reload || &networkd == expected,
+                "{context}: networkd is not told halfway"
+            );
+        }
 
         let mut store = directories.open();
         let recovery = store.recover().unwrap();
@@ -609,6 +636,28 @@ fn every_name_leads_back_to_its_link() {
             assert!(!name.contains('/') && name.len() < 255, "{name}");
             assert_eq!(Names::link_of(&name), Some(link.clone()), "{name}");
         }
+    }
+}
+
+#[test]
+fn other_spellings_of_a_name_belong_to_no_link() {
+    let directories = Directories::with_kept(&old());
+    let store = directories.open();
+    assert!(store.base_of(HOME).unwrap().is_some());
+
+    for name in [
+        "00-netui-wifi-486F6D65-wlan0.network",
+        "00-netui-wifi-486f6D65-wlan0.network",
+        // These two would end in a control character.
+        "00-netui-wifi-486f6d6-wlan0.network",
+        "00-netui-wifi-+f-wlan0.network",
+        "00-netui-wifi--wlan0.network",
+        "00-netui-Wifi-486f6d65-wlan0.network",
+        "00-netui-wifi-486f6d65-wlan0.network ",
+        "00-NETUI-wifi-486f6d65-wlan0.network",
+    ] {
+        assert_eq!(Names::link_of(name), None, "{name}");
+        assert_eq!(store.base_of(name).unwrap(), None, "{name}");
     }
 }
 

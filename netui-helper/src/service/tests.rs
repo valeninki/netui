@@ -8,13 +8,14 @@ mod broker;
 mod daemon;
 mod mocks;
 
-use std::{fs, future::Future, time::Duration};
+use std::{fs, future::Future, os::unix::fs::PermissionsExt, time::Duration};
 
+use futures_util::StreamExt;
 use tokio::{sync::oneshot, task::JoinHandle};
 use zbus::{
-    Connection,
+    Connection, MessageStream,
     connection::Builder,
-    fdo::DBusProxy,
+    fdo::{DBusProxy, MonitoringProxy},
     message::{Flags, Message},
     names::BusName,
     proxy,
@@ -767,6 +768,43 @@ async fn a_caller_that_left_while_polkit_was_asking_changes_nothing() {
     assert_eq!(log.iter().filter(|entry| *entry == "reload").count(), 1);
 }
 
+/// In the other order, a caller that leaves between the two would never be noticed. Only the time
+/// limit would then undo its change. A test cannot make a caller leave at that very moment, so
+/// this one reads along on the bus.
+#[tokio::test]
+async fn the_helper_watches_a_caller_before_it_checks_that_it_is_there() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    let name = |connection: &Connection| connection.unique_name().unwrap().to_string();
+    let (helper, name) = (name(&helper.connection), name(&caller.connection));
+
+    let connection = fixture.bus.connect().await;
+    let messages = MessageStream::from(&connection);
+    let monitor = MonitoringProxy::new(&connection).await.unwrap();
+    monitor.become_monitor(&[], 0).await.unwrap();
+    caller.apply(STRICT).await.unwrap();
+
+    // What the helper asks the bus itself about the caller.
+    let questions = messages.filter_map(|message| {
+        let message = message.unwrap();
+        let header = message.header();
+        let is_question = header.sender().is_some_and(|sender| *sender == *helper)
+            && header
+                .destination()
+                .is_some_and(|to| *to == "org.freedesktop.DBus");
+        let body = message.body();
+        let is_about_caller = body
+            .deserialize::<&str>()
+            .is_ok_and(|text| text.contains(&name));
+        let member = header.member().map(ToString::to_string);
+        std::future::ready(member.filter(|_| is_question && is_about_caller))
+    });
+    let questions = questions.take(2).collect::<Vec<_>>();
+    let questions = tokio::time::timeout(CALL_TIMEOUT, questions).await;
+    assert_eq!(questions.unwrap(), ["AddMatch", "NameHasOwner"]);
+}
+
 const LIMIT: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
 const TOO_MANY: &str = "Too many requests are waiting for authorization";
 
@@ -1141,6 +1179,40 @@ async fn an_undone_change_that_networkd_has_not_loaded_is_loaded_later() {
     assert_eq!(fixture.files(), files);
 }
 
+/// Finding H7 of the audit. The recovery takes the profile out of use, and then cannot move what
+/// is left of it out of the way.
+#[tokio::test]
+async fn a_recovery_that_fails_halfway_is_loaded() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.caller().await.apply_dns(NEW).await.unwrap();
+    helper.crash(&fixture).await;
+    // The helper removes only files and links.
+    let swap = fixture.directories.path(&format!("run/{HOME_SWAP}"));
+    fs::create_dir_all(swap.join("directory")).unwrap();
+    fs::set_permissions(&swap, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(swap.join("not-kept"), "").unwrap();
+    fixture.system.take_log();
+
+    let helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert_eq!(
+        fixture.system.take_log(),
+        [
+            "reload",
+            "reset with wlan0=opportunistic eth0=opportunistic"
+        ]
+    );
+    // The next helper finds what is left.
+    assert_eq!(fixture.files(), [HOME_DIRECTORY, HOME_SWAP]);
+    helper.crash(&fixture).await;
+    fs::remove_dir_all(swap).unwrap();
+    let _helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert!(fixture.files().is_empty());
+}
+
 /// The change itself cannot be loaded, and neither can what was there before.
 #[tokio::test]
 async fn the_helper_starts_over_if_a_refused_change_cannot_be_undone() {
@@ -1306,6 +1378,29 @@ async fn without_networkd_nothing_can_be_applied_but_a_change_can_be_undone() {
     );
 }
 
+/// Somebody has stopped it, and a change is undone after that.
+#[tokio::test]
+async fn networkd_is_not_started_to_load_the_files() {
+    let networkd = "org.freedesktop.network1";
+    let fixture = Fixture::on(PrivateBus::start_with_activation(networkd)).await;
+    let _helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    caller.apply_dns(NEW).await.unwrap();
+
+    fixture.networkd.clone().close().await.unwrap();
+    caller.helper.revert().await.unwrap();
+    assert!(fixture.files().is_empty());
+    assert_eq!(fixture.bus.activations(), "");
+
+    // The bus does start it for a call to its name, or this test would prove nothing.
+    let peer = Some("org.freedesktop.DBus.Peer");
+    let call = caller
+        .connection
+        .call_method(Some(networkd), "/", peer, "Ping", &());
+    assert!(call.await.is_err());
+    assert_eq!(fixture.bus.activations(), format!("{networkd}\n"));
+}
+
 /// Finding S7 of the audit: resolved goes on using plain DNS with servers it knows.
 #[tokio::test]
 async fn resolved_starts_over_once_it_has_the_new_mode() {
@@ -1338,6 +1433,21 @@ async fn resolved_starts_over_once_it_has_the_new_mode() {
         "reset with wlan0=opportunistic eth0=opportunistic",
     ];
     assert_eq!(calls(), default);
+}
+
+/// As when netui applies a profile before it joins the network. resolved has no servers for the
+/// link yet, and would otherwise have to try again with those of all other links.
+#[tokio::test]
+async fn resolved_does_not_start_over_for_a_link_without_carrier() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    fixture.system.part();
+
+    caller.apply(STRICT).await.unwrap();
+    assert_eq!(fixture.system.take_systemd_log(), ["reload"]);
+    caller.helper.revert().await.unwrap();
+    assert_eq!(fixture.system.take_systemd_log(), ["reload"]);
 }
 
 #[tokio::test]

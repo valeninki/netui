@@ -13,7 +13,9 @@ use zbus::{Connection, connection::Builder};
 /// How long a test waits for a mock, so that a broken mock fails it instead of hanging it.
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A bus of our own, with no service activation. It is a `dbus-daemon`, or a `dbus-broker` if it
+const ACTIVATIONS: &str = "activations";
+
+/// A bus of our own, with no service activation unless a test asks for it. It is a `dbus-daemon`, or a `dbus-broker` if it
 /// comes from [`Self::start_broker`].
 pub struct PrivateBus {
     pub(super) daemon: Child,
@@ -29,8 +31,29 @@ impl PrivateBus {
         Self::start_in(new_directory(), "")
     }
 
+    /// A bus that starts `service` when somebody calls it while it is not running, as the real one
+    /// does for iwd. All that this one "starts" is a script that leaves a trace.
+    pub fn start_with_activation(service: &str) -> Self {
+        let directory = new_directory();
+        let services = directory.join("services");
+        std::fs::create_dir_all(&services).expect("directory");
+        let trace = directory.join(ACTIVATIONS);
+        let file = format!(
+            "[D-BUS Service]\nName={service}\nExec=/bin/sh -c 'echo {service} >> {}'\n",
+            trace.display()
+        );
+        std::fs::write(services.join(format!("{service}.service")), file).expect("file");
+        let more = format!("<servicedir>{}</servicedir>", services.display());
+        Self::start_in(directory, &more)
+    }
+
+    /// Which services the bus was made to start, one per line.
+    pub fn activations(&self) -> String {
+        std::fs::read_to_string(self.directory.join(ACTIVATIONS)).unwrap_or_default()
+    }
+
     /// `more` goes into the configuration of the bus.
-    pub(super) fn start_in(directory: PathBuf, more: &str) -> Self {
+    fn start_in(directory: PathBuf, more: &str) -> Self {
         let config = directory.join("bus.conf");
         std::fs::write(
             &config,

@@ -212,6 +212,13 @@ impl System {
         state.links[0].has_carrier = true;
     }
 
+    /// Disconnects `wlan0`.
+    pub fn part(&self) {
+        let mut state = self.state();
+        state.links[0].ssid = None;
+        state.links[0].has_carrier = false;
+    }
+
     /// Takes `wlan0` out of the computer.
     pub fn unplug(&self) {
         self.state().links[0].name = "gone";
