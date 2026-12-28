@@ -5,7 +5,10 @@ use std::net::Ipv4Addr;
 use crossterm::event::KeyCode;
 
 use super::{Harness, ethernet, secured};
-use crate::backend::{DnsOverTlsMode, Ipv4Method, WifiConfig};
+use crate::{
+    app::BackendEvent,
+    backend::{DnsOverTlsMode, Ipv4Method, WifiConfig},
+};
 
 fn static_config(ip_address: &str, gateway: &str) -> WifiConfig {
     WifiConfig {
@@ -191,7 +194,7 @@ fn switching_back_to_dhcp_keeps_the_typed_static_values() {
 }
 
 #[test]
-fn r1_an_ethernet_profile_is_accepted_and_kept_for_the_session() {
+fn an_ethernet_profile_is_applied_at_once_and_not_shown_before_it_is_kept() {
     let mut harness = Harness::new();
     harness.interfaces(vec![ethernet("eth0")]);
     harness.press(KeyCode::Tab);
@@ -201,12 +204,19 @@ fn r1_an_ethernet_profile_is_accepted_and_kept_for_the_session() {
     harness.press(KeyCode::Enter);
     assert_eq!(
         harness.app.status_message(),
-        "Profile saved, but not used: netui cannot apply Ethernet profiles yet"
+        "Applying the profile of eth0..."
     );
+    assert_eq!(harness.spawned(), 1);
+    // One at a time.
+    harness.press(KeyCode::Char('e'));
+    assert_eq!(harness.app.status_message(), "Please wait...");
+    assert!(!harness.app.is_editing_config());
 
+    // netui does not say that it was kept.
+    harness.apply(BackendEvent::ActionCompleted(Err("not applied".into())));
     harness.press(KeyCode::Char('e'));
 
-    assert_eq!(harness.app.edit_config().dns_servers, "1.1.1.1");
+    assert_eq!(harness.app.edit_config(), &WifiConfig::default());
 }
 
 #[test]

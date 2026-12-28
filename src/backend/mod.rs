@@ -277,6 +277,9 @@ pub enum BackendError {
          or DNS servers"
     )]
     Unmanaged { interface: String },
+    /// The undo for a mode that resolved takes without networkd is for Wi-Fi only.
+    #[error("systemd-networkd does not manage {interface}, so netui cannot apply a profile there")]
+    UnmanagedEthernet { interface: String },
     #[error("systemd-networkd manages the link by now, connect again")]
     ManagedByNetworkd,
     /// The link does not use its profile, and this is what is different.

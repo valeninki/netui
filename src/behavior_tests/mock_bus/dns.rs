@@ -1,5 +1,5 @@
-//! A mock of one Wi-Fi link, [`IFINDEX`], as systemd 262 sets it up across networkd and
-//! resolved: its `.network` file, addresses, DNS servers and DNS-over-TLS mode. A second link
+//! A mock of one Wi-Fi or Ethernet link, [`IFINDEX`], as systemd 262 sets it up across networkd
+//! and resolved: its `.network` file, addresses, DNS servers and DNS-over-TLS mode. A second link
 //! can have DNS servers.
 //!
 //! What the link uses follows from the network that the mock iwd has joined, and from the
@@ -28,7 +28,7 @@ use zbus::{
 
 use super::{Failure, PrivateBus};
 
-/// `wlan3`, the adapter of the mock iwd's station 3.
+/// `wlan3`, the adapter of the mock iwd's station 3, or `eth0`.
 pub const IFINDEX: i32 = 3;
 const LINK_PATH: &str = "/org/freedesktop/resolve1/link/_33";
 /// `wlan4`.
@@ -54,6 +54,10 @@ pub enum Polkit {
 pub struct Setup {
     /// For resolved's own calls. The helper has another one.
     pub polkit: Polkit,
+    /// Whether the link is `eth0`, whatever the mock iwd has joined.
+    pub ethernet: bool,
+    /// For `eth0`.
+    pub has_cable: bool,
     /// Whether networkd manages the link.
     pub managed: bool,
     /// networkd manages the link only while it is connected to this network.
@@ -95,6 +99,8 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             polkit: Polkit::Allows,
+            ethernet: false,
+            has_cable: true,
             managed: true,
             managed_only_on: None,
             resolved_runs: true,
@@ -141,8 +147,25 @@ pub(super) struct State {
 }
 
 impl State {
+    /// On Ethernet, a cable counts as a network without a name.
     pub(super) fn joined(&self) -> Option<&'static str> {
+        if self.setup.ethernet {
+            return self.setup.has_cable.then_some("");
+        }
         (self.joined)()
+    }
+
+    pub(super) fn interface(&self) -> &'static str {
+        if self.setup.ethernet { "eth0" } else { "wlan3" }
+    }
+
+    /// The network that networkd looks for a profile of.
+    fn network(&self) -> Option<&'static str> {
+        if self.setup.ethernet {
+            Some("")
+        } else {
+            self.joined()
+        }
     }
 
     fn is_managed(&self) -> bool {
@@ -158,7 +181,7 @@ impl State {
         if !self.is_managed() || self.setup.earlier_file.is_some() {
             return None;
         }
-        self.profiles.get(self.joined()?)
+        self.profiles.get(self.network()?)
     }
 
     /// Whether resolved has not read yet that networkd uses a profile.
@@ -260,8 +283,12 @@ impl State {
     }
 
     fn describe(&self) -> String {
-        let mut description = json!({"Index": IFINDEX, "Name": "wlan3", "Type": "wlan"});
-        if let Some(ssid) = self.joined() {
+        let link_type = if self.setup.ethernet { "ether" } else { "wlan" };
+        let mut description =
+            json!({"Index": IFINDEX, "Name": self.interface(), "Type": link_type});
+        if let Some(ssid) = self.joined()
+            && !self.setup.ethernet
+        {
             description["SSID"] = ssid.into();
         }
         if !self.is_managed() {
@@ -271,7 +298,7 @@ impl State {
         description["NetworkFile"] = match (profile, self.setup.earlier_file) {
             (_, Some(file)) => file.into(),
             (Some(_), None) => {
-                let file = profile_file(self.joined().expect("a network"));
+                let file = profile_file(self.network().expect("a network"));
                 format!("/run/systemd/network/{file}").into()
             }
             (None, None) => OWN_FILE.into(),
@@ -360,7 +387,8 @@ impl RunningDns {
         lock(&self.0).in_use()
     }
 
-    /// The profile that the helper has put into use for a network, kept or not.
+    /// The profile that the helper has put into use for a network, kept or not. The name of
+    /// `eth0` is empty.
     pub fn profile_of(&self, ssid: &str) -> Option<Profile> {
         let state = lock(&self.0);
         state.profiles.get(ssid).map(|(profile, _)| profile.clone())
@@ -383,11 +411,18 @@ impl RunningDns {
     }
 }
 
-/// The name of the file for a network on `wlan3`.
+/// The name of the file for a network on `wlan3`, or for `eth0`.
 fn profile_file(ssid: &str) -> String {
-    store::file_name(&Link::Wifi {
-        interface: InterfaceName::new("wlan3").expect("interface name"),
-        ssid: Ssid::new(ssid.as_bytes()).expect("SSID"),
+    let interface = |name| InterfaceName::new(name).expect("interface name");
+    store::file_name(&if ssid.is_empty() {
+        Link::Ethernet {
+            interface: interface("eth0"),
+        }
+    } else {
+        Link::Wifi {
+            interface: interface("wlan3"),
+            ssid: Ssid::new(ssid.as_bytes()).expect("SSID"),
+        }
     })
 }
 

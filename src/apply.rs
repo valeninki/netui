@@ -8,19 +8,21 @@
 //! the caller what happens to the connection.
 
 use std::{
+    io,
     pin::pin,
     time::{Duration, Instant},
 };
 
-use netui_helper::{DnsOverTlsMode, Link, Profile};
-use tokio::{sync::mpsc, time::sleep};
+use netui_helper::{DnsOverTlsMode, Link, Profile, store};
+use tokio::{fs, sync::mpsc, time::sleep};
 
 use crate::{
-    app::{BackendEvent, KeepQuestion, WantedProfile},
+    app::{App, BackendEvent, ConfigTarget, KeepQuestion, WantedProfile},
     backend::{
         BackendError, WifiNetwork,
         bus::{Bus, Cancel},
         helper::{NotApplied, Trial},
+        networkd::LinkReader,
         profile::{confirm, doubt_about_lookups, doubt_now, require_in_use},
         resolved::{ChangedAdapters, ModeChange, ServerMemory, require_mode},
         unkept::{ModeTrial, UnkeptModes, forget_leftover},
@@ -29,6 +31,26 @@ use crate::{
 
 /// How an action ended, see [`BackendEvent::ActionCompleted`].
 pub type Status = Result<String, String>;
+
+/// Applies the profile that the user has just saved, on a link that uses it at once.
+pub fn start_applying(app: &mut App) {
+    let Some(wanted) = app.profile_to_apply() else {
+        return;
+    };
+    let Some(mut cancel) = app.begin_backend_action() else {
+        return;
+    };
+    let mut applier = Applier {
+        bus: app.bus(),
+        events: app.backend_event_sender(),
+        outcome: format!("Ethernet {}", wanted.target.interface()),
+        wanted,
+    };
+    tokio::spawn(async move {
+        let status = applier.apply_saved(&mut cancel).await;
+        applier.send(BackendEvent::ActionCompleted(status)).await;
+    });
+}
 
 /// The status while the mode is being set. It begins with what is missing, because narrow
 /// footers cut off the rest, and "Connected" alone would hide it.
@@ -53,6 +75,7 @@ pub fn cannot_apply(reason: BackendError) -> NotApplied {
     NotApplied {
         reason,
         undone: Ok(()),
+        has_helper_failed: false,
     }
 }
 
@@ -120,7 +143,8 @@ pub struct Applier {
     pub bus: Bus,
     pub events: mpsc::Sender<BackendEvent>,
     pub wanted: WantedProfile,
-    /// What the action has achieved whatever becomes of the profile. It ends every status.
+    /// What the action has achieved whatever becomes of the profile. It ends every status. On
+    /// Ethernet, that is nothing, and this only says which link it is about.
     pub outcome: String,
 }
 
@@ -136,6 +160,98 @@ impl Applier {
 
     pub async fn progress(&self, text: impl Into<String>) {
         self.send(BackendEvent::ActionProgress(text.into())).await;
+    }
+
+    /// Whether there is a profile for the link, kept or not. netui may not know of it, because it
+    /// was kept before netui was started.
+    pub async fn has_profile(&self) -> Result<bool, BackendError> {
+        // Without a valid name, there cannot be a file.
+        let Ok(link) = self.link() else {
+            return Ok(false);
+        };
+        let directory = self.bus.network_files().netui;
+        // Everyone may look at this. Not at what it leads to, which can be missing.
+        match fs::symlink_metadata(directory.join(store::file_name(&link))).await {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(BackendError::Operation(format!(
+                "cannot look for a kept profile: {error}"
+            ))),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // At once
+    // -----------------------------------------------------------------------
+
+    /// Applies the profile to an Ethernet link, and has the user keep it. One that was kept
+    /// before is only checked.
+    async fn apply_saved(&mut self, cancel: &mut Cancel) -> Status {
+        let name = self.wanted.target.display_name().into_owned();
+        if let Err(error) = cancel.before(self.require_managed()).await {
+            return self.not_applied(cannot_apply(error)).await;
+        }
+        if self.wanted.may_replace {
+            match cancel.before(self.has_profile()).await {
+                Ok(true) => self.wanted.is_changed = true,
+                Ok(false) => return Ok(format!("Nothing to change, {name} has no profile")),
+                Err(error) => return self.not_applied(cannot_apply(error)).await,
+            }
+        }
+
+        if self.wanted.is_changed {
+            return match self.apply(cancel).await {
+                // The helper has made resolved start over.
+                Ok(trial) => {
+                    self.use_networkd(Some(trial), &ServerMemory::Empty, cancel)
+                        .await
+                }
+                Err(failure) => self.not_applied(failure).await,
+            };
+        }
+        let memory = if self.wanted.profile.dns_over_tls == DnsOverTlsMode::Strict {
+            ServerMemory::read(&self.bus, self.wanted.target.interface()).await
+        } else {
+            ServerMemory::Empty
+        };
+        self.use_networkd(None, &memory, cancel).await
+    }
+
+    /// Fails if networkd does not manage the link. Not even the mode is set then, see
+    /// [`BackendError::UnmanagedEthernet`].
+    async fn require_managed(&self) -> Result<(), BackendError> {
+        let interface = self.wanted.target.interface();
+        let networkd = LinkReader::open(&self.bus, interface).await?;
+        match networkd.read().await?.file {
+            Some(_) => Ok(()),
+            None => Err(BackendError::UnmanagedEthernet {
+                interface: interface.into(),
+            }),
+        }
+    }
+
+    async fn not_applied(&self, failure: NotApplied) -> Status {
+        let name = self.wanted.target.display_name();
+        let NotApplied {
+            reason,
+            undone,
+            has_helper_failed,
+        } = failure;
+        if undone.is_err() || has_helper_failed {
+            self.forget_kept_on_ethernet().await;
+        }
+        match (reason, undone) {
+            (BackendError::Canceled, Ok(())) => {
+                Ok(format!("Applying the profile of {name} canceled"))
+            }
+            (reason, Ok(())) => Err(format!("Profile of {name} not applied: {reason}")),
+            (reason, Err(error)) => {
+                let undo_failed = undo_failed(&error);
+                Err(format!(
+                    "Profile of {name} not applied: {reason}. {undo_failed}"
+                ))
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -195,7 +311,11 @@ impl Applier {
             (Ok(_), Answer::TimeOver) => Undone::NobodyAnswered,
             (Err(error), _) => Undone::NotInUse(error),
         };
-        self.undone(trial.revert().await, reason)
+        let reverted = trial.revert().await;
+        if reverted.is_err() {
+            self.forget_kept_on_ethernet().await;
+        }
+        self.undone(reverted, reason)
     }
 
     async fn keep(&self, trial: Trial, mut doubts: Vec<String>) -> Status {
@@ -221,8 +341,11 @@ impl Applier {
                     "Not confirmed that the profile was kept: {error}. {outcome}"
                 ))
             }
-            // The helper undoes it.
-            Err(error) => Err(format!("Profile not kept: {error}. {outcome}")),
+            // The helper undoes it, but nobody says whether that has worked.
+            Err(error) => {
+                self.forget_kept_on_ethernet().await;
+                Err(format!("Profile not kept: {error}. {outcome}"))
+            }
         }
     }
 
@@ -399,7 +522,10 @@ impl Applier {
         let limit: Duration = self.bus.timeouts.keep;
         let (answer, mut answers) = mpsc::channel(1);
         let question = KeepQuestion {
-            ssid: self.wanted.target.display_name().into_owned(),
+            ssid: match &self.wanted.target {
+                ConfigTarget::Ethernet { .. } => None,
+                target @ ConfigTarget::Wifi { .. } => Some(target.display_name().into_owned()),
+            },
             interface: self.wanted.target.interface().into(),
             settings: describe(&self.wanted.profile),
             doubts: doubts.to_vec(),
@@ -425,6 +551,18 @@ impl Applier {
         if doubts.is_empty() {
             let interface = self.wanted.target.interface();
             doubts.extend(doubt_now(&self.bus, interface, &self.wanted.profile).await);
+        }
+    }
+
+    /// To be called if it is not certain that a profile was undone. The next one is then applied in
+    /// any case, also if it is the one that was kept before. The check alone would not notice what
+    /// is left, because it looks only at what that one sets.
+    ///
+    /// Known limit: on Wi-Fi nothing is forgotten, so if the default settings were kept before, the
+    /// next connection with them neither applies nor checks anything.
+    async fn forget_kept_on_ethernet(&self) {
+        if matches!(self.wanted.target, ConfigTarget::Ethernet { .. }) {
+            self.remember(None).await;
         }
     }
 

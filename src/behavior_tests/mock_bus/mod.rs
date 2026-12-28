@@ -57,12 +57,16 @@ impl PrivateBus {
 
     /// Who has answered on `wlan3`, as the kernel reports it. Anyone else has not.
     pub fn set_reachable(&self, hosts: &[&str]) {
+        self.set_reachable_on("wlan3", hosts);
+    }
+
+    pub fn set_reachable_on(&self, interface: &str, hosts: &[&str]) {
         let mut table = String::from(
             "IP address       HW type     Flags       HW address            Mask     Device\n",
         );
         for host in hosts {
             table.push_str(&format!(
-                "{host:<16} 0x1         0x2         02:00:00:00:01:00     *        wlan3\n"
+                "{host:<16} 0x1         0x2         02:00:00:00:01:00     *        {interface}\n"
             ));
         }
         self.write("arp", &table);

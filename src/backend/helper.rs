@@ -61,6 +61,9 @@ pub struct NotApplied {
     pub reason: BackendError,
     /// If this is an error, the profile may still be in use, or be applied later.
     pub undone: Result<(), BackendError>,
+    /// The helper was asked and has failed. It undoes the profile then, but if that fails too, only
+    /// the text of `reason` says so.
+    pub has_helper_failed: bool,
 }
 
 impl Trial {
@@ -78,6 +81,7 @@ impl Trial {
         let trial = Self::open(bus).await.map_err(|reason| NotApplied {
             reason,
             undone: Ok(()),
+            has_helper_failed: false,
         })?;
         // Longer than the helper waits for polkit, networkd and resolved, so that it can still
         // say what went wrong. This is for all attempts together.
@@ -88,12 +92,19 @@ impl Trial {
             // The call goes on without netui, and polkit may still be asking.
             Err(reason) if reason.is_unconfirmed() || matches!(reason, BackendError::Canceled) => {
                 let undone = trial.revert().await;
-                Err(NotApplied { reason, undone })
+                Err(NotApplied {
+                    reason,
+                    undone,
+                    has_helper_failed: false,
+                })
             }
             Err(reason) => {
                 trial.close().await;
-                let undone = Ok(());
-                Err(NotApplied { reason, undone })
+                Err(NotApplied {
+                    undone: Ok(()),
+                    has_helper_failed: !matches!(reason, BackendError::HelperMissing),
+                    reason,
+                })
             }
         }
     }

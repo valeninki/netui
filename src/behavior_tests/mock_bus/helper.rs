@@ -43,6 +43,9 @@ pub struct Script {
     pub apply: Reply,
     pub keep: Reply,
     pub revert: Reply,
+    /// The helper cannot undo anything, also if nobody has asked it to. An `Apply` that fails has
+    /// then put the profile into use nevertheless.
+    pub cannot_undo: bool,
 }
 
 impl Default for Script {
@@ -53,6 +56,7 @@ impl Default for Script {
             apply: Reply::Works,
             keep: Reply::Works,
             revert: Reply::Works,
+            cannot_undo: false,
         }
     }
 }
@@ -74,7 +78,9 @@ struct State {
 
 impl State {
     fn undo(&mut self) {
-        if let Some(trial) = self.trial.take() {
+        if let Some(trial) = self.trial.take()
+            && !self.script.cannot_undo
+        {
             let mut link = dns::lock(&self.link);
             link.set_profile(&trial.ssid, trial.before);
             link.forget_features();
@@ -90,7 +96,8 @@ impl State {
 pub struct RunningHelper(Arc<Mutex<State>>);
 
 impl RunningHelper {
-    /// Each `Apply` with the network it is for and the one that was joined at that time.
+    /// Each `Apply` with the network it is for and the one that was joined at that time. On
+    /// Ethernet, with the link.
     pub fn calls(&self) -> Vec<String> {
         lock(&self.0).calls.clone()
     }
@@ -197,15 +204,21 @@ async fn apply(
     let (interface, ssid, address, gateway, prefix, servers, mode) = arguments;
     let ssid = String::from_utf8(ssid).expect("a name in UTF-8");
     let profile = parse(&address, &gateway, prefix, &servers, mode);
-    assert_eq!(interface, "wlan3");
 
     let (is_joined, handover) = {
         let mut state = lock(state);
-        let joined = dns::lock(&state.link).joined();
-        let network = joined.unwrap_or("nothing");
-        state
-            .calls
-            .push(format!("Apply {ssid}, connected to {network}"));
+        let (joined, name) = {
+            let link = dns::lock(&state.link);
+            (link.joined(), link.interface())
+        };
+        assert_eq!(interface, name);
+        assert_eq!(ssid.is_empty(), name == "eth0");
+        state.calls.push(if ssid.is_empty() {
+            format!("Apply {interface}")
+        } else {
+            let network = joined.unwrap_or("nothing");
+            format!("Apply {ssid}, connected to {network}")
+        });
         if state.script.stopping > 0 {
             state.script.stopping -= 1;
             return Some(Err(stopping()));
@@ -229,7 +242,12 @@ async fn apply(
             return Some(Err(Failure(FAILED, busy.into())));
         }
         match state.script.apply {
-            Reply::Fails(text) => return Some(Err(Failure(FAILED, text.into()))),
+            Reply::Fails(text) => {
+                if state.script.cannot_undo {
+                    dns::lock(&state.link).set_profile(&ssid, Some(profile));
+                }
+                return Some(Err(Failure(FAILED, text.into())));
+            }
             Reply::Stopping => return Some(Err(stopping())),
             Reply::Crashes => return Some(Err(crashed())),
             Reply::Works | Reply::WorksSilently => {}

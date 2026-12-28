@@ -5,10 +5,8 @@
 //!
 //! Who can apply a profile depends on the link, see [`Manager`].
 
-use std::io;
-
-use netui_helper::{DnsOverTlsMode, Profile, store};
-use tokio::{fs, sync::mpsc};
+use netui_helper::{DnsOverTlsMode, Profile};
+use tokio::sync::mpsc;
 
 use crate::{
     app::{App, BackendEvent},
@@ -242,19 +240,8 @@ impl Connection {
     /// Whether the link would use something else than the default settings for the network. The
     /// user has saved those, but netui does not know what was kept before it was started.
     async fn has_other_settings(&self) -> Result<bool, BackendError> {
-        // Without a valid name, there cannot be a file.
-        if let Ok(link) = self.applier.link() {
-            let directory = self.applier.bus.network_files().netui;
-            // Everyone may look at this. Not at what it leads to, which can be missing.
-            match fs::symlink_metadata(directory.join(store::file_name(&link))).await {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(BackendError::Operation(format!(
-                        "cannot look for a kept profile: {error}"
-                    )));
-                }
-            }
+        if self.applier.has_profile().await? {
+            return Ok(true);
         }
 
         let networkd = LinkReader::open(&self.applier.bus, self.interface()).await?;
@@ -459,7 +446,7 @@ impl Connection {
 
     /// `state` says whether netui is connected.
     fn not_applied(&self, state: &str, failure: NotApplied) -> Status {
-        let NotApplied { reason, undone } = failure;
+        let NotApplied { reason, undone, .. } = failure;
         match (reason, undone) {
             (BackendError::Canceled, Ok(())) => Ok(self.canceled()),
             (reason, Ok(())) => Err(format!("Profile not applied: {reason}. {state}")),

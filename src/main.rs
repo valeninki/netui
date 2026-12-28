@@ -20,6 +20,7 @@ use app::{
     ActivePane, App, ConfigField, ConfigTarget, ConfirmAction, InputMode, KeepQuestion,
     SelectedNetworkAction,
 };
+use apply::start_applying;
 use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
     forget_network, networkd, spawn_wifi_listener,
@@ -375,7 +376,9 @@ fn handle_config_edit_event(app: &mut App, key: KeyCode) {
         },
         KeyCode::Enter if app.is_busy() => app.show_wait_message(),
         KeyCode::Enter => {
-            app.submit_config();
+            if app.submit_config() {
+                start_applying(app);
+            }
         }
         KeyCode::Backspace => app.delete_input_character(),
         KeyCode::Char(character) => app.push_input_character(character),
@@ -700,8 +703,10 @@ fn render_keep_question(
     for doubt in &question.doubts {
         lines.extend(wrap(doubt, Style::default().fg(Color::Red)));
     }
-    // In quotes, because a name can start or end with a space.
-    lines.extend(wrap(&format!("Network: \"{}\"", question.ssid), dimmed));
+    if let Some(ssid) = &question.ssid {
+        // In quotes, because a name can start or end with a space.
+        lines.extend(wrap(&format!("Network: \"{ssid}\""), dimmed));
+    }
 
     let modal_area = modal_area(content_area, width, lines.len() as u16 + 2);
     let modal = Paragraph::new(lines).block(dialog_frame(" Keep this profile? ", Color::Yellow));

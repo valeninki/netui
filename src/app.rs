@@ -155,7 +155,8 @@ pub enum InputMode {
 /// The question whether to keep a profile. Holds raw text. Sanitize it before drawing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepQuestion {
-    pub ssid: String,
+    /// `None` on Ethernet.
+    pub ssid: Option<String>,
     pub interface: String,
     /// What the profile sets.
     pub settings: String,
@@ -165,7 +166,7 @@ pub struct KeepQuestion {
     pub until: Instant,
 }
 
-/// What a connection to a Wi-Fi network has to use.
+/// What a link has to use, on Wi-Fi while it is connected to one network.
 #[derive(Debug, Clone)]
 pub struct WantedProfile {
     pub target: ConfigTarget,
@@ -335,7 +336,12 @@ pub struct App {
     /// Takes the passphrase if the running action has asked for it.
     password_answer: Option<mpsc::Sender<Secret>>,
     edit_config: WifiConfig,
+    /// What the editor shows. For Ethernet, only what was kept.
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
+    /// What the user has saved for a link that uses it at once. It becomes a session profile if
+    /// it is kept, and is dropped when the action ends, so that the editor never shows a profile
+    /// that was refused or undone.
+    saved_profile: Option<(ConfigTarget, WifiConfig)>,
     /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
     kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
     /// Takes the answer to the question of [`InputMode::Keep`].
@@ -384,6 +390,7 @@ impl App {
             password_answer: None,
             edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
+            saved_profile: None,
             kept_profiles: HashMap::new(),
             keep_answer: None,
             is_quitting: false,
@@ -500,11 +507,18 @@ impl App {
                 self.keep_answer = Some(answer);
             }
             BackendEvent::ProfileKept { target, profile } => {
+                if profile.is_some()
+                    && let Some((_, config)) =
+                        self.saved_profile.take_if(|(saved, _)| *saved == target)
+                {
+                    self.session_profiles.insert(target.clone(), config);
+                }
                 self.kept_profiles.insert(target, profile);
             }
             BackendEvent::ActionCompleted(result) => {
                 self.close_questions();
                 self.running_action = None;
+                self.saved_profile = None;
                 self.actions_ended.send_modify(|ended| *ended += 1);
 
                 match result {
@@ -953,21 +967,35 @@ impl App {
         let target = ConfigTarget::wifi(network);
         let profile = self.wifi_config(network).profile()?;
         let is_chosen = self.session_profiles.contains_key(&target);
-        let kept = self.kept_profiles.get(&target);
         Ok(WantedProfile {
+            elsewhere: (!is_chosen)
+                .then(|| self.adapter_with_settings(network))
+                .flatten(),
+            ..self.wanted(target, profile, is_chosen)
+        })
+    }
+
+    /// What [`Self::submit_config`] has left to be applied at once, if anything.
+    pub fn profile_to_apply(&self) -> Option<WantedProfile> {
+        let (target, config) = self.saved_profile.as_ref()?;
+        let profile = config.profile().ok()?;
+        Some(self.wanted(target.clone(), profile, true))
+    }
+
+    fn wanted(&self, target: ConfigTarget, profile: Profile, is_chosen: bool) -> WantedProfile {
+        let kept = self.kept_profiles.get(&target);
+        WantedProfile {
             may_replace: is_chosen && kept.is_none() && profile == Profile::default(),
             is_changed: match kept {
                 Some(kept) => kept.as_ref() != Some(&profile),
                 None => profile != Profile::default(),
             },
             kept: kept.cloned().flatten(),
-            elsewhere: (!is_chosen)
-                .then(|| self.adapter_with_settings(network))
-                .flatten(),
+            elsewhere: None,
             is_chosen,
             profile,
             target,
-        })
+        }
     }
 
     /// An adapter other than that of `network` with settings for a network of that name.
@@ -1040,6 +1068,8 @@ impl App {
         }
     }
 
+    /// Whether the profile was accepted. For Ethernet, it still has to be applied, see
+    /// [`Self::profile_to_apply`].
     pub fn submit_config(&mut self) -> bool {
         let InputMode::Edit { target, .. } = &self.input_mode else {
             return false;
@@ -1056,17 +1086,23 @@ impl App {
             return false;
         }
 
-        // Begins with what a narrow footer must not cut off.
-        let message = match target {
-            ConfigTarget::Wifi { .. } => "Profile saved, not in use until you connect again",
-            ConfigTarget::Ethernet { .. } => {
-                "Profile saved, but not used: netui cannot apply Ethernet profiles yet"
-            }
-        };
-        self.session_profiles.insert(target, config);
-        self.notify(message);
         self.input_mode = InputMode::Normal;
-        self.add_log(message.into());
+        match target {
+            ConfigTarget::Wifi { .. } => {
+                // Begins with what a narrow footer must not cut off.
+                let message = "Profile saved, not in use until you connect again";
+                self.session_profiles.insert(target, config);
+                self.notify(message);
+                self.add_log(message.into());
+            }
+            ConfigTarget::Ethernet { .. } => {
+                self.notify(format!(
+                    "Applying the profile of {}...",
+                    target.display_name()
+                ));
+                self.saved_profile = Some((target, config));
+            }
+        }
         true
     }
 

@@ -9,7 +9,7 @@ use netui_helper::{DnsServers, Profile, StaticAddress};
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::{
-    list_networks,
+    ethernet, list_networks,
     mock_bus::{
         PrivateBus,
         dns::{MockDns, RunningDns, Setup},
@@ -20,7 +20,7 @@ use super::{
 use crate::{
     app::{App, BackendEvent, ConfigField, InputMode, KeepQuestion},
     backend::{
-        DnsOverTlsMode, Ipv4Method, WifiBackend, WifiNetwork,
+        DnsOverTlsMode, Ipv4Method, NetworkInterface, WifiBackend, WifiNetwork,
         bus::{Bus, Timeouts},
         detect_wifi_backend,
     },
@@ -91,6 +91,7 @@ pub struct Session {
     pub iwd: RunningIwd,
     helper: Option<RunningHelper>,
     networks: Vec<WifiNetwork>,
+    interfaces: Vec<NetworkInterface>,
     /// Dropped last.
     pub private: PrivateBus,
 }
@@ -126,8 +127,31 @@ impl Session {
             iwd,
             helper,
             networks,
+            interfaces: Vec::new(),
             private,
         }
+    }
+
+    /// With `eth0` in place of `wlan3`, and no Wi-Fi network.
+    pub async fn with_ethernet(setup: Setup, script: impl Into<Option<Script>>) -> Self {
+        let setup = Setup {
+            ethernet: true,
+            ..setup
+        };
+        let mut session = Self::with_networks(setup, script, Vec::new()).await;
+        session.private.write("net/eth0/ifindex", "3\n");
+        // Only one link can have that index.
+        session.private.write("net/wlan3/ifindex", "9\n");
+        session.private.set_reachable_on("eth0", &["192.0.2.1"]);
+        session.interfaces = vec![ethernet("eth0")];
+        session.list_interfaces();
+        session
+    }
+
+    fn list_interfaces(&mut self) {
+        let interfaces = self.interfaces.clone();
+        self.app
+            .apply_backend_event(BackendEvent::InterfacesUpdated(interfaces));
     }
 
     /// With settings saved for `home`.
@@ -154,6 +178,7 @@ impl Session {
     fn restart_on(&mut self, bus: Bus) {
         self.app = App::new(bus);
         list_networks(&mut self.app, self.networks.clone());
+        self.list_interfaces();
     }
 
     pub fn helper(&self) -> &RunningHelper {
@@ -164,7 +189,7 @@ impl Session {
         handle_terminal_event(&mut self.app, Event::Key(KeyEvent::from(code)));
     }
 
-    /// Edits the settings of a network, as a user would.
+    /// Edits the settings of a network, as a user would. For `eth0`, this applies them.
     pub fn save(&mut self, ssid: &str, settings: Settings) {
         while self.app.begin_config_edit().expect("a row").display_name() != ssid {
             self.press(KeyCode::Esc);
