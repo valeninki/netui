@@ -1,4 +1,5 @@
 mod app;
+mod apply;
 mod backend;
 #[cfg(test)]
 mod behavior_tests;

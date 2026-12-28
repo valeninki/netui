@@ -824,6 +824,12 @@ async fn canceling_while_the_mode_is_set_takes_it_back() {
     soon("polkit asks", || session.dns.calls().len() == 1).await;
     session.dns.set_polkit(Polkit::Allows);
     session.press(KeyCode::Esc);
+    let canceling = "Canceling. Close any question for a password. Connected to home";
+    session
+        .apply_until(
+            |event| matches!(event, BackendEvent::ActionProgress(text) if text == canceling),
+        )
+        .await;
     session.until_action_ends().await;
     // The mode was never set, so nobody is asked for another password to undo it.
     assert_eq!(session.dns.calls(), [r#"resolved "yes""#]);

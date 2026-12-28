@@ -252,6 +252,12 @@ impl ConfigTarget {
         }
     }
 
+    pub fn interface(&self) -> &str {
+        match self {
+            Self::Ethernet { interface } | Self::Wifi { interface, .. } => interface,
+        }
+    }
+
     /// Fails if networkd could not match the names literally.
     pub fn link(&self) -> Result<Link, Invalid> {
         Ok(match self {

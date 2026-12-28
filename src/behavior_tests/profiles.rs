@@ -361,6 +361,37 @@ async fn canceling_the_check_undoes_the_profile() {
     assert_eq!(session.profile_of("home"), None);
 }
 
+/// Nothing is on trial then, and it stays the one that was kept.
+#[tokio::test]
+async fn canceling_the_check_of_a_kept_profile_changes_nothing() {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session
+        .dns
+        .change(|setup| setup.address_state = "configuring");
+
+    session.start_connection("home");
+    session
+        .apply_until(|event| {
+            matches!(event, BackendEvent::ActionProgress(text) if text.starts_with("Checking"))
+        })
+        .await;
+    session.press(KeyCode::Esc);
+    session.until_action_ends().await;
+
+    let stopped = "Error: Stopped checking the profile. Connected to home";
+    assert_eq!(session.status(), (stopped, true));
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+
+    session
+        .dns
+        .change(|setup| setup.address_state = "configured");
+    session.disconnect("home").await;
+    session.connect("home").await;
+    assert_eq!(session.helper().calls(), [APPLY, "Keep"]);
+}
+
 // ---------------------------------------------------------------------------
 // Not applied
 // ---------------------------------------------------------------------------
