@@ -7,7 +7,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use super::{
     interface,
     mock_bus::{
-        PrivateBus,
+        PrivateBus, SilentBus,
         networkd::{Link, MockNetworkd, RunningNetworkd, link},
         wait_for_event,
     },
@@ -16,6 +16,7 @@ use crate::{
     app::{BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, Source},
     backend::{
         NetworkInterface, NetworkdManager, OperationalState,
+        bus::{Bus, Timeouts},
         networkd::{NetworkdDbus, spawn_listener},
     },
 };
@@ -157,9 +158,12 @@ impl Drop for Listener {
 
 impl Listener {
     async fn start(bus: &PrivateBus) -> Self {
+        Self::on(bus.bus(Timeouts::default()))
+    }
+
+    fn on(bus: Bus) -> Self {
         let (sender, events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
-        let limit = Duration::from_secs(10);
-        let task = spawn_listener(bus.connect().await, limit, sender);
+        let task = spawn_listener(bus, sender);
         Self { events, task }
     }
 
@@ -254,6 +258,24 @@ async fn b7_an_error_is_followed_by_another_try_soon() {
     // No signal says that it works again.
     networkd.fail_descriptions(None);
     assert_eq!(listener.next().await, "eth0+");
+}
+
+#[tokio::test]
+async fn a_lost_bus_is_reported_and_the_next_one_used() {
+    let silent = SilentBus::start();
+    let first = PrivateBus::start();
+    silent.becomes(&first);
+    let _networkd = MockNetworkd::start(&first, vec![link(2, "eth0", "ether")]).await;
+    let mut listener = Listener::on(silent.bus(Timeouts::default()));
+    assert_eq!(listener.next().await, "eth0+");
+
+    let second = PrivateBus::start();
+    let _networkd = MockNetworkd::start(&second, vec![link(3, "eth1", "ether")]).await;
+    silent.becomes(&second);
+    drop(first);
+    let lost = "backend operation failed: the connection to the system bus was lost";
+    assert_eq!(listener.next().await, lost);
+    assert_eq!(listener.next().await, "eth1+");
 }
 
 #[tokio::test]

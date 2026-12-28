@@ -159,17 +159,14 @@ impl LinkReader {
     }
 }
 
-/// Keeps the list of links up to date until netui quits. Calls on `connection` fail after `limit`.
+/// Keeps the list of links up to date until netui quits. Every attempt opens its own connection to
+/// the bus, so that one that was lost is replaced.
 ///
 /// No call here can start networkd: the bus is only asked who owns its name, and everything else
 /// goes to that owner.
-pub fn spawn_listener(
-    connection: Connection,
-    limit: Duration,
-    sender: mpsc::Sender<BackendEvent>,
-) -> JoinHandle<()> {
+pub fn spawn_listener(bus: Bus, sender: mpsc::Sender<BackendEvent>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Err(error) = follow_networkd(&connection, limit, &sender).await {
+        while let Err(error) = follow_networkd(&bus, &sender).await {
             if !send_failure(&sender, Source::Networkd, error.to_string()).await {
                 return;
             }
@@ -181,10 +178,11 @@ pub fn spawn_listener(
 /// Listens to networkd whenever it is running. Fails if the bus does, and otherwise returns only
 /// if netui quits.
 async fn follow_networkd(
-    connection: &Connection,
-    limit: Duration,
+    bus: &Bus,
     sender: &mpsc::Sender<BackendEvent>,
 ) -> Result<(), BackendError> {
+    let limit = bus.timeouts.call;
+    let connection = &bus.connect(limit).await?;
     let failed = |error| call_error(BUS, error);
     let dbus = DBusProxy::new(connection).await.map_err(failed)?;
     let name = WellKnownName::from_static_str_unchecked(NETWORKD_SERVICE);

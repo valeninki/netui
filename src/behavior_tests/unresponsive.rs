@@ -258,10 +258,9 @@ async fn no_operation_waits_forever_for_a_silent_service() {
 async fn networkd_that_does_not_answer_is_an_error() {
     let private = PrivateBus::start();
     let _networkd = private.serve_silence("org.freedesktop.network1").await;
-    let connection = private.bus(SHORT).connect(SHORT.call).await.unwrap();
     let (sender, mut events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
 
-    let listener = networkd::spawn_listener(connection, SHORT.call, sender);
+    let listener = networkd::spawn_listener(private.bus(SHORT), sender);
 
     let error = |event| match event {
         BackendEvent::Failed {

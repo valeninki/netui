@@ -11,7 +11,6 @@ mod text;
 use std::{
     borrow::Cow,
     error::Error,
-    future::Future,
     io,
     net::IpAddr,
     time::{Duration, Instant},
@@ -19,7 +18,7 @@ use std::{
 
 use app::{
     ActivePane, App, ConfigField, ConfigTarget, ConfirmAction, InputMode, KeepQuestion,
-    SelectedNetworkAction, Source,
+    SelectedNetworkAction,
 };
 use backend::{
     BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
@@ -36,11 +35,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use text::sanitize;
-use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-/// How long to wait before trying again to reach the system bus.
-const START_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 struct KeyHint {
@@ -243,45 +239,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 /// hangs does not hold up the other.
 fn start_backends(app: &App) {
     spawn_wifi_listener(app.bus(), app.backend_event_sender(), app.actions_ended());
-
-    let (bus, sender) = (app.bus(), app.backend_event_sender());
-    tokio::spawn(async move {
-        let connect = || bus.connect(bus.timeouts.call);
-        if let Some(connection) = retry(&sender, Source::Networkd, connect).await {
-            networkd::spawn_listener(connection, bus.timeouts.call, sender);
-        }
-    });
-}
-
-/// Tries until it works, or returns `None` once netui is quitting. A failure is reported
-/// for `source`, and so is the success that follows one.
-async fn retry<T, F>(
-    sender: &mpsc::Sender<app::BackendEvent>,
-    source: Source,
-    attempt: impl Fn() -> F,
-) -> Option<T>
-where
-    F: Future<Output = Result<T, backend::BackendError>>,
-{
-    let mut failed = false;
-    loop {
-        match attempt().await {
-            Ok(value) => {
-                if failed {
-                    let event = app::BackendEvent::Recovered(source);
-                    sender.send(event).await.ok()?;
-                }
-                return Some(value);
-            }
-            Err(error) => {
-                failed = true;
-                let error = error.to_string();
-                let event = app::BackendEvent::Failed { source, error };
-                sender.send(event).await.ok()?;
-            }
-        }
-        tokio::time::sleep(START_RETRY_DELAY).await;
-    }
+    networkd::spawn_listener(app.bus(), app.backend_event_sender());
 }
 
 /// The next event that is already there, without waiting for one.
