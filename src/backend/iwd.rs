@@ -877,3 +877,38 @@ fn may_change_the_list(signal: &Message) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::child_nodes;
+    use crate::strategies::{config, edited, text};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn every_child_is_found(names in prop::collection::vec("[A-Za-z0-9_]{0,8}", 0..=6)) {
+            let children: String =
+                names.iter().map(|name| format!("  <node name=\"{name}\"/>\n")).collect();
+            let xml = format!(
+                "<node>\n<interface name=\"net.connman.iwd.Station\">\n\
+                 <property name=\"State\" type=\"s\"/>\n</interface>\n{children}</node>\n"
+            );
+            prop_assert_eq!(child_nodes(&xml), names);
+        }
+
+        #[test]
+        fn any_xml_can_be_read(
+            xml in prop_oneof![
+                text(40),
+                edited("<node><node name=\"a\"/><node name=\"\u{e9}\"/></node>".into()),
+            ],
+        ) {
+            for child in child_nodes(&xml) {
+                prop_assert!(xml.contains(child) && !child.contains('"'));
+            }
+        }
+    }
+}

@@ -130,8 +130,48 @@ pub(super) fn parse_ssid(text: &Value) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use proptest::prelude::*;
+
     use super::{KeptMode, LinkMode};
+    use crate::strategies::{config, edited, text};
+
+    pub fn link_mode() -> impl Strategy<Value = LinkMode> {
+        prop::sample::select(&["", "no", "opportunistic", "yes"][..])
+            .prop_map(|mode| LinkMode::parse(mode).expect("a mode"))
+    }
+
+    fn kept_mode() -> impl Strategy<Value = KeptMode> {
+        let ssid = prop::collection::vec(any::<u8>(), 0..=32);
+        (any::<i32>(), ssid, link_mode(), link_mode()).prop_map(
+            |(ifindex, ssid, mode, original)| KeptMode {
+                ifindex,
+                ssid,
+                mode,
+                original,
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_kept_mode_is_read_back(kept in kept_mode()) {
+            prop_assert_eq!(KeptMode::parse(&kept.to_text()), Some(kept));
+        }
+
+        /// None of these may end netui. What they say is checked against the link anyway.
+        #[test]
+        fn a_file_with_anything_in_it_can_be_read(
+            text in prop_oneof![
+                text(40),
+                kept_mode().prop_flat_map(|kept| edited(kept.to_text())),
+            ],
+        ) {
+            let _ = KeptMode::parse(&text);
+        }
+    }
 
     #[test]
     fn only_a_complete_file_counts() {

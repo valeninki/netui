@@ -12,6 +12,7 @@ mod mocks;
 use std::{fs, future::Future, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 use futures_util::StreamExt;
+use proptest::{collection::vec, prelude::*};
 use tokio::{sync::oneshot, task::JoinHandle};
 use zbus::{
     Connection, MessageStream,
@@ -22,8 +23,14 @@ use zbus::{
     proxy,
 };
 
-use super::{Error, Limits, NAME, PATH, STOPPING, close, run};
-use crate::{bus_error, test_directories::TestDirectories};
+use super::{
+    Error, Limits, NAME, PATH, STOPPING, close, parse_address, parse_dns_servers, parse_link, run,
+};
+use crate::{
+    DnsServers, Link, bus_error,
+    strategies::{config, text},
+    test_directories::TestDirectories,
+};
 use attacker::{Attacker, Unknown};
 use daemon::{CALL_TIMEOUT, PrivateBus};
 use mocks::{Answer, Failure, Stuck, System};
@@ -1129,6 +1136,68 @@ async fn invalid_arguments_are_refused_before_anyone_is_asked() {
 
     assert!(fixture.system.take_log().is_empty());
     assert!(fixture.files().is_empty());
+}
+
+/// Bytes for an IPv4 address, often as many as it needs.
+fn ip_bytes() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        3 => vec(any::<u8>(), 4),
+        1 => vec(any::<u8>(), 0..=17),
+        1 => Just(Vec::new()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn a_link_is_what_the_arguments_say(
+        interface in prop_oneof!["[a-z0-9.]{0,16}", text(8)],
+        ssid in prop_oneof![
+            r"[ -\x7e]{0,33}".prop_map(String::into_bytes),
+            vec(any::<u8>(), 0..=40),
+        ],
+    ) {
+        let Ok(link) = parse_link(&interface, &ssid) else {
+            return Ok(());
+        };
+        prop_assert_eq!(link.interface().as_str(), &interface);
+        prop_assert!((1..=15).contains(&interface.len()) && ssid.len() <= 32);
+        match link {
+            Link::Ethernet { .. } => prop_assert!(ssid.is_empty()),
+            Link::Wifi { ssid: name, .. } => prop_assert_eq!(name.as_str().as_bytes(), &ssid),
+        }
+    }
+
+    #[test]
+    fn addresses_have_four_bytes(
+        address in ip_bytes(),
+        prefix in 0..=33_u8,
+        gateway in ip_bytes(),
+        servers in vec(ip_bytes(), 0..=10),
+    ) {
+        match parse_address(&address, prefix, &gateway) {
+            Ok(None) => prop_assert!(address.is_empty() && gateway.is_empty() && prefix == 0),
+            Ok(Some(parsed)) => {
+                prop_assert_eq!(&parsed.address().octets()[..], &address);
+                prop_assert_eq!(&parsed.gateway().octets()[..], &gateway);
+                prop_assert_eq!(parsed.prefix(), prefix);
+            }
+            Err(_) => {}
+        }
+        // One that fits, because two random ones hardly ever do.
+        if let [a, b, c, d] = address[..] {
+            let near = [a, b, c, d ^ 1];
+            if let Ok(parsed) = parse_address(&address, 24, &near) {
+                prop_assert_eq!(parsed.unwrap().gateway().octets(), near);
+            }
+        }
+        if let Ok(parsed) = parse_dns_servers(&servers) {
+            let bytes: Vec<_> = parsed.as_slice().iter().map(|ip| ip.octets().to_vec()).collect();
+            prop_assert_eq!(&bytes, &servers);
+            prop_assert!(servers.len() <= DnsServers::MAX);
+        }
+    }
 }
 
 /// The bus lets through far more than any profile needs.

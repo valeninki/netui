@@ -266,7 +266,44 @@ impl Cancel {
 mod tests {
     use std::time::Duration;
 
+    use proptest::{collection::vec, prelude::*};
+
     use super::{NETWORK_FILES, Timeouts, has_answered};
+    use crate::strategies::{config, edited, ip, text};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        /// The flags are a set of bits, of which 2 means that the address is known.
+        #[test]
+        fn a_host_has_answered_exactly_if_its_row_says_so(
+            rows in vec((ip(), 0..0x40_u32, 0..3_u8), 0..=6),
+            asked in 0..6_usize,
+            interface in 0..3_u8,
+        ) {
+            let mut table =
+                String::from("IP address HW type Flags HW address Mask Device\n");
+            for (ip, flags, device) in &rows {
+                table += &format!("{ip} 0x1 0x{flags:x} 02:00:00:00:01:00 * wlan{device}\n");
+            }
+            let host = rows.get(asked).map_or([192, 0, 2, 1].into(), |row| row.0);
+
+            let expected = rows
+                .iter()
+                .any(|(ip, flags, device)| *ip == host && flags & 2 != 0 && *device == interface);
+            prop_assert_eq!(has_answered(&table, &format!("wlan{interface}"), host), expected);
+        }
+
+        #[test]
+        fn any_table_can_be_read(
+            table in prop_oneof![
+                text(60),
+                edited("header\n192.0.2.1 0x1 0x2 02:00:00:00:01:00 * wlan0\n".into()),
+            ],
+        ) {
+            let _ = has_answered(&table, "wlan0", [192, 0, 2, 1].into());
+        }
+    }
 
     #[test]
     fn the_helper_knows_the_same_directories_of_networkd() {

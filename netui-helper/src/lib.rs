@@ -22,7 +22,13 @@ mod profile;
 pub mod service;
 pub mod store;
 #[cfg(test)]
+mod strategies;
+#[cfg(test)]
 mod test_directories;
+
+/// `strategies` is also part of the tests of netui, and has to find the types in both.
+#[cfg(test)]
+extern crate self as netui_helper;
 
 pub use link::{InterfaceName, Link, Ssid};
 pub use profile::{DnsOverTlsMode, DnsServers, Profile, StaticAddress};

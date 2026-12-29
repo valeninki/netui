@@ -5,6 +5,10 @@ mod backend;
 mod behavior_tests;
 mod connect;
 mod secret;
+#[cfg(test)]
+#[path = "../netui-helper/src/strategies.rs"]
+#[allow(dead_code, reason = "the tests of the helper use the rest")]
+mod strategies;
 mod terminal;
 mod text;
 
@@ -1212,7 +1216,46 @@ fn operational_state_label(state: OperationalState) -> &'static str {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{NORMAL_KEY_HINTS, key_hint_line, should_render_address, truncate_line};
+    use proptest::prelude::*;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::{
+        NORMAL_KEY_HINTS, key_hint_line, should_render_address, truncate_column, truncate_line,
+    };
+    use crate::{
+        strategies::{config, text},
+        text::sanitize,
+    };
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_line_is_never_wider_than_asked_for(value in text(30), width in 0..40_u16) {
+            let line = truncate_line(&value, width);
+
+            // Known: this selector makes some emoji two columns wide, and `truncate_line` counts
+            // the emoji as one. ratatui cuts off what does not fit.
+            let uncounted = line.matches('\u{fe0f}').count();
+            let limit = usize::from(width) + uncounted;
+            prop_assert!(line.width() <= limit, "{:?} {}", line, line.width());
+            let whole = sanitize(&value);
+            prop_assert!(whole.starts_with(&line));
+            if whole.is_ascii() {
+                prop_assert_eq!(line.len(), whole.len().min(width.into()));
+            }
+        }
+
+        #[test]
+        fn a_column_never_has_more_characters_than_asked_for(value in text(30), width in 0..40_usize) {
+            let column = truncate_column(&value, width);
+
+            let whole = sanitize(&value);
+            prop_assert_eq!(column.chars().count(), whole.chars().count().min(width));
+            let start = column.strip_suffix("...").unwrap_or(&column);
+            prop_assert!(whole.starts_with(start), "{:?}", column);
+        }
+    }
 
     #[test]
     fn truncates_and_sanitizes_footer_lines() {

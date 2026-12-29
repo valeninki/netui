@@ -4,11 +4,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::Error;
+use proptest::{collection::vec, prelude::*};
+
+use super::{Error, for_each_setting};
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
     file::{Base, Dhcp},
+    networkd::load_match,
     store::OwnFile,
+    strategies::{config, text},
     test_directories::TestDirectories,
 };
 
@@ -363,6 +367,53 @@ fn lines_are_read_as_systemd_does() {
         "[Network]\nno setting\nDHCP=ipv4\n[Link]\nDHCP=no\n",
     ] {
         assert_eq!(base(text).dhcp, Dhcp::Ipv4, "{text:?}");
+    }
+}
+
+/// A line that [`load_match`] can read as well.
+///
+/// Left out are the two differences that are known: `for_each_setting` takes every Unicode space
+/// for one, and a header without its `]`. Only root writes these files.
+fn line() -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => (select_spaces(), text(8), select_spaces())
+            .prop_map(|(before, value, after)| format!("{before}SSID{after}={after}{value}")),
+        1 => Just("SSID=".into()),
+        2 => select_spaces().prop_map(|space| format!("{space}[Match]{space}")),
+        1 => Just("[Network]".into()),
+        2 => text(8),
+    ]
+    .prop_filter("a line that is read in another way", |line| {
+        let is_other_space = |c: char| c.is_whitespace() && !" \t\r".contains(c);
+        let is_continued = line.trim_end().ends_with('\\');
+        let is_open_header = line.trim().starts_with('[') && !line.trim().ends_with(']');
+        !line.contains(is_other_space) && !is_continued && !is_open_header
+    })
+}
+
+fn select_spaces() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(&["", " ", "\t ", "  "][..])
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn the_same_names_are_found_as_by_networkd(lines in vec(line(), 0..=8)) {
+        let text = lines.join("\n");
+        // networkd ignores a file with some characters.
+        let loaded = load_match(&text);
+        prop_assume!(loaded.is_some());
+
+        // The values as they are, for the same reader of quotes and patterns.
+        let mut found = String::from("[Match]\n");
+        for_each_setting(&text, |section, key, value| {
+            if section == "Match" && key == "SSID" {
+                found += &format!("SSID={value}\n");
+            }
+        });
+
+        prop_assert_eq!(load_match(&found), loaded);
     }
 }
 

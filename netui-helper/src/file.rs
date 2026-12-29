@@ -211,11 +211,74 @@ fn parse(text: &str) -> Option<(Link, Profile, Base)> {
 mod tests {
     use std::collections::BTreeSet;
 
+    use proptest::prelude::*;
+
     use super::{Base, Dhcp, NotOurs, read, write};
     use crate::{
         DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
         networkd::{Match, load_match},
+        strategies::{base, config, edited, link, profile, ssid},
     };
+
+    /// A name, and some that are almost the same.
+    fn similar_names() -> impl Strategy<Value = (Ssid, Vec<String>)> {
+        ssid().prop_flat_map(|ssid| {
+            let others = prop::collection::vec(edited(ssid.as_str().into()), 8);
+            (Just(ssid), others)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        /// networkd would apply the profile to the other network as well, or not to this one.
+        #[test]
+        fn a_line_matches_its_own_ssid_and_none_that_is_similar((ssid, others) in similar_names()) {
+            let loaded = loaded_match(&wifi(ssid.as_str()));
+
+            prop_assert_eq!(&loaded.names, &["wlan0"]);
+            prop_assert_eq!(loaded.ssids.len(), 1);
+            let names = others.iter().map(String::as_str).chain([ssid.as_str()]);
+            for name in names {
+                let expected = name == ssid.as_str();
+                prop_assert_eq!(loaded.matches_ssid(name), expected, "{:?}", name);
+                // An SSID with this in it is never in a file.
+                if !name.contains('\0') {
+                    let fits = crate::networkd::glibc_fits(&loaded.ssids[0], name);
+                    prop_assert_eq!(fits, expected, "glibc: {:?}", name);
+                }
+            }
+        }
+
+        #[test]
+        fn whatever_is_written_is_read_back(
+            link in link(),
+            profile in profile(),
+            base in base(),
+        ) {
+            let text = write(&link, &profile, base);
+            prop_assert_eq!(read(&text), Ok((link, profile)));
+        }
+
+        /// The old value would be a lie about what the file says.
+        #[test]
+        fn a_changed_file_is_never_read_as_the_old_one(
+            (link, profile, text, changed) in (link(), profile(), base()).prop_flat_map(
+                |(link, profile, base)| {
+                    let text = write(&link, &profile, base);
+                    (Just(link), Just(profile), Just(text.clone()), edited(text))
+                },
+            ),
+        ) {
+            // These two come from the user's file, and `read` does not tell them.
+            let is_known = |line: &&str| !line.starts_with("Metric=") && !line.starts_with("DHCP=");
+            let known = |text: &str| text.split('\n').filter(is_known).collect::<Vec<_>>().join("\n");
+            if known(&changed) != known(&text) {
+                let old = (link, profile);
+                prop_assert_ne!(read(&changed), Ok(old), "{}", changed);
+            }
+        }
+    }
 
     const DHCP: Base = Base {
         dhcp: Dhcp::Yes,

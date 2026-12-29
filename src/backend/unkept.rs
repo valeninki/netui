@@ -593,7 +593,49 @@ pub fn forget_leftover(bus: &Bus, interface: &str) {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::{
+        backend::kept::tests::link_mode,
+        strategies::{config, edited, interface_name, text},
+    };
+
+    fn change() -> impl Strategy<Value = Change> {
+        let modes = (link_mode(), link_mode(), link_mode());
+        let ssid = prop::collection::vec(any::<u8>(), 0..=32);
+        (interface_name(), any::<i32>(), modes, ssid).prop_map(
+            |(interface, ifindex, (set, before, original), ssid)| Change {
+                interface: interface.as_str().into(),
+                ifindex,
+                set,
+                before,
+                original,
+                ssid,
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_change_is_read_back(change in change()) {
+            let line = change.to_line();
+            prop_assert!(line.ends_with('\n') && line.lines().count() == 1);
+            prop_assert_eq!(Change::parse(&change.interface, &line), Some(change));
+        }
+
+        #[test]
+        fn a_marker_with_anything_in_it_can_be_read(
+            text in prop_oneof![
+                text(40),
+                change().prop_flat_map(|change| edited(change.to_line())),
+            ],
+        ) {
+            let _ = Change::parse("wlan0", &text);
+        }
+    }
 
     /// As in a process that is being started, until it runs its own program.
     #[test]

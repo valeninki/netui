@@ -129,7 +129,96 @@ fn is_noncharacter(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use regex_syntax::hir::{Class, HirKind};
+
     use super::{InterfaceName, Ssid};
+    use crate::{
+        networkd::load_match,
+        strategies::{character, config, text},
+    };
+
+    proptest! {
+        #![proptest_config(config())]
+
+        /// The rule once more, and what networkd makes of the names that are accepted.
+        #[test]
+        fn an_interface_name_is_accepted_exactly_if_the_rule_says_so(
+            name in prop_oneof![
+                "[A-Za-z0-9_.-]{0,17}",
+                "0[xXoObB]?[0-9a-fA-F]{0,14}",
+                "[0-9]{1,16}",
+                "all|default|[.]{1,3}",
+                text(17),
+            ],
+        ) {
+            let (digits, radix) = match name.get(..2).map(str::to_ascii_lowercase).as_deref() {
+                Some("0x") => (&name[2..], 16),
+                Some("0o") => (&name[2..], 8),
+                Some("0b") => (&name[2..], 2),
+                _ => (&name[..], 10),
+            };
+            let is_number = !digits.starts_with('+') && u64::from_str_radix(digits, radix).is_ok();
+            let is_reserved = ["", ".", "..", "all", "default"].contains(&name.as_str());
+            let has_only_allowed = name
+                .chars()
+                .all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '.' | '-'));
+            let expected =
+                has_only_allowed && name.chars().count() <= 15 && !is_reserved && !is_number;
+
+            let accepted = InterfaceName::new(&name);
+
+            prop_assert_eq!(accepted.is_ok(), expected, "{:?}", name);
+            if let Ok(accepted) = accepted {
+                prop_assert_eq!(accepted.as_str(), &name);
+                let loaded = load_match(&format!("[Match]\nName=\nName={name}\n")).unwrap();
+                prop_assert_eq!(loaded.names, [name]);
+            }
+        }
+
+        /// Checked against the tables of Unicode, and against how systemd reads a file.
+        #[test]
+        fn an_ssid_is_accepted_exactly_if_the_rule_says_so(
+            ssid in prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..=34),
+                text(12).prop_map(String::into_bytes),
+                // Without anything that is refused, most of the time.
+                "[a-z \u{e9}\u{754c}]{0,34}".prop_map(String::into_bytes),
+                (character(), 0..=33_usize)
+                    .prop_map(|(c, count)| format!("{c}{}", "x".repeat(count)).into_bytes()),
+            ],
+        ) {
+            let name = str::from_utf8(&ssid).ok();
+            let expected = name.is_some_and(|name| {
+                (1..=32).contains(&ssid.len())
+                    && !has_any(r"\p{Cc}", name)
+                    && !has_any(r"\p{Noncharacter_Code_Point}", name)
+            });
+
+            let accepted = Ssid::new(&ssid);
+
+            prop_assert_eq!(accepted.is_ok(), expected, "{:?}", name);
+            if let Ok(accepted) = accepted {
+                prop_assert_eq!(accepted.as_str().as_bytes(), &ssid);
+                let text = format!("[Match]\nName=wlan0\nOther={}.\n", accepted.as_str());
+                prop_assert!(load_match(&text).is_some());
+            }
+        }
+    }
+
+    /// Whether `text` has a character of the class, according to the tables of `regex-syntax`.
+    fn has_any(class: &str, text: &str) -> bool {
+        let parsed = regex_syntax::parse(class).expect("a class");
+        let HirKind::Class(Class::Unicode(class)) = parsed.kind() else {
+            panic!("not a class of characters: {class}");
+        };
+        let ranges = class.ranges();
+        text.chars().any(|c| {
+            ranges
+                .iter()
+                .any(|range| (range.start()..=range.end()).contains(&c))
+        })
+    }
 
     fn interface_error(name: &str) -> String {
         InterfaceName::new(name).expect_err(name).to_string()

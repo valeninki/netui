@@ -414,7 +414,116 @@ fn json_error(error: serde_json::Error) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::LinkSetup;
+    use std::net::Ipv4Addr;
+
+    use proptest::{collection::vec, prelude::*};
+    use serde_json::{Value, json};
+
+    use super::{LinkSetup, parse_interface};
+    use crate::strategies::{config, edited, ip, text};
+
+    /// What networkd says about the state of an address or a route, and whether it is in use.
+    const STATES: &[(&str, bool)] = &[
+        ("configured", true),
+        ("configured,marked", true),
+        ("requesting,configured", true),
+        ("configuring", false),
+        ("requesting", false),
+        ("configured,removing", false),
+        ("removing", false),
+        ("", false),
+    ];
+
+    /// Any JSON, often with a key that netui looks for.
+    fn any_json() -> impl Strategy<Value = Value> {
+        const KEYS: &[&str] = &[
+            "Addresses",
+            "Routes",
+            "DNS",
+            "DNSSettings",
+            "ConfigState",
+            "ConfigSource",
+            "AddressString",
+            "PrefixLength",
+            "GatewayString",
+            "DestinationPrefixLength",
+            "DNSOverTLS",
+            "NetworkFile",
+            "SSID",
+            "Type",
+            "Kind",
+            "OperationalState",
+            "CarrierState",
+        ];
+        const WORDS: &[&str] = &["configured", "runtime", "192.0.2.1", "::1", "wlan", "yes"];
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            (0..=40_u8).prop_map(Value::from),
+            text(6).prop_map(Value::from),
+            prop::sample::select(WORDS).prop_map(Value::from),
+        ];
+        leaf.prop_recursive(4, 40, 6, |inner| {
+            prop_oneof![
+                vec(inner.clone(), 0..=4).prop_map(Value::from),
+                prop::collection::btree_map(prop::sample::select(KEYS), inner, 0..=6)
+                    .prop_map(|map| map.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn only_what_is_in_use_counts(
+            addresses in vec((ip(), 0..=32_u8, prop::sample::select(STATES)), 0..=5),
+            routes in vec((ip(), 0..=1_u8, prop::sample::select(STATES)), 0..=5),
+            servers in vec((ip(), any::<bool>()), 0..=4),
+        ) {
+            let description = json!({
+                "Addresses": addresses.iter().map(|(ip, prefix, (state, _))| json!({
+                    "AddressString": ip.to_string(), "PrefixLength": prefix, "ConfigState": state,
+                })).collect::<Vec<_>>(),
+                "Routes": routes.iter().map(|(ip, prefix, (state, _))| json!({
+                    "GatewayString": ip.to_string(), "DestinationPrefixLength": prefix,
+                    "ConfigState": state,
+                })).collect::<Vec<_>>(),
+                "DNS": servers.iter().map(|(ip, is_runtime)| json!({
+                    "AddressString": ip.to_string(),
+                    "ConfigSource": if *is_runtime { "runtime" } else { "static" },
+                })).collect::<Vec<_>>(),
+            });
+
+            let setup = LinkSetup::parse(&description.to_string()).unwrap();
+
+            let in_use: Vec<_> = addresses.iter()
+                .filter(|(_, _, (_, is_in_use))| *is_in_use)
+                .map(|(ip, prefix, _)| (*ip, *prefix)).collect();
+            prop_assert_eq!(setup.addresses, in_use);
+            let gateways: Vec<Ipv4Addr> = routes.iter()
+                .filter(|(_, prefix, (_, is_in_use))| *is_in_use && *prefix == 0)
+                .map(|(ip, ..)| *ip).collect();
+            prop_assert_eq!(setup.gateways, gateways);
+            let at_runtime: Vec<std::net::IpAddr> = servers.iter()
+                .filter(|(_, is_runtime)| *is_runtime)
+                .map(|(ip, _)| (*ip).into()).collect();
+            prop_assert_eq!(setup.runtime_dns_servers.unwrap_or_default(), at_runtime);
+        }
+
+        #[test]
+        fn any_description_can_be_read(
+            description in prop_oneof![
+                text(40),
+                any_json().prop_map(|json| json.to_string()),
+                any_json().prop_flat_map(|json| edited(json.to_string())),
+            ],
+        ) {
+            let _ = LinkSetup::parse(&description);
+            let _ = parse_interface("wlan0".into(), &description);
+        }
+    }
 
     /// Shortened from what networkd 262 says about a link with a profile of netui's.
     #[test]

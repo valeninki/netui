@@ -137,8 +137,69 @@ impl DnsServers {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use proptest::prelude::*;
+
     use super::{DnsServers, StaticAddress};
-    use crate::Invalid;
+    use crate::{
+        Invalid,
+        strategies::{config, ip},
+    };
+
+    /// The rule of [`StaticAddress::new`] once more: 64 bits, and no masks.
+    fn is_allowed(address: Ipv4Addr, prefix: u8, gateway: Ipv4Addr) -> bool {
+        const BLOCK: u64 = 1 << 24;
+        if prefix == 0 || prefix > 31 {
+            return false;
+        }
+        let [address, gateway] = [address, gateway].map(|ip| u64::from(ip.to_bits()));
+        let size = 1_u64 << (32 - prefix);
+        let first = address / size * size;
+        let hosts = match size {
+            2 => first..first + 2,
+            _ => first + 1..first + size - 1,
+        };
+        let is_unicast = |ip| (BLOCK..224 * BLOCK).contains(&ip) && ip / BLOCK != 127;
+        address != gateway
+            && [address, gateway]
+                .iter()
+                .all(|ip| hosts.contains(ip) && is_unicast(*ip))
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn an_address_is_accepted_exactly_if_the_rule_says_so(
+            address in ip(),
+            prefix in prop_oneof![8 => 1..=31_u8, 1 => any::<u8>()],
+            other in ip(),
+            near in -3..=3_i64,
+            choice in 0..4_u8,
+        ) {
+            let size = 1_i64 << (32 - u32::from(prefix.min(32)));
+            let first = i64::from(address.to_bits()) / size * size;
+            // Around the address, and around both ends of its subnet.
+            let gateway = match choice {
+                0 => i64::from(other.to_bits()),
+                1 => i64::from(address.to_bits()) + near,
+                2 => first + near,
+                _ => first + size + near,
+            };
+            let gateway = Ipv4Addr::from_bits(gateway.clamp(0, u32::MAX.into()) as u32);
+
+            for (address, gateway) in [(address, gateway), (gateway, address)] {
+                let accepted = StaticAddress::new(address, prefix, gateway);
+
+                let expected = is_allowed(address, prefix, gateway);
+                prop_assert_eq!(accepted.is_ok(), expected, "{}/{} {}", address, prefix, gateway);
+                if let Ok(accepted) = accepted {
+                    prop_assert_eq!(accepted.address(), address);
+                    prop_assert_eq!(accepted.prefix(), prefix);
+                    prop_assert_eq!(accepted.gateway(), gateway);
+                }
+            }
+        }
+    }
 
     fn new(address: &str, prefix: u8, gateway: &str) -> Result<StaticAddress, Invalid> {
         StaticAddress::new(address.parse().unwrap(), prefix, gateway.parse().unwrap())

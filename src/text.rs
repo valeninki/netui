@@ -115,7 +115,66 @@ fn is_unsafe(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unsafe, sanitize};
+    use proptest::prelude::*;
+    use regex_syntax::hir::{Class, HirKind};
+
+    use super::{REPLACEMENT, is_unsafe, sanitize};
+    use crate::strategies::{config, text};
+
+    /// What must not be in the result, from the Unicode tables of `regex-syntax`. The exceptions
+    /// are what emoji and some scripts need: joiners and the first block of variation selectors.
+    fn is_dangerous(character: char) -> bool {
+        const CLASS: &str = concat!(
+            r"[[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}\p{Default_Ignorable_Code_Point}]",
+            r"--[\x{200c}\x{200d}\x{fe00}-\x{fe0f}]]",
+        );
+        thread_local! {
+            static RANGES: Vec<(char, char)> = {
+                let parsed = regex_syntax::parse(CLASS).expect("a class");
+                let HirKind::Class(Class::Unicode(class)) = parsed.kind() else {
+                    panic!("not a class of characters");
+                };
+                class.ranges().iter().map(|range| (range.start(), range.end())).collect()
+            };
+        }
+        RANGES.with(|ranges| {
+            ranges
+                .iter()
+                .any(|(first, last)| (*first..=*last).contains(&character))
+        })
+    }
+
+    /// All of Unicode, between letters that would let a joiner or a selector stay.
+    #[test]
+    fn no_dangerous_character_is_left() {
+        for character in '\0'..=char::MAX {
+            let shown = sanitize(&format!("\u{2764}{character}\u{2764}"));
+            if is_dangerous(character) {
+                assert_eq!(
+                    shown,
+                    "\u{2764}\u{fffd}\u{2764}",
+                    "U+{:04X}",
+                    u32::from(character)
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn every_character_is_kept_or_replaced(value in text(24)) {
+            let shown = sanitize(&value);
+
+            prop_assert_eq!(shown.chars().count(), value.chars().count());
+            for (old, new) in value.chars().zip(shown.chars()) {
+                prop_assert!(new == old || new == REPLACEMENT, "{:?} {:?}", value, shown);
+                prop_assert!(!is_dangerous(new), "{:?}", shown);
+            }
+            prop_assert_eq!(sanitize(&shown), shown);
+        }
+    }
 
     #[test]
     fn escape_sequences_lose_their_introducer_and_stay_visible() {

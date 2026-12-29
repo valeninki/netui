@@ -4,6 +4,8 @@
 //! `net_condition_test_strv` of systemd 262. The cases in [`tests`] are what the parser of an
 //! installed systemd 262.2 did with the same lines.
 
+use std::ffi::CString;
+
 /// The conditions that are left. An empty list is no condition: it matches everything.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Match {
@@ -122,6 +124,13 @@ fn is_interface_name(name: &str) -> bool {
         && !name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// What [`fits`] stands in for. networkd calls it without flags as well.
+pub fn glibc_fits(pattern: &str, name: &str) -> bool {
+    let [pattern, name] = [pattern, name].map(|text| CString::new(text).expect("no zero byte"));
+    // SAFETY: both are strings that end in a zero byte and outlive the call.
+    unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) == 0 }
+}
+
 /// `fnmatch` without flags. Character classes such as `[:alpha:]` are not supported.
 fn fits(pattern: &[u8], name: &[u8]) -> bool {
     match (pattern, name) {
@@ -152,28 +161,51 @@ fn in_set(set: &[u8], byte: u8) -> Option<(bool, &[u8])> {
     let mut is_first = true;
 
     loop {
-        rest = match rest {
-            [b']', rest @ ..] if !is_first => return Some((is_member != is_inverted, rest)),
-            [b'\\', member, rest @ ..] => {
-                is_member |= *member == byte;
-                rest
-            }
-            [from, b'-', to, rest @ ..] if *to != b']' => {
-                is_member |= (*from..=*to).contains(&byte);
-                rest
-            }
-            [member, rest @ ..] => {
-                is_member |= *member == byte;
-                rest
-            }
-            [] => return None,
-        };
+        if let [b']', rest @ ..] = rest
+            && !is_first
+        {
+            return Some((is_member != is_inverted, rest));
+        }
+        let (from, after) = member(rest)?;
+        rest = after;
+        let mut to = from;
+        if let [b'-', end @ ..] = after
+            && !end.starts_with(b"]")
+        {
+            (to, rest) = member(end)?;
+        }
+        is_member |= (from..=to).contains(&byte);
         is_first = false;
     }
 }
 
+/// The next character of a set, which can be escaped, and what follows.
+fn member(set: &[u8]) -> Option<(u8, &[u8])> {
+    match set {
+        [b'\\', escaped, rest @ ..] => Some((*escaped, rest)),
+        [character, rest @ ..] => Some((*character, rest)),
+        [] => None,
+    }
+}
+
 mod tests {
-    use super::{Match, load_match};
+    use proptest::prelude::*;
+
+    use super::{Match, fits, glibc_fits, load_match};
+    use crate::strategies::config;
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_pattern_fits_what_it_fits_in_glibc(
+            pattern in r"([ab*?\\!-]|\[|\]|\[[!^]?[ab-]{1,3}\]){0,4}",
+            name in prop_oneof!["[ab]{0,3}", r"[ab*?\\\[\]!-]{0,4}"],
+        ) {
+            let expected = glibc_fits(&pattern, &name);
+            prop_assert_eq!(fits(pattern.as_bytes(), name.as_bytes()), expected);
+        }
+    }
 
     fn ssids(value: &str) -> Vec<String> {
         load_match(&format!("[Match]\nSSID=\nSSID={value}\n"))

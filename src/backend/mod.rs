@@ -752,10 +752,66 @@ fn generic_error(error: impl Display) -> BackendError {
 
 #[cfg(test)]
 mod tests {
+    use netui_helper::file;
+    use proptest::prelude::*;
+
     use super::{
-        BackendError, NetworkRows, WifiNetwork, WifiSecurity, add_network, dbus_service_error,
+        BackendError, Ipv4Method, NetworkRows, WifiConfig, WifiNetwork, WifiSecurity, add_network,
+        dbus_service_error,
     };
-    use crate::behavior_tests::{connected, known, open, secured};
+    use crate::{
+        behavior_tests::{connected, known, open, secured},
+        strategies::{base, config, dns_over_tls, ip, link, text},
+    };
+
+    /// An address, or something like one.
+    fn typed_ip() -> impl Strategy<Value = String> {
+        prop_oneof![
+            6 => ip().prop_map(|ip| ip.to_string()),
+            1 => "[0-9. /]{0,16}",
+            1 => text(8),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        /// The helper reads a file with the same rules.
+        #[test]
+        fn the_helper_understands_what_the_editor_accepts(
+            is_static in any::<bool>(),
+            address in typed_ip(),
+            prefix in prop_oneof![4 => (0..=33_u8).prop_map(|p| p.to_string()), 1 => text(4)],
+            is_near in any::<bool>(),
+            gateway in typed_ip(),
+            servers in prop::collection::vec(typed_ip(), 0..=9),
+            separator in "[, ;]{1,2}",
+            dns_over_tls in dns_over_tls(),
+            link in link(),
+            base in base(),
+        ) {
+            // Two random addresses are hardly ever in one subnet.
+            let gateway = match address.parse::<std::net::Ipv4Addr>() {
+                Ok(address) if is_near => {
+                    std::net::Ipv4Addr::from_bits(address.to_bits() ^ 1).to_string()
+                }
+                _ => gateway,
+            };
+            let typed = WifiConfig {
+                ipv4_method: if is_static { Ipv4Method::Static } else { Ipv4Method::Dhcp },
+                ip_address: format!("{address}/{prefix}"),
+                gateway,
+                dns_servers: servers.join(&separator),
+                dns_over_tls,
+            };
+
+            if let Ok(profile) = typed.profile() {
+                prop_assert_eq!(profile.address.is_some(), is_static);
+                let written = file::write(&link, &profile, base);
+                prop_assert_eq!(file::read(&written), Ok((link, profile)));
+            }
+        }
+    }
 
     fn rows(found: impl IntoIterator<Item = WifiNetwork>) -> Vec<WifiNetwork> {
         let mut rows = NetworkRows::new();

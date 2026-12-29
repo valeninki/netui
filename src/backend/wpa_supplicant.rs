@@ -488,8 +488,51 @@ mod tests {
 
     use zbus::{OwnedVariant, Variant};
 
+    use proptest::prelude::*;
+
     use super::{configured_ssid, key_management_security, wpa_security};
-    use crate::backend::WifiSecurity;
+    use crate::{
+        backend::WifiSecurity,
+        strategies::{config, text},
+    };
+
+    /// `wpa_config_write_string` of wpa_supplicant.
+    fn written(ssid: &[u8]) -> String {
+        if ssid.iter().all(|byte| (32..127).contains(byte)) {
+            format!("\"{}\"", String::from_utf8_lossy(ssid))
+        } else {
+            ssid.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_saved_name_is_read_back(
+            ssid in prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..=32),
+                r"[ -\x7e]{0,32}".prop_map(String::into_bytes),
+            ],
+        ) {
+            prop_assert_eq!(configured_ssid(&written(&ssid)), Some(ssid));
+        }
+
+        #[test]
+        fn a_value_that_is_no_name_has_no_bytes(
+            value in prop_oneof![text(12), "[0-9a-fA-F]{0,6}"],
+        ) {
+            if let Some(ssid) = configured_ssid(&value) {
+                let quoted = [&b"\""[..], &ssid, b"\""].concat() == value.as_bytes();
+                let hex = written_in_hex(&ssid) == value.to_lowercase();
+                prop_assert!(quoted || hex, "{:?}", value);
+            }
+        }
+    }
+
+    fn written_in_hex(ssid: &[u8]) -> String {
+        ssid.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 
     #[test]
     fn reads_saved_names_the_way_wpa_supplicant_writes_them() {

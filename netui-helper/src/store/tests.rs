@@ -8,11 +8,14 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use proptest::prelude::*;
+
 use super::{Error, Names, OwnFile, Store, Unread, file_name, link_of_file};
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
     dir::stop,
     file::{self, Base, Dhcp},
+    strategies::{config, link, text},
 };
 
 const HOME: &str = "00-netui-wifi-486f6d65-wlan0.network";
@@ -668,6 +671,35 @@ fn every_name_leads_back_to_its_link() {
             assert_eq!(Names::link_of(&name), Some(link.clone()), "{name}");
             let is_file = name == file_name(&link);
             assert_eq!(link_of_file(&name), is_file.then(|| link.clone()), "{name}");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn the_names_of_any_link_lead_back_to_it(link in link()) {
+        let names = Names::new(&link);
+        for name in [names.file, names.directory, names.swap] {
+            prop_assert!(!name.contains(['/', '\0']) && name.len() <= 255, "{}", name);
+            let found = Names::link_of(&name);
+            prop_assert_eq!(found.as_ref(), Some(&link), "{}", name);
+        }
+    }
+
+    /// Whatever else is in the directory.
+    #[test]
+    fn a_name_that_leads_to_a_link_is_one_that_it_has(
+        name in prop_oneof![
+            "00-netui-wifi-([46][0-9a-fA-F]){1,3}-[a-z]{1,4}[.]network",
+            "00-netui-(wifi|ether|)-[0-9a-fA-F-]{0,8}-?[a-z0-9.-]{0,6}[.]network([.]d([.]swap)?)?",
+            text(20).prop_map(|text| format!("00-netui-{text}.network")),
+        ],
+    ) {
+        if let Some(link) = Names::link_of(&name) {
+            let names = Names::new(&link);
+            prop_assert!([names.file, names.directory, names.swap].contains(&name), "{}", name);
         }
     }
 }
