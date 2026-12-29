@@ -35,6 +35,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use text::sanitize;
 use tokio::time::MissedTickBehavior;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -211,9 +212,21 @@ const LOG_KEY_HINTS: &[KeyHint] = &[
 /// How far PageUp and PageDown scroll the log.
 const LOG_PAGE_ROWS: isize = 10;
 
+fn main() -> Result<(), Box<dyn Error>> {
+    // A crash must not write a passphrase to disk. A size limit of 0 (`RLIMIT_CORE`) is not
+    // enough: the kernel ignores it if core dumps go to a program, such as systemd-coredump.
+    let core_dumps_off = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    run(core_dumps_off)
+}
+
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn run(core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(Bus::default());
+    if let Err(error) = core_dumps_off {
+        app.add_log(format!(
+            "Error: core dumps not turned off, so a crash can write a passphrase to disk: {error}"
+        ));
+    }
     let (bus, unkept) = (app.bus(), app.unkept_modes());
     let undo = move || unkept.undo_at_once(&bus);
     terminal::handle_panics_and_signals(undo.clone())?;

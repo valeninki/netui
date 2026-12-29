@@ -11,6 +11,7 @@ use std::{
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGKILL, SIGTERM},
     low_level::raise,
@@ -595,7 +596,8 @@ fn netui_in_a_process_of_its_own() {
     let directory = std::env::var(DIRECTORY).expect("the directory of the test");
     let bus = Bus::at(&address, directory.into(), PATIENT);
 
-    // As in `main`.
+    // As in `main`. Undoing a mode has to work in a process that is not dumpable.
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).expect("no core dumps");
     let mut app = App::new(bus.clone());
     let unkept = app.unkept_modes();
     terminal::handle_panics_and_signals(move || unkept.undo_at_once(&bus)).expect("handlers");

@@ -28,6 +28,7 @@ The application does not require or invoke NetworkManager.
 - Live IPv6 display toggle with only non-link-local IPv6 addresses shown when enabled.
 - Clean `[LOOP]` classification and neutral loopback state for loopback interfaces.
 - DNS-over-TLS policy control through systemd-resolved.
+- No core dumps, so that a crash cannot write a passphrase to disk.
 - Clamped single-line status footer with responsive, styled keybind badges.
 - Backend errors are contained in the TUI state rather than leaking D-Bus failures into the terminal.
 
