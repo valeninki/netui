@@ -73,6 +73,25 @@ impl KeptMode {
         Ok(is_there.then_some(kept))
     }
 
+    /// The interfaces that have a mode of `ssid`, according to what is written down. See
+    /// [`Self::find`] for whether that still holds.
+    pub fn interfaces(bus: &Bus, ssid: &[u8]) -> Vec<String> {
+        // Usually, there is no such directory.
+        let directory = bus.markers().and_then(fs::read_dir);
+        let entries = directory.into_iter().flatten();
+        entries
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let interface = name.to_str()?.strip_prefix(PREFIX)?;
+                let kept = Self::parse(&fs::read_to_string(entry.path()).ok()?)?;
+                // The mode of an interface that is gone is gone as well.
+                let is_there = bus.links().join(interface).exists();
+                (kept.ssid == ssid && is_there).then(|| interface.into())
+            })
+            .collect()
+    }
+
     /// Replaces what was written down for `interface`.
     pub fn write(&self, bus: &Bus, interface: &str) -> io::Result<()> {
         let directory = bus.markers()?;

@@ -22,10 +22,10 @@ use app::{
 };
 use apply::start_applying;
 use backend::{
-    BackendError, DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus,
-    forget_network, networkd, spawn_wifi_listener,
+    DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus, networkd,
+    spawn_wifi_listener,
 };
-use connect::{start_connection, start_disconnection, undo_leftovers};
+use connect::{start_connection, start_disconnection, start_forgetting, undo_leftovers};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -426,27 +426,6 @@ fn submit_connection(app: &mut App) {
     };
 
     start_connection(app, network, Some(password));
-}
-
-fn start_forgetting(app: &mut App, network: WifiNetwork) {
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
-    let (bus, sender) = (app.bus(), app.backend_event_sender());
-
-    tokio::spawn(async move {
-        let result = match forget_network(&bus, &network, &mut cancel).await {
-            Ok(()) => Ok(format!("Network {} forgotten", network.ssid)),
-            Err(BackendError::Canceled) => Ok(format!(
-                "Stopped waiting, {} may still be forgotten",
-                network.ssid
-            )),
-            Err(error) => Err(error.to_string()),
-        };
-        let _ = sender
-            .send(app::BackendEvent::ActionCompleted(result))
-            .await;
-    });
 }
 
 fn render(frame: &mut Frame, app: &mut App) {

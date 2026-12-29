@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{Error, Names, OwnFile, Store, file_name};
+use super::{Error, Names, OwnFile, Store, file_name, link_of_file};
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
     dir::stop,
@@ -233,6 +233,7 @@ fn a_kept_profile_has_the_files_of_the_design() {
     assert_eq!(directories.tree(), expected);
     // By which netui recognizes it.
     assert_eq!(file_name(&home()), HOME);
+    assert_eq!(link_of_file(HOME), Some(home()));
 }
 
 /// networkd does not run as root and has to read everything. The umask belongs to the whole
@@ -664,6 +665,8 @@ fn every_name_leads_back_to_its_link() {
         for name in [names.file, names.directory, names.swap] {
             assert!(!name.contains('/') && name.len() < 255, "{name}");
             assert_eq!(Names::link_of(&name), Some(link.clone()), "{name}");
+            let is_file = name == file_name(&link);
+            assert_eq!(link_of_file(&name), is_file.then(|| link.clone()), "{name}");
         }
     }
 }
@@ -686,6 +689,7 @@ fn other_spellings_of_a_name_belong_to_no_link() {
         "00-NETUI-wifi-486f6d65-wlan0.network",
     ] {
         assert_eq!(Names::link_of(name), None, "{name}");
+        assert_eq!(link_of_file(name), None, "{name}");
         assert_eq!(store.base_of(name).unwrap(), None, "{name}");
     }
 }

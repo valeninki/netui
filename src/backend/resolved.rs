@@ -137,29 +137,62 @@ impl From<DnsOverTlsMode> for LinkMode {
     }
 }
 
-/// The adapters whose mode netui has changed through resolved and not reset since, each with the
-/// mode from before the first change.
+/// What netui has done to the mode of an adapter.
+#[derive(Debug, Clone)]
+pub(super) struct Changed {
+    pub interface: String,
+    /// If the interface is removed and comes back, it has another one, and no mode.
+    pub ifindex: i32,
+    /// The mode from before the first change.
+    pub original: LinkMode,
+    /// The name of the network that `mode` is for, as it was broadcast.
+    pub ssid: Vec<u8>,
+    pub mode: LinkMode,
+}
+
+/// The adapters whose mode netui has changed through resolved and not reset since.
 #[derive(Debug, Clone, Default)]
-pub struct ChangedAdapters(Arc<Mutex<HashMap<OwnedObjectPath, LinkMode>>>);
+pub struct ChangedAdapters(Arc<Mutex<HashMap<OwnedObjectPath, Changed>>>);
 
 impl ChangedAdapters {
     pub fn contains(&self, adapter: &OwnedObjectPath) -> bool {
         self.adapters().contains_key(adapter)
     }
 
-    pub(super) fn mode_before(&self, adapter: &OwnedObjectPath) -> Option<LinkMode> {
-        self.adapters().get(adapter).copied()
+    /// The interfaces that have got a mode for `ssid`. See [`Self::owner`] for whether that still
+    /// holds.
+    pub fn interfaces(&self, ssid: &[u8]) -> Vec<String> {
+        let adapters = self.adapters();
+        let changed = adapters.values().filter(|changed| changed.ssid == ssid);
+        changed.map(|changed| changed.interface.clone()).collect()
     }
 
-    pub(super) fn insert(&self, adapter: &OwnedObjectPath, before: LinkMode) {
-        self.adapters().insert(adapter.clone(), before);
+    /// The name of the network that `link` has got its mode for, if it still has that one.
+    pub async fn owner(&self, link: &DnsLink) -> Result<Option<Vec<u8>>, BackendError> {
+        let changed = self.adapters().values().find_map(|changed| {
+            let is_set = changed.ifindex == link.ifindex() && changed.mode != LinkMode::UNSET;
+            is_set.then(|| changed.clone())
+        });
+        let Some(changed) = changed else {
+            return Ok(None);
+        };
+        let is_there = link.is_set_to(changed.mode).await?;
+        Ok(is_there.then_some(changed.ssid))
     }
 
-    pub(super) fn remove(&self, adapter: &OwnedObjectPath) {
-        self.adapters().remove(adapter);
+    pub(super) fn get(&self, adapter: &OwnedObjectPath) -> Option<Changed> {
+        self.adapters().get(adapter).cloned()
     }
 
-    fn adapters(&self) -> MutexGuard<'_, HashMap<OwnedObjectPath, LinkMode>> {
+    /// Replaces what is known about `adapter`. `None` if netui has not changed it, or has reset it.
+    pub(super) fn set(&self, adapter: &OwnedObjectPath, changed: Option<Changed>) {
+        match changed {
+            Some(changed) => self.adapters().insert(adapter.clone(), changed),
+            None => self.adapters().remove(adapter),
+        };
+    }
+
+    fn adapters(&self) -> MutexGuard<'_, HashMap<OwnedObjectPath, Changed>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -189,8 +222,8 @@ impl ModeChange {
     ) -> Result<Self, BackendError> {
         let (adapter, interface) = (&network.objects.adapter, &network.objects.interface);
         let link = DnsLink::open(bus, interface).await?;
-        let original = match changed.mode_before(adapter) {
-            Some(original) => original,
+        let original = match changed.get(adapter) {
+            Some(changed) => changed.original,
             // An earlier netui can have changed it.
             None => match KeptMode::find(bus, interface).await? {
                 Some(kept) => kept.original,
@@ -232,17 +265,25 @@ impl ModeChange {
         } = self;
         // Before the call, because this task can be ended while polkit is still asking, and the
         // answer then can still count.
-        let is_first_change = !changed.contains(&adapter);
-        if is_first_change {
-            changed.insert(&adapter, original);
+        let before = changed.get(&adapter);
+        // Until a reset has worked, the mode is still that of the network it was set for.
+        if before.is_none() || mode != DnsOverTlsMode::Default {
+            let change = Changed {
+                interface: interface.clone(),
+                ifindex: link.ifindex(),
+                original,
+                ssid: ssid.clone(),
+                mode: mode.into(),
+            };
+            changed.set(&adapter, Some(change));
         }
         let is_managed = match link.set(mode.into()).await {
             Ok(()) => false,
             // networkd has taken over the link since, and resolved has dropped what it was told.
             Err(BackendError::ManagedByNetworkd) if mode == DnsOverTlsMode::Default => true,
             Err(error) => {
-                if is_first_change && !error.is_unconfirmed() {
-                    changed.remove(&adapter);
+                if !error.is_unconfirmed() {
+                    changed.set(&adapter, before);
                 }
                 return Err(error);
             }
@@ -258,7 +299,7 @@ impl ModeChange {
                     error => BackendError::UnknownDnsOverTls(error.to_string()),
                 })?;
             }
-            changed.remove(&adapter);
+            changed.set(&adapter, None);
             KeptMode::forget(&bus, &interface);
             return Ok(());
         }

@@ -169,6 +169,8 @@ struct State {
     failing: HashMap<&'static str, &'static str>,
     /// How long iwd takes to answer a call, after it has done what the call asks.
     delays: HashMap<&'static str, Duration>,
+    /// How long iwd lists a known network after answering `Forget`.
+    removal_delay: Duration,
     radio: Radio,
     /// `EnableNetworkConfiguration=` in `main.conf`. `None` if iwd does not report it.
     configures_network: Option<bool>,
@@ -505,6 +507,11 @@ impl RunningIwd {
         self.mock.lock().delays.insert(name, delay);
     }
 
+    /// From now on, list a known network for `delay` after answering `Forget`.
+    pub fn delay_removal(&self, delay: Duration) {
+        self.mock.lock().removal_delay = delay;
+    }
+
     /// Wait until iwd has received a call.
     pub async fn received(&self, call: &str) {
         let waiting = async {
@@ -766,6 +773,11 @@ impl MockIwd {
                 self.lock().calls.push(format!("Forget {path}"));
                 self.answer(&name, connection.reply(header, &())).await?;
                 // iwd answers first; its file watch then removes the object.
+                let delay = self.lock().removal_delay;
+                // Even a sleep of no time would let the caller go on first.
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 sent(self.remove_known(connection, &path).await)
             }
             (AGENT_MANAGER, "RegisterAgent" | "UnregisterAgent") => {

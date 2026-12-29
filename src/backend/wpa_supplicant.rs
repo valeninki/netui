@@ -168,6 +168,21 @@ impl WpaSupplicantBackend {
         }
         Ok(profiles)
     }
+
+    /// Whether the adapter of `network` still has a saved profile for a network of that name. Fails
+    /// if one of them cannot be read.
+    pub async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
+        let adapter = network.objects.adapter.clone();
+        let interface = self.interface_proxy(adapter).await?;
+        for path in interface.networks().await.map_err(dbus_error)? {
+            let saved = self.network_proxy(path).await?;
+            let properties = saved.properties().await.map_err(dbus_error)?;
+            if saved_ssid(&properties).as_ref() == Some(&network.ssid_bytes) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -367,11 +382,9 @@ struct Profile {
 
 impl Profile {
     fn from_properties(properties: &HashMap<String, OwnedVariant>) -> Option<Self> {
-        let text = |name: &str| String::try_from(properties.get(name)?.clone()).ok();
-
         Some(Self {
-            ssid: configured_ssid(&text("ssid")?)?,
-            security: text("key_mgmt")?
+            ssid: saved_ssid(properties)?,
+            security: text(properties, "key_mgmt")?
                 .split_whitespace()
                 .map(key_management_security)
                 .collect(),
@@ -381,6 +394,14 @@ impl Profile {
     fn belongs_to(&self, ssid: &[u8], security: WifiSecurity) -> bool {
         self.ssid == ssid && self.security.contains(&security)
     }
+}
+
+fn text(properties: &HashMap<String, OwnedVariant>, name: &str) -> Option<String> {
+    String::try_from(properties.get(name)?.clone()).ok()
+}
+
+fn saved_ssid(properties: &HashMap<String, OwnedVariant>) -> Option<Vec<u8>> {
+    configured_ssid(&text(properties, "ssid")?)
 }
 
 /// wpa_supplicant writes an SSID of printable ASCII in quotes, without escaping anything,

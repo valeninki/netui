@@ -4,7 +4,10 @@
 //! Follows `netui_helper::service`, which has tests of its own. `profiles.rs` checks that netui
 //! and the real one understand each other. The profiles have their effect in [`super::dns`].
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use netui_helper::{
@@ -43,6 +46,13 @@ pub struct Script {
     pub apply: Reply,
     pub keep: Reply,
     pub revert: Reply,
+    pub remove: Reply,
+    /// `remove` comes true only after the profile is out of use.
+    pub removes_first: bool,
+    /// How long `Remove` waits before it does anything.
+    pub remove_delay: Duration,
+    /// `Remove` works on every other interface.
+    pub remove_only_on: Option<&'static str>,
     /// The helper cannot undo anything, also if nobody has asked it to. An `Apply` that fails has
     /// then put the profile into use nevertheless.
     pub cannot_undo: bool,
@@ -56,6 +66,10 @@ impl Default for Script {
             apply: Reply::Works,
             keep: Reply::Works,
             revert: Reply::Works,
+            remove: Reply::Works,
+            removes_first: false,
+            remove_delay: Duration::ZERO,
+            remove_only_on: None,
             cannot_undo: false,
         }
     }
@@ -87,6 +101,30 @@ impl State {
         }
     }
 
+    /// Whether polkit and the trial that is running allow a change. If not, the error is the
+    /// answer, or `None` while polkit asks.
+    fn allows(&mut self, call: &Message, caller: &OwnedUniqueName) -> Result<(), Option<Failure>> {
+        match ask_polkit(self.script.polkit, call) {
+            Some(Ok(())) => {}
+            Some(Err(Failure(name, _))) => {
+                let text = match self.script.polkit {
+                    Polkit::Denies => "Not authorized: polkit does not allow it",
+                    _ => "Not authorized: polkit has to ask for a password, but cannot",
+                };
+                return Err(Some(Failure(name, text.into())));
+            }
+            None => {
+                self.waiting = Some(caller.clone());
+                return Err(None);
+            }
+        }
+        if self.trial.is_some() {
+            let busy = "Another change has not been kept or undone yet";
+            return Err(Some(Failure(FAILED, busy.into())));
+        }
+        Ok(())
+    }
+
     fn is_trial_of(&self, caller: &OwnedUniqueName) -> bool {
         let trial = self.trial.as_ref();
         trial.is_some_and(|trial| trial.caller == *caller)
@@ -97,7 +135,7 @@ pub struct RunningHelper(Arc<Mutex<State>>);
 
 impl RunningHelper {
     /// Each `Apply` with the network it is for and the one that was joined at that time. On
-    /// Ethernet, with the link.
+    /// Ethernet, with the link. Each `Remove` with both.
     pub fn calls(&self) -> Vec<String> {
         lock(&self.0).calls.clone()
     }
@@ -167,6 +205,17 @@ async fn dispatch(
                 error.to_string(),
             ))),
         },
+        "Remove" if is_ours => match call.body().deserialize() {
+            Ok(arguments) => {
+                let delay = lock(&state).script.remove_delay;
+                tokio::time::sleep(delay).await;
+                remove(&connection, &call, caller, arguments, &state)
+            }
+            Err(error) => Some(Err(Failure(
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                error.to_string(),
+            ))),
+        },
         "Keep" if is_ours => end_trial(&caller, true, &state),
         "Revert" if is_ours => end_trial(&caller, false, &state),
         _ => Some(Err(Failure(
@@ -215,23 +264,8 @@ async fn apply(
             state.script.stopping -= 1;
             return Some(Err(stopping()));
         }
-        match ask_polkit(state.script.polkit, call) {
-            Some(Ok(())) => {}
-            Some(Err(Failure(name, _))) => {
-                let text = match state.script.polkit {
-                    Polkit::Denies => "Not authorized: polkit does not allow it",
-                    _ => "Not authorized: polkit has to ask for a password, but cannot",
-                };
-                return Some(Err(Failure(name, text.into())));
-            }
-            None => {
-                state.waiting = Some(caller);
-                return None;
-            }
-        }
-        if state.trial.is_some() {
-            let busy = "Another change has not been kept or undone yet";
-            return Some(Err(Failure(FAILED, busy.into())));
+        if let Err(answer) = state.allows(call, &caller) {
+            return answer.map(Err);
         }
         match state.script.apply {
             Reply::Fails(text) => {
@@ -269,6 +303,50 @@ async fn apply(
     (lock(state).script.apply == Reply::Works).then_some(Ok(()))
 }
 
+/// `None` if there is no answer.
+fn remove(
+    connection: &Connection,
+    call: &Message,
+    caller: OwnedUniqueName,
+    (interface, ssid): (String, Vec<u8>),
+    state: &Arc<Mutex<State>>,
+) -> Option<Result<(), Failure>> {
+    let name = String::from_utf8(ssid.clone()).expect("a name in UTF-8");
+    let mut locked = lock(state);
+    let state_now = &mut *locked;
+    state_now
+        .calls
+        .push(format!("Remove {interface} {name}").trim().into());
+    if state_now.script.stopping > 0 {
+        state_now.script.stopping -= 1;
+        return Some(Err(stopping()));
+    }
+    if let Err(answer) = state_now.allows(call, &caller) {
+        // The question ends if the caller leaves. `Revert` does not end it.
+        tokio::spawn(undo_without_caller(
+            connection.clone(),
+            caller,
+            state.clone(),
+        ));
+        return answer.map(Err);
+    }
+    let script = &state_now.script;
+    let reply = match script.remove_only_on {
+        Some(only) if only != interface => Reply::Works,
+        _ => script.remove,
+    };
+    if matches!(reply, Reply::Works | Reply::WorksSilently) || script.removes_first {
+        dns::lock(&state_now.link).remove_profile(&interface, &name);
+    }
+    match reply {
+        Reply::Works => Some(Ok(())),
+        Reply::WorksSilently => None,
+        Reply::Fails(text) => Some(Err(Failure(FAILED, text.into()))),
+        Reply::Stopping => Some(Err(stopping())),
+        Reply::Crashes => Some(Err(crashed())),
+    }
+}
+
 async fn undo_without_caller(
     connection: Connection,
     caller: OwnedUniqueName,
@@ -287,6 +365,7 @@ async fn undo_without_caller(
         left.next().await;
     }
     let mut state = lock(&state);
+    state.waiting.take_if(|waiting| *waiting == caller);
     if state.is_trial_of(&caller) {
         state.undo();
     }

@@ -287,6 +287,16 @@ impl State {
         before.map(|(profile, _)| profile)
     }
 
+    /// Takes the profile of a network out of use, also on an interface that this is not about.
+    pub(super) fn remove_profile(&mut self, interface: &str, ssid: &str) {
+        if interface == self.interface() {
+            self.set_profile(ssid, None);
+            self.forget_features();
+        } else {
+            let _ = std::fs::remove_file(self.files.join(file_on(interface, ssid)));
+        }
+    }
+
     pub(super) fn handover(&self) -> Option<Duration> {
         self.setup.handover
     }
@@ -427,14 +437,17 @@ impl RunningDns {
 
 /// The name of the file for a network on `wlan3`, or for `eth0`.
 fn profile_file(ssid: &str) -> String {
-    let interface = |name| InterfaceName::new(name).expect("interface name");
+    file_on(if ssid.is_empty() { "eth0" } else { "wlan3" }, ssid)
+}
+
+/// The name of the file for a network on `interface`. The name of Ethernet is empty.
+pub fn file_on(interface: &str, ssid: &str) -> String {
+    let interface = InterfaceName::new(interface).expect("interface name");
     store::file_name(&if ssid.is_empty() {
-        Link::Ethernet {
-            interface: interface("eth0"),
-        }
+        Link::Ethernet { interface }
     } else {
         Link::Wifi {
-            interface: interface("wlan3"),
+            interface,
             ssid: Ssid::new(ssid.as_bytes()).expect("SSID"),
         }
     })

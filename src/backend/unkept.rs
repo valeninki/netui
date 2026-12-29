@@ -30,7 +30,7 @@ use super::{
     bus::Bus,
     is_on_another_network,
     kept::{KeptMode, parse_ssid},
-    resolved::{ChangedAdapters, DnsLink, LinkMode, RESOLVED},
+    resolved::{Changed, ChangedAdapters, DnsLink, LinkMode, RESOLVED},
 };
 
 /// The marker of a link has this and the name of the interface as its name.
@@ -54,6 +54,17 @@ struct Change {
 }
 
 impl Change {
+    /// For [`ChangedAdapters`], once the link has `mode`.
+    fn changed_to(&self, mode: LinkMode) -> Changed {
+        Changed {
+            interface: self.interface.clone(),
+            ifindex: self.ifindex,
+            original: self.original,
+            ssid: self.ssid.clone(),
+            mode,
+        }
+    }
+
     fn parse(interface: &str, text: &str) -> Option<Self> {
         let text: Value = serde_json::from_str(text.lines().next()?).ok()?;
         let mode = |key: &str| LinkMode::parse(text.get(key)?.as_str()?);
@@ -318,8 +329,8 @@ pub struct ModeTrial {
     link: DnsLink,
     changed: ChangedAdapters,
     adapter: OwnedObjectPath,
-    /// Whether netui has not changed the adapter before.
-    is_first_change: bool,
+    /// What netui has done to the adapter before.
+    changed_before: Option<Changed>,
     change: Change,
     marker: Option<Arc<Marker>>,
     /// An earlier change that could not be undone, if the link still has its mode.
@@ -362,7 +373,8 @@ impl ModeTrial {
         };
         // What another network has got from netui, or what nobody has kept, is not what was
         // there before.
-        let known = changed.mode_before(adapter);
+        let changed_before = changed.get(adapter);
+        let known = changed_before.as_ref().map(|changed| changed.original);
         let earlier = KeptMode::find(bus, interface).await?;
         let original = match (known, &left, &earlier) {
             (Some(original), ..) => original,
@@ -404,14 +416,17 @@ impl ModeTrial {
                 is_ending: false,
             });
         }
-        changed.insert(adapter, original);
+        // Until a reset has worked, the mode is still that of the network it was set for.
+        if changed_before.is_none() || mode != DnsOverTlsMode::Default {
+            changed.set(adapter, Some(change.changed_to(change.set)));
+        }
         Ok(Self {
             bus: bus.clone(),
             modes: modes.clone(),
             link,
             changed: changed.clone(),
             adapter: adapter.clone(),
-            is_first_change: known.is_none(),
+            changed_before,
             change,
             marker,
             left,
@@ -456,9 +471,7 @@ impl ModeTrial {
 
     /// resolved has refused the mode, so there is nothing to undo.
     pub fn discard(self) {
-        if self.is_first_change {
-            self.changed.remove(&self.adapter);
-        }
+        self.changed.set(&self.adapter, self.changed_before.clone());
         match (&self.marker, &self.left) {
             (Some(marker), Some(left)) => {
                 let _ = marker.write(left);
@@ -498,11 +511,9 @@ impl ModeTrial {
             // connection resets the mode, and so does the next netui.
             return Ok(is_as_before);
         }
-        if before == original {
-            self.changed.remove(&self.adapter);
-        } else {
-            self.changed.insert(&self.adapter, original);
-        }
+        let is_changed = before != original;
+        let changed = is_changed.then(|| self.change.changed_to(before));
+        self.changed.set(&self.adapter, changed);
         self.clear_marker();
         Ok(is_as_before)
     }
@@ -557,6 +568,15 @@ impl Leftover {
         self.marker.clear();
         Ok(was_set)
     }
+}
+
+/// Whether another netui has a mode on trial on `interface` right now.
+pub fn is_on_trial(bus: &Bus, interface: &str) -> bool {
+    let Ok(directory) = bus.markers() else {
+        return false;
+    };
+    directory.join(format!("{PREFIX}{interface}")).exists()
+        && matches!(Marker::lock(&directory, interface), Ok(None))
 }
 
 /// Forgets what is left behind for `interface`, because it has got a mode that is not on trial.

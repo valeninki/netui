@@ -41,7 +41,7 @@ The application does not require or invoke NetworkManager.
 | `↑` / `↓` or `j` / `k` | Navigate items |
 | `Enter` | Activate / connect selected item |
 | `e` | Edit session profile |
-| `d` | Forget selected Wi-Fi network |
+| `d` | Forget selected Wi-Fi network and its profile |
 | `l` | Show the log; `Esc` or `l` closes it |
 | `6` | Toggle IPv6 display |
 
@@ -77,14 +77,16 @@ netui runs as your own user. `netui-helper` is a small root service that applies
 networks and Ethernet links for it, through files for `systemd-networkd`. netui asks it when you
 connect to a network, or save the profile of an Ethernet link or of the network that is connected,
 and then asks you: a changed profile is undone unless you press `y` within 30 seconds. Profiles
-last until you reboot.
+last until you reboot, keep the default settings instead, or forget the network. Then your own
+files for `systemd-networkd` apply again. iwd forgets a network for every adapter, so its profiles
+on the others go as well. They stay if another saved network has the same name.
 
 Without the helper, or on a link that networkd does not manage, netui refuses every Ethernet
 profile, and does not connect to a network whose profile it cannot apply. If that network is
 connected already, it stays connected, with the settings from before. DNS-over-TLS alone works
 without the helper for Wi-Fi on a link that networkd does not manage. netui itself undoes the
 change there, also if you quit or it gets a signal before you answer. If it is killed, the next
-start of netui undoes it, unless you have logged out since.
+start of netui undoes it, unless you have logged out since. Forgetting the network resets the mode.
 
 D-Bus starts it when needed, and it asks polkit for an administrator before it changes
 anything. It needs `systemd-networkd`, `systemd-resolved` and polkit.

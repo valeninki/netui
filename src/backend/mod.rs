@@ -488,6 +488,26 @@ pub async fn forget_network(
     cancel.before(forget).await
 }
 
+/// Whether another network with the name of `network` is still saved, for example one with another
+/// security type. The two would share their profile, see [`crate::app::ConfigTarget`].
+pub async fn has_saved_namesake(bus: &Bus, network: &WifiNetwork) -> Result<bool, BackendError> {
+    match running_wifi_backend(bus, bus.timeouts.call).await? {
+        ActiveWifiBackend::Iwd(backend) => backend.has_saved_namesake(network).await,
+        ActiveWifiBackend::WpaSupplicant(backend) => backend.has_saved_namesake(network).await,
+    }
+}
+
+/// The adapter of iwd that has the name `interface`.
+pub async fn iwd_adapter(bus: &Bus, interface: &str) -> Result<OwnedObjectPath, BackendError> {
+    let adapter = match running_wifi_backend(bus, bus.timeouts.call).await? {
+        ActiveWifiBackend::Iwd(backend) => backend.adapter(interface).await?,
+        ActiveWifiBackend::WpaSupplicant(_) => None,
+    };
+    adapter.ok_or_else(|| {
+        BackendError::Unavailable(format!("iwd does not list the adapter {interface}"))
+    })
+}
+
 /// Fails if the running Wi-Fi service cannot be used with a profile, so that nobody has to type
 /// a password for nothing. `sets_ip` is whether the profile has an address or DNS servers.
 pub async fn require_profile_support(bus: &Bus, sets_ip: bool) -> Result<(), BackendError> {

@@ -27,7 +27,7 @@ use super::{
     signals::{Changes, name_owner, note_changes, signals_from, subscribe},
 };
 
-pub(super) const NETWORKD: &str = "systemd-networkd";
+pub const NETWORKD: &str = "systemd-networkd";
 
 const NETWORKD_SERVICE: &str = "org.freedesktop.network1";
 /// One object per link.

@@ -21,6 +21,10 @@ const APPLY: &str = "Apply eth0";
 const KEPT: &str =
     "Ethernet eth0, 192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict kept on eth0";
 
+/// The user's own file is the one that counts.
+const REMOVED: &str =
+    "Ethernet eth0, profile removed, /etc/systemd/network/20-wifi.network applies on eth0";
+
 const SERVERS: Settings = Settings {
     dns_servers: "9.9.9.9",
     ..DEFAULTS
@@ -436,7 +440,7 @@ async fn after_a_profile_that_was_not_kept_the_defaults_are_applied_again() {
     session.helper().change(|now| *now = Script::default());
     save_and_keep(&mut session, DEFAULTS).await;
 
-    assert_eq!(profile(&session), Some(Profile::default()));
+    assert_eq!(profile(&session), None);
     assert_eq!(session.dns.mode_in_use(), "opportunistic");
 }
 
@@ -467,7 +471,7 @@ async fn after_an_error_of_the_helper_the_defaults_are_applied_again() {
         session.helper().change(|now| *now = Script::default());
         save_and_keep(&mut session, DEFAULTS).await;
 
-        assert_eq!(profile(&session), Some(Profile::default()));
+        assert_eq!(profile(&session), None);
         assert_eq!(session.dns.mode_in_use(), "opportunistic");
     }
 }
@@ -504,9 +508,9 @@ async fn saved_defaults_replace_a_profile_also_after_a_restart() {
         assert_eq!(profile(&session), Some(EVERYTHING.profile()));
 
         save_and_keep(&mut session, DEFAULTS).await;
-        let kept = "Ethernet eth0, the default settings kept on eth0";
-        assert_eq!(session.status(), (kept, false));
-        assert_eq!(profile(&session), Some(Profile::default()));
+        assert_eq!(session.status(), (REMOVED, false));
+        assert_eq!(session.last_log(), REMOVED);
+        assert_eq!(profile(&session), None);
         assert_eq!(shown(&mut session), Profile::default());
     }
 }
@@ -514,13 +518,217 @@ async fn saved_defaults_replace_a_profile_also_after_a_restart() {
 /// Nobody should have to type a password for nothing.
 #[tokio::test]
 async fn saved_defaults_change_nothing_if_there_is_no_profile() {
+    let nothing = "Nothing to change, eth0 has no profile";
     let mut session = managed(Script::default()).await;
 
     save(&mut session, DEFAULTS).await;
 
-    let nothing = "Nothing to change, eth0 has no profile";
     assert_eq!(session.status(), (nothing, false));
     assert!(session.helper().calls().is_empty());
+
+    // Also if there was one until now.
+    save_and_keep(&mut session, SERVERS).await;
+    save_and_keep(&mut session, DEFAULTS).await;
+    let calls = [APPLY, "Keep", APPLY, "Keep", "Remove eth0"];
+    assert_eq!(session.helper().calls(), calls);
+    save(&mut session, DEFAULTS).await;
+    assert_eq!(session.status(), (nothing, false));
+    assert_eq!(session.helper().calls(), calls);
+}
+
+// ---------------------------------------------------------------------------
+// Removing the profile of the default settings
+// ---------------------------------------------------------------------------
+
+const STILL_APPLIES: &str = "Default settings kept, but the empty profile still applies: ";
+const NOT_CONFIRMED: &str = "Default settings kept. Not confirmed that the profile was removed: ";
+const PROBLEM: &str = "Problem with removing the profile: ";
+
+/// Keeps the default settings while the helper does what `script` says. Then the next attempt
+/// works, whatever has become of this one.
+async fn assert_not_removed(script: Script, begin: &str, reason: &str, is_there: bool) {
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session.helper().change(|now| *now = script);
+
+    answer(&mut session, KeyCode::Char('y')).await;
+
+    let status = format!("Error: {begin}{reason}. Ethernet eth0");
+    assert_eq!(session.status(), (status.as_str(), true));
+    assert_eq!(session.last_log(), status);
+    let expected = is_there.then(Profile::default);
+    assert_eq!(profile(&session), expected, "{reason}");
+    assert_eq!(shown(&mut session), Profile::default());
+    assert!(!session.helper().calls().contains(&"Revert".into()));
+
+    session.helper().change(|now| *now = Script::default());
+    save_and_keep(&mut session, DEFAULTS).await;
+    assert_eq!(session.status(), (REMOVED, false));
+}
+
+#[tokio::test]
+async fn a_profile_that_is_not_removed_is_said_to_apply_still() {
+    let refused = Script {
+        polkit: Polkit::Denies,
+        ..Script::default()
+    };
+    let reason = "Not authorized: polkit does not allow it";
+    assert_not_removed(refused, STILL_APPLIES, reason, true).await;
+
+    let failed = Script {
+        remove: Reply::Fails("No space left"),
+        ..Script::default()
+    };
+    assert_not_removed(failed, STILL_APPLIES, "No space left", true).await;
+
+    let stopping = Script {
+        stopping: 3,
+        ..Script::default()
+    };
+    let reason = "netui-helper is stopping";
+    assert_not_removed(stopping, STILL_APPLIES, reason, true).await;
+}
+
+#[tokio::test]
+async fn a_removal_without_an_answer_is_not_confirmed() {
+    let crashed = Script {
+        remove: Reply::Crashes,
+        ..Script::default()
+    };
+    let reason = "netui-helper ended without an answer";
+    assert_not_removed(crashed, NOT_CONFIRMED, reason, true).await;
+
+    let waits = Script {
+        polkit: Polkit::Waits,
+        ..Script::default()
+    };
+    let reason = "timed out: netui-helper did not answer";
+    assert_not_removed(waits, NOT_CONFIRMED, reason, true).await;
+}
+
+/// Then it would be wrong that the profile still applies, and also that all is well.
+#[tokio::test]
+async fn a_removal_that_goes_wrong_halfway_is_a_problem() {
+    let left = "The profile no longer applies, but some files are left";
+    for (remove, reason) in [
+        (Reply::Fails(left), left),
+        (Reply::Crashes, "netui-helper ended without an answer"),
+        (
+            Reply::WorksSilently,
+            "timed out: netui-helper did not answer",
+        ),
+    ] {
+        let script = Script {
+            remove,
+            removes_first: true,
+            ..Script::default()
+        };
+        let mut session = managed(Script::default()).await;
+        save_and_keep(&mut session, SERVERS).await;
+        save_until_asked(&mut session, DEFAULTS).await;
+        session.helper().change(|now| *now = script);
+        answer(&mut session, KeyCode::Char('y')).await;
+
+        let status = format!("Error: {PROBLEM}{reason}. Ethernet eth0");
+        assert_eq!(session.status(), (status.as_str(), true));
+        assert_eq!(profile(&session), None);
+
+        // networkd may not have noticed. So the defaults are applied again.
+        session.helper().change(|now| *now = Script::default());
+        save_and_keep(&mut session, DEFAULTS).await;
+        assert_eq!(session.status(), (REMOVED, false));
+    }
+}
+
+#[tokio::test]
+async fn a_helper_that_is_stopping_is_asked_again_for_the_removal() {
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session.helper().change(|script| script.stopping = 2);
+
+    answer(&mut session, KeyCode::Char('y')).await;
+
+    assert_eq!(session.status(), (REMOVED, false));
+    let calls = session.helper().calls();
+    assert_eq!(calls[calls.len() - 3..], ["Remove eth0"; 3]);
+}
+
+#[tokio::test]
+async fn escape_ends_the_question_for_the_removal() {
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session
+        .helper()
+        .change(|script| script.polkit = Polkit::Waits);
+    session.press(KeyCode::Char('y'));
+    session
+        .apply_until(|event| matches!(event, BackendEvent::ActionProgress(_)))
+        .await;
+    let removing = "Removing the profile. Ethernet eth0";
+    assert_eq!(session.status(), (removing, false));
+    soon("polkit asks", || session.helper().is_asking()).await;
+
+    answer(&mut session, KeyCode::Esc).await;
+
+    let status = format!("Error: {NOT_CONFIRMED}canceled. Ethernet eth0");
+    assert_eq!(session.status(), (status.as_str(), true));
+    // Only leaving the bus takes the question back.
+    soon("no question is left", || !session.helper().is_asking()).await;
+    assert!(!session.helper().calls().contains(&"Revert".into()));
+    assert_eq!(profile(&session), Some(Profile::default()));
+}
+
+/// The helper says that it is done, but that is not enough.
+#[tokio::test]
+async fn a_profile_that_networkd_goes_on_with_is_not_said_to_be_removed() {
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session.dns.change(|setup| {
+        setup.earlier_file = Some("/run/systemd/network/00-netui-ether-eth0.network");
+    });
+    answer(&mut session, KeyCode::Char('y')).await;
+    let status = format!("Error: {STILL_APPLIES}systemd-networkd still uses it. Ethernet eth0");
+    assert_eq!(session.status(), (status.as_str(), true));
+
+    // There is no file for the link any more.
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session.dns.change(|setup| setup.managed = false);
+    answer(&mut session, KeyCode::Char('y')).await;
+    let removed = "Ethernet eth0, profile removed, systemd-networkd does not manage eth0";
+    assert_eq!(session.status(), (removed, false));
+}
+
+/// Only what the user has kept is removed.
+#[tokio::test]
+async fn defaults_that_are_not_kept_do_not_remove_the_profile() {
+    for key in [Some(KeyCode::Char('n')), Some(KeyCode::Esc), None] {
+        let mut session = managed(Script::default()).await;
+        save_and_keep(&mut session, SERVERS).await;
+        save_until_asked(&mut session, DEFAULTS).await;
+        match key {
+            Some(key) => answer(&mut session, key).await,
+            None => until_action_ends(&mut session).await,
+        }
+        assert_eq!(profile(&session), Some(SERVERS.profile()));
+        assert_eq!(session.helper().calls().last().unwrap(), "Revert");
+        assert_eq!(shown(&mut session), SERVERS.profile());
+    }
+
+    let mut session = managed(Script::default()).await;
+    save_and_keep(&mut session, SERVERS).await;
+    save_until_asked(&mut session, DEFAULTS).await;
+    session
+        .helper()
+        .change(|script| script.keep = Reply::Fails("No space left"));
+    answer(&mut session, KeyCode::Char('y')).await;
+    assert_eq!(profile(&session), Some(SERVERS.profile()));
+    assert_eq!(session.helper().calls().last().unwrap(), "Keep");
 }
 
 /// The text fields of a static address stay, as on Wi-Fi.

@@ -153,6 +153,11 @@ pub fn file_name(link: &Link) -> String {
     Names::new(link).file
 }
 
+/// The link whose profile is in the file `name`, see [`file_name`]. `None` for every other name.
+pub fn link_of_file(name: &str) -> Option<Link> {
+    Names::link_of(name).filter(|link| file_name(link) == name)
+}
+
 fn from_hex(digits: &str) -> Option<Vec<u8>> {
     digits
         .as_bytes()

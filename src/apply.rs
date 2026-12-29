@@ -4,11 +4,16 @@
 //! undone. Nothing here says that a setting is in use before networkd and resolved have confirmed
 //! it.
 //!
+//! The default settings need no profile. So once the user has kept them, it is removed again. That
+//! cannot be undone, but changes nothing any more.
+//!
 //! Nothing here joins or leaves a network either. If a profile could not be tried, it is up to
 //! the caller what happens to the connection.
 
 use std::{
+    ffi::OsStr,
     io,
+    path::PathBuf,
     pin::pin,
     time::{Duration, Instant},
 };
@@ -21,10 +26,10 @@ use crate::{
     backend::{
         BackendError, WifiNetwork,
         bus::{Bus, Cancel},
-        helper::{NotApplied, Trial},
+        helper::{Client, NotApplied, Trial},
         is_on_another_network,
         kept::KeptMode,
-        networkd::LinkReader,
+        networkd::{LinkReader, NETWORKD},
         profile::{confirm, doubt_about_lookups, doubt_now, require_in_use},
         require_connection, require_profile_support,
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory, require_mode},
@@ -54,6 +59,7 @@ pub fn start_applying(app: &mut App) {
         events: app.backend_event_sender(),
         outcome: subject(&wanted.target),
         joined: None,
+        network: wanted.connected.clone(),
         wanted,
     };
     tokio::spawn(async move {
@@ -148,11 +154,107 @@ fn accepted(set: Result<(), BackendError>) -> Result<Vec<String>, BackendError> 
 
 /// Waits until `task` has reset the mode of another network, after its action has ended. That one
 /// must neither replace what comes next nor get lost.
-async fn finished(task: Option<AbortHandle>) -> Result<(), BackendError> {
+pub async fn finished(task: Option<AbortHandle>) -> Result<(), BackendError> {
     while task.as_ref().is_some_and(|task| !task.is_finished()) {
         sleep(POLL_INTERVAL).await;
     }
     Ok(())
+}
+
+/// Whether there is a profile for `link`, kept or not. netui may not know of it, because it was
+/// kept before netui was started.
+async fn has_profile(bus: &Bus, link: &Link) -> Result<bool, BackendError> {
+    let directory = bus.network_files().netui;
+    // Everyone may look at this. Not at what it leads to, which can be missing.
+    match fs::symlink_metadata(directory.join(store::file_name(link))).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(cannot_look(&error)),
+    }
+}
+
+/// The links that have a profile for the network `ssid`, kept or not.
+pub async fn links_with_profile(bus: &Bus, ssid: &[u8]) -> Result<Vec<Link>, BackendError> {
+    let mut entries = match fs::read_dir(bus.network_files().netui).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(cannot_look(&error)),
+    };
+    let mut links = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|e| cannot_look(&e))? {
+        let link = entry.file_name().to_str().and_then(store::link_of_file);
+        links.extend(link.filter(|link| {
+            matches!(link, Link::Wifi { ssid: name, .. } if name.as_str().as_bytes() == ssid)
+        }));
+    }
+    Ok(links)
+}
+
+fn cannot_look(error: &io::Error) -> BackendError {
+    BackendError::Operation(format!("cannot look for a kept profile: {error}"))
+}
+
+/// What came of taking something that was kept out of use, with the reason if that has failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    Done,
+    /// Nothing has changed.
+    StillApplies(String),
+    /// It may be gone, or go later.
+    Unconfirmed(String),
+    /// It is gone, but not everything that belongs to that has worked. The reason says what is
+    /// left.
+    Problem(String),
+}
+
+impl Removal {
+    /// After `error`. `is_asked` is whether a service was asked for it, and `is_there` whether it
+    /// is still there now.
+    pub fn failed(
+        error: &BackendError,
+        is_asked: bool,
+        is_there: Result<bool, BackendError>,
+    ) -> Self {
+        let may_go_later =
+            is_asked && (error.is_unconfirmed() || matches!(error, BackendError::Canceled));
+        let error = error.to_string();
+        match is_there {
+            Ok(false) => Self::Problem(error),
+            Ok(true) if !may_go_later => Self::StillApplies(error),
+            _ => Self::Unconfirmed(error),
+        }
+    }
+}
+
+/// Has the helper remove the profile of `link`, if one was found there. `helper` is a connection
+/// to it, if there is one already.
+///
+/// The answer of the helper is not enough to tell what is left, so this looks at the file as well.
+pub async fn remove_profile(
+    bus: &Bus,
+    link: &Link,
+    helper: Option<Client>,
+    events: &mpsc::Sender<BackendEvent>,
+    cancel: &mut Cancel,
+) -> Removal {
+    let helper = match helper {
+        _ if cancel.is_requested() => Err(BackendError::Canceled),
+        Some(helper) => Ok(helper),
+        None => Client::open(bus).await,
+    };
+    let is_asked = helper.is_ok();
+    let result = match helper {
+        Ok(helper) => helper.remove(bus, link, events, cancel).await,
+        Err(error) => Err(error),
+    };
+    // The helper takes the file away first. If it could not do that, nothing has changed.
+    let is_there = has_profile(bus, link).await;
+    match (result, is_there) {
+        (Ok(()), Ok(false)) => Removal::Done,
+        (Ok(()), Ok(true)) => Removal::StillApplies("its file is still there".into()),
+        (Ok(()), Err(error)) => Removal::Unconfirmed(error.to_string()),
+        (Err(error), is_there) => Removal::failed(&error, is_asked, is_there),
+    }
 }
 
 enum Answer {
@@ -181,6 +283,8 @@ pub struct Applier {
     /// others: networkd uses a profile only for its own network, so it does not matter there if
     /// the adapter moves to another one.
     pub joined: Option<WifiNetwork>,
+    /// The network that `outcome` is about. `None` on Ethernet.
+    pub network: Option<WifiNetwork>,
 }
 
 impl Applier {
@@ -203,22 +307,13 @@ impl Applier {
         self.send(BackendEvent::ActionProgress(text.into())).await;
     }
 
-    /// Whether there is a profile for the link, kept or not. netui may not know of it, because it
-    /// was kept before netui was started.
+    /// See [`has_profile`].
     pub async fn has_profile(&self) -> Result<bool, BackendError> {
         // Without a valid name, there cannot be a file.
         let Ok(link) = self.link() else {
             return Ok(false);
         };
-        let directory = self.bus.network_files().netui;
-        // Everyone may look at this. Not at what it leads to, which can be missing.
-        match fs::symlink_metadata(directory.join(store::file_name(&link))).await {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(BackendError::Operation(format!(
-                "cannot look for a kept profile: {error}"
-            ))),
-        }
+        has_profile(&self.bus, &link).await
     }
 
     // -----------------------------------------------------------------------
@@ -496,7 +591,7 @@ impl Applier {
             Err(_) => Answer::Undo,
         };
         let reason = match (checked, answer) {
-            (Ok(doubts), Answer::Keep) => return self.keep(trial, doubts).await,
+            (Ok(doubts), Answer::Keep) => return self.keep(trial, doubts, cancel).await,
             (Ok(_), Answer::Undo) | (Err(BackendError::Canceled), _) => Undone::ByUser,
             (Ok(_), Answer::TimeOver) => Undone::NobodyAnswered,
             (Err(error), _) => Undone::NotInUse(error),
@@ -505,11 +600,15 @@ impl Applier {
             .await
     }
 
-    async fn keep(&self, trial: Trial, mut doubts: Vec<String>) -> Status {
+    async fn keep(&self, trial: Trial, mut doubts: Vec<String>, cancel: &mut Cancel) -> Status {
         let outcome = &self.outcome;
         match trial.keep().await {
-            Ok(()) => {
+            Ok(helper) => {
                 self.remember(Some(self.wanted.profile.clone())).await;
+                if self.wanted.profile == Profile::default() {
+                    return self.remove_defaults(helper, cancel).await;
+                }
+                helper.close().await;
                 // The user has taken time to answer. A connection that has dropped since is no
                 // reason to undo what they want to keep, but the status must not say that it is
                 // in use.
@@ -539,6 +638,115 @@ impl Applier {
                 Err(format!("Profile not kept: {error}. {outcome}"))
             }
         }
+    }
+
+    /// Removes the profile once the default settings were kept: the user's own file has the same
+    /// ones.
+    async fn remove_defaults(&self, helper: Client, cancel: &mut Cancel) -> Status {
+        let outcome = &self.outcome;
+        self.progress(format!("Removing the profile. {outcome}"))
+            .await;
+        let link = match self.link() {
+            Ok(link) => link,
+            Err(error) => {
+                return self
+                    .not_removed(Removal::StillApplies(error.to_string()))
+                    .await;
+            }
+        };
+        let removal = remove_profile(&self.bus, &link, Some(helper), &self.events, cancel).await;
+        if removal != Removal::Done {
+            return self.not_removed(removal).await;
+        }
+        let interface = self.wanted.target.interface();
+        match self.file_in_use_without(&link).await {
+            Ok(file) => {
+                let target = self.wanted.target.clone();
+                self.send(BackendEvent::ProfileRemoved { target }).await;
+                let state = match file {
+                    Some(file) => format!("{} applies on {interface}", file.display()),
+                    None => format!("{NETWORKD} does not manage {interface}"),
+                };
+                self.removed(format!("{outcome}, profile removed, {state}"))
+                    .await
+            }
+            Err(error @ BackendError::ProfileNotInUse(_)) => {
+                self.not_removed(Removal::StillApplies(error.to_string()))
+                    .await
+            }
+            Err(error) => {
+                self.not_removed(Removal::Unconfirmed(error.to_string()))
+                    .await
+            }
+        }
+    }
+
+    /// The file that networkd uses for the link now that the profile of `link` is gone. Fails if it
+    /// goes on with that one.
+    async fn file_in_use_without(&self, link: &Link) -> Result<Option<PathBuf>, BackendError> {
+        let networkd = LinkReader::open(&self.bus, link.interface().as_str()).await?;
+        let removed = store::file_name(link);
+        let started = Instant::now();
+        loop {
+            let file = networkd.read().await?.file;
+            let is_removed = |file: &PathBuf| file.file_name() == Some(OsStr::new(&removed));
+            if !file.as_ref().is_some_and(is_removed) {
+                return Ok(file);
+            }
+            if started.elapsed() >= self.bus.timeouts.call {
+                let error = format!("{NETWORKD} still uses it");
+                return Err(BackendError::ProfileNotInUse(error));
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// `status`, unless its network is not connected any more. It can have dropped while the user
+    /// took time to answer, or to type a password.
+    async fn removed(&self, status: String) -> Status {
+        let doubt = match self.require_network().await {
+            Ok(()) => return Ok(status),
+            Err(lost @ BackendError::ConnectionLost { .. }) => lost.to_string(),
+            Err(error) => format!("not confirmed that the network is still connected: {error}"),
+        };
+        let subject = subject(&self.wanted.target);
+        Err(format!("Profile removed, but {doubt}. {subject}"))
+    }
+
+    /// [`Self::outcome`], unless its network is not certainly connected any more.
+    async fn outcome_now(&self) -> String {
+        match self.require_network().await {
+            Ok(()) => self.outcome.clone(),
+            Err(_) => subject(&self.wanted.target),
+        }
+    }
+
+    /// Fails unless the network of `outcome` is connected right now, whoever manages the link.
+    async fn require_network(&self) -> Result<(), BackendError> {
+        match &self.network {
+            Some(network) => require_connection(&self.bus, network).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The status if the user has kept the default settings, but the profile is not certainly gone.
+    /// The next time they are saved or used, netui tries again.
+    async fn not_removed(&self, removal: Removal) -> Status {
+        self.forget_kept().await;
+        let outcome = self.outcome_now().await;
+        Err(match removal {
+            Removal::Done => return Ok(outcome),
+            Removal::StillApplies(error) => format!(
+                "Default settings kept, but the empty profile still applies: {error}. {outcome}"
+            ),
+            Removal::Unconfirmed(error) => format!(
+                "Default settings kept. Not confirmed that the profile was removed: {error}. \
+                 {outcome}"
+            ),
+            Removal::Problem(error) => {
+                format!("Problem with removing the profile: {error}. {outcome}")
+            }
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -669,7 +877,7 @@ impl Applier {
         // The risk is over once the question is answered.
         let asked = [&doubts[..], trial.risk.as_slice()].concat();
         let reason = match self.ask(&asked, cancel).await {
-            Answer::Keep => return self.keep_mode(trial, doubts).await,
+            Answer::Keep => return self.keep_mode(trial, doubts, cancel).await,
             Answer::Undo => Undone::ByUser,
             Answer::TimeOver => Undone::NobodyAnswered,
         };
@@ -703,7 +911,12 @@ impl Applier {
         Err(format!("{failure}. {outcome}"))
     }
 
-    async fn keep_mode(&self, trial: ModeTrial, mut doubts: Vec<String>) -> Status {
+    async fn keep_mode(
+        &self,
+        trial: ModeTrial,
+        mut doubts: Vec<String>,
+        cancel: &mut Cancel,
+    ) -> Status {
         self.look_again(&mut doubts).await;
         // Last, because the mode can be gone since the question was asked, or the network.
         let check = async {
@@ -729,7 +942,41 @@ impl Applier {
             .await;
         }
         self.remember(Some(self.wanted.profile.clone())).await;
-        self.in_use(&doubts, "kept")
+        let status = self.in_use(&doubts, "kept");
+        if self.wanted.profile != Profile::default() {
+            return status;
+        }
+        match self.remove_unused(cancel).await {
+            None => status,
+            Some(Removal::Done) => {
+                self.removed(format!("{}, old profile removed", status?))
+                    .await
+            }
+            // networkd does not manage the link, so the profile does not apply now.
+            Some(Removal::StillApplies(error)) => {
+                self.forget_kept().await;
+                Err(format!(
+                    "Default settings kept, but an old profile is still there: {error}. {}",
+                    self.outcome_now().await
+                ))
+            }
+            Some(removal) => self.not_removed(removal).await,
+        }
+    }
+
+    /// Removes a profile from when networkd still managed the link, or it would be back if
+    /// networkd does that again. `None` if there is none.
+    async fn remove_unused(&self, cancel: &mut Cancel) -> Option<Removal> {
+        match self.has_profile().await {
+            Ok(false) => return None,
+            Ok(true) => {}
+            Err(error) => return Some(Removal::Unconfirmed(error.to_string())),
+        }
+        let outcome = &self.outcome;
+        self.progress(format!("Removing the profile. {outcome}"))
+            .await;
+        let link = self.link().ok()?;
+        Some(remove_profile(&self.bus, &link, None, &self.events, cancel).await)
     }
 
     /// Why the mode may have no effect. For Strict, [`ModeChange::send`] has looked at that.

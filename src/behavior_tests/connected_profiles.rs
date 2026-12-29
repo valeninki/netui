@@ -25,6 +25,8 @@ use crate::{
 
 const APPLY: &str = "Apply home, connected to home";
 const KEPT: &str = "Wi-Fi home, 192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict kept on wlan3";
+const REMOVED: &str =
+    "Wi-Fi home, profile removed, /etc/systemd/network/20-wifi.network applies on wlan3";
 const AS_BEFORE: &str = "Still connected to home, with the settings from before";
 const LOST: &str = "wlan3 is no longer connected to home";
 const MARKER: &str = "markers/unkept-dot-wlan3";
@@ -1113,7 +1115,7 @@ async fn the_next_connection_does_not_try_defaults_that_nobody_has_chosen() {
         session.refresh().await;
         session.save("home", DEFAULTS);
         session.connect_and_keep("home").await;
-        assert_eq!(session.profile_of("home"), Some(Profile::default()));
+        assert_eq!(session.profile_of("home"), None);
         assert!(!session.app.status_is_error());
     }
 }
@@ -1213,7 +1215,9 @@ async fn saved_defaults_replace_a_profile_also_after_a_restart() {
 
             save_and_keep(&mut session, DEFAULTS).await;
             let kept = "Wi-Fi home, the default settings kept on wlan3";
-            assert_eq!(session.status(), (kept, false));
+            let status = if setup.managed { REMOVED } else { kept };
+            assert_eq!(session.status(), (status, false));
+            assert_eq!(session.profile_of("home"), None);
             assert_eq!(session.dns.mode_in_use(), GLOBAL);
         }
     }
@@ -1236,6 +1240,168 @@ async fn saved_defaults_replace_any_mode_on_a_link_that_networkd_does_not_manage
     session.restart();
     save_and_keep(&mut session, DEFAULTS).await;
     assert_eq!(session.dns.calls().len(), 2);
+}
+
+/// networkd has managed the link when the profile was kept, but no longer does. The profile would be
+/// back if it does that again.
+#[tokio::test]
+async fn saved_defaults_also_remove_a_profile_that_networkd_does_not_use_any_more() {
+    let mut session = at_home(Setup::default(), Script::default()).await;
+    save_and_keep(&mut session, STRICT).await;
+    session.dns.change(|setup| setup.managed = false);
+    save_until_asked(&mut session, DEFAULTS).await;
+    let failed = Reply::Fails("No space left");
+    session.helper().change(|script| script.remove = failed);
+    answer(&mut session, KeyCode::Char('y')).await;
+    let left = "Error: Default settings kept, but an old profile is still there: No space left. \
+                Wi-Fi home";
+    assert_eq!(session.status(), (left, true));
+    assert_eq!(session.profile_of("home"), Some(STRICT.profile()));
+
+    // The next time, netui tries again.
+    session.helper().change(|now| *now = Script::default());
+    save_and_keep(&mut session, DEFAULTS).await;
+    let removed = "Wi-Fi home, the default settings kept on wlan3, old profile removed";
+    assert_eq!(session.status(), (removed, false));
+    assert_eq!(session.profile_of("home"), None);
+    assert_eq!(
+        session.helper().calls().last().unwrap(),
+        "Remove wlan3 home"
+    );
+}
+
+/// netui would go back to DoT off for `eduroam` otherwise.
+#[tokio::test]
+async fn eduroam_keeps_the_defaults_that_were_chosen_for_it() {
+    let networks = vec![network("eduroam", "psk", -4000).connected()];
+    let mut session = Session::with_networks(Setup::default(), Script::default(), networks).await;
+    session.save("eduroam", STRICT);
+    session.until_asked().await;
+    answer(&mut session, KeyCode::Char('y')).await;
+    session.save("eduroam", DEFAULTS);
+    session.until_asked().await;
+    answer(&mut session, KeyCode::Char('y')).await;
+    assert_eq!(session.profile_of("eduroam"), None);
+
+    session.app.begin_config_edit().expect("a row");
+    let shown = session.app.edit_config().profile().expect("a profile");
+    assert_eq!(shown, Profile::default());
+    session.press(KeyCode::Esc);
+    session.disconnect("eduroam").await;
+    let calls = session.helper().calls().len();
+    session.connect("eduroam").await;
+    assert_eq!(session.status(), ("Connected to eduroam", false));
+    assert_eq!(session.helper().calls().len(), calls);
+}
+
+/// The removal is right then, but not that the network is connected with other settings.
+#[tokio::test]
+async fn after_the_removal_netui_looks_whether_the_network_is_still_connected() {
+    for is_connecting in [true, false] {
+        for change in [
+            None,
+            Some((Reply::Fails("No space left"), Polkit::Allows)),
+            Some((Reply::Works, Polkit::Waits)),
+        ] {
+            let mut session = at_home(Setup::default(), Script::default()).await;
+            save_and_keep(&mut session, STRICT).await;
+            if is_connecting {
+                session.disconnect("home").await;
+                session.refresh().await;
+                session.save("home", DEFAULTS);
+                session.connect_until_asked("home").await;
+            } else {
+                save_until_asked(&mut session, DEFAULTS).await;
+            }
+            let status = match change {
+                None => format!("Error: Profile removed, but {LOST}. Wi-Fi home"),
+                Some((_, Polkit::Allows)) => "Error: Default settings kept, but the empty profile \
+                                              still applies: No space left. Wi-Fi home"
+                    .into(),
+                Some(_) => "Error: Default settings kept. Not confirmed that the profile was \
+                            removed: timed out: netui-helper did not answer. Wi-Fi home"
+                    .into(),
+            };
+            if let Some((remove, polkit)) = change {
+                session.helper().change(|script| {
+                    script.remove = remove;
+                    script.polkit = polkit;
+                });
+            }
+            if matches!(change, Some((_, Polkit::Waits))) {
+                // While someone could type the password.
+                session.press(KeyCode::Char('y'));
+                soon("polkit asks", || session.helper().is_asking()).await;
+                iwd_joins(&session, "cafe").await;
+                session.until_action_ends().await;
+            } else {
+                iwd_joins(&session, "cafe").await;
+                session.press(KeyCode::Char('y'));
+                session.until_action_ends().await;
+            }
+
+            assert_eq!(session.status(), (status.as_str(), true));
+            assert_eq!(session.profile_of("home").is_some(), change.is_some());
+        }
+    }
+
+    // It is not certain that it has left.
+    let mut session = at_home(Setup::default(), Script::default()).await;
+    save_and_keep(&mut session, STRICT).await;
+    session.disconnect("home").await;
+    session.refresh().await;
+    session.save("home", DEFAULTS);
+    session.connect_until_asked("home").await;
+    session.iwd.silence("Connected");
+    answer(&mut session, KeyCode::Char('y')).await;
+    let unknown = "Error: Profile removed, but not confirmed that the network is still connected: \
+                   timed out: iwd did not answer. Wi-Fi home";
+    assert_eq!(session.status(), (unknown, true));
+
+    // While the helper removes it, also if it is an old one that does not apply.
+    for is_managed in [true, false] {
+        let mut session = at_home(Setup::default(), Script::default()).await;
+        save_and_keep(&mut session, STRICT).await;
+        session.dns.change(|setup| setup.managed = is_managed);
+        save_until_asked(&mut session, DEFAULTS).await;
+        session
+            .helper()
+            .change(|script| script.remove_delay = Duration::from_millis(500));
+        session.press(KeyCode::Char('y'));
+        session
+            .apply_until(|event| {
+                matches!(event, BackendEvent::ActionProgress(text) if text.starts_with("Removing"))
+            })
+            .await;
+        iwd_joins(&session, "cafe").await;
+        until_action_ends(&mut session).await;
+        let status = format!("Error: Profile removed, but {LOST}. Wi-Fi home");
+        assert_eq!(session.status(), (status.as_str(), true));
+        assert_eq!(session.profile_of("home"), None);
+    }
+    // An old one cannot be removed.
+    let mut session = at_home(Setup::default(), Script::default()).await;
+    save_and_keep(&mut session, STRICT).await;
+    session.disconnect("home").await;
+    session.refresh().await;
+    session.dns.change(|setup| setup.managed = false);
+    session.save("home", DEFAULTS);
+    session.connect_until_asked("home").await;
+    session.helper().change(|script| {
+        script.remove = Reply::Fails("No space left");
+        script.remove_delay = Duration::from_millis(500);
+    });
+    session.press(KeyCode::Char('y'));
+    session
+        .apply_until(|event| {
+            matches!(event, BackendEvent::ActionProgress(text) if text.starts_with("Removing"))
+        })
+        .await;
+    iwd_joins(&session, "cafe").await;
+    session.until_action_ends().await;
+    let left = "Error: Default settings kept, but an old profile is still there: No space left. \
+                Wi-Fi home";
+    assert_eq!(session.status(), (left, true));
 }
 
 /// Nobody should have to type a password for nothing.

@@ -104,6 +104,19 @@ pub enum BackendEvent {
         target: ConfigTarget,
         profile: Option<Profile>,
     },
+    /// The profile of the default settings that was kept is removed again, so there is none.
+    ProfileRemoved {
+        target: ConfigTarget,
+    },
+    /// The user has forgotten a network, and no other one with that name is saved. So what was
+    /// saved here for `ssid` is not for any network now.
+    NetworkForgotten {
+        ssid: Vec<u8>,
+        /// `None` for every adapter.
+        interface: Option<String>,
+        /// Where netui cannot tell that nothing of it is in use any more.
+        uncertain: Vec<String>,
+    },
     /// The user wants to keep the profile, but nobody has confirmed that it was kept. So a network
     /// uses it from now on, as if it had been saved before connecting.
     ProfileUnconfirmed {
@@ -361,7 +374,8 @@ pub struct App {
     /// It becomes a session profile if it is kept, and is dropped when the action ends, so that the
     /// editor never shows a profile that was refused or undone.
     saved_profile: Option<SavedProfile>,
-    /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
+    /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session, or it is
+    /// removed again.
     kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
     /// Takes the answer to the question of [`InputMode::Keep`].
     keep_answer: Option<mpsc::Sender<bool>>,
@@ -532,6 +546,29 @@ impl App {
                     self.session_profiles.insert(target.clone(), saved.config);
                 }
                 self.kept_profiles.insert(target, profile);
+            }
+            BackendEvent::ProfileRemoved { target } => {
+                self.kept_profiles.remove(&target);
+            }
+            BackendEvent::NetworkForgotten {
+                ssid,
+                interface,
+                uncertain,
+            } => {
+                let is_forgotten = |target: &ConfigTarget| {
+                    matches!(target, ConfigTarget::Wifi { ssid: name, .. } if *name == ssid)
+                        && interface
+                            .as_ref()
+                            .is_none_or(|only| target.interface() == only)
+                };
+                self.session_profiles
+                    .retain(|target, _| !is_forgotten(target));
+                self.kept_profiles.retain(|target, _| !is_forgotten(target));
+                for interface in uncertain {
+                    let ssid = ssid.clone();
+                    self.kept_profiles
+                        .insert(ConfigTarget::Wifi { interface, ssid }, None);
+                }
             }
             BackendEvent::ProfileUnconfirmed { target } => {
                 if let Some(saved) = self
@@ -1273,6 +1310,13 @@ impl App {
     /// The last connection or disconnection on `adapter`, see [`Self::replace_adapter_task`].
     pub fn adapter_task(&self, adapter: &OwnedObjectPath) -> Option<AbortHandle> {
         self.adapter_tasks.get(adapter).cloned()
+    }
+
+    /// The same for every other adapter.
+    pub fn other_adapter_tasks(&self, adapter: &OwnedObjectPath) -> Vec<AbortHandle> {
+        let tasks = self.adapter_tasks.iter();
+        let others = tasks.filter(|(other, _)| *other != adapter);
+        others.map(|(_, task)| task.clone()).collect()
     }
 
     pub fn show_wait_message(&mut self) {

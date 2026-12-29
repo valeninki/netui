@@ -24,7 +24,7 @@ use crate::{
         bus::{Bus, Timeouts},
         detect_wifi_backend,
     },
-    handle_terminal_event, render, start_connection, start_disconnection,
+    handle_terminal_event, render, start_connection, start_disconnection, start_forgetting,
 };
 
 pub const TIMEOUTS: Timeouts = Timeouts {
@@ -341,6 +341,16 @@ impl Session {
         let network = self.network(ssid);
         start_disconnection(&mut self.app, network);
         self.until_settled().await;
+    }
+
+    pub fn start_forgetting(&mut self, ssid: &str) {
+        let network = self.network(ssid);
+        start_forgetting(&mut self.app, network);
+    }
+
+    pub async fn forget(&mut self, ssid: &str) {
+        self.start_forgetting(ssid);
+        self.until_action_ends().await;
     }
 
     pub fn status(&self) -> (&str, bool) {

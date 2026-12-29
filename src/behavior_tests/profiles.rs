@@ -17,13 +17,19 @@ use super::{
 };
 use crate::{
     app::{BackendEvent, InputMode},
-    backend::{BackendError, DnsOverTlsMode, bus::Cancel, helper::Trial},
+    backend::{
+        BackendError, DnsOverTlsMode,
+        bus::Cancel,
+        helper::{Client, Trial},
+    },
     handle_terminal_event,
 };
 
 const APPLY: &str = "Apply home, connected to nothing";
 const KEPT: &str =
     "Connected to home, 192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict kept on wlan3";
+const REMOVED: &str =
+    "Connected to home, profile removed, /etc/systemd/network/20-wifi.network applies on wlan3";
 const DEAD_GATEWAY: &str = "192.0.2.254";
 
 const ADDRESS: Settings = Settings {
@@ -105,11 +111,16 @@ async fn every_change_is_asked_about_also_going_back_to_the_defaults() {
         session.disconnect("home").await;
         session.save("home", settings);
         session.connect_and_keep("home").await;
-        assert_eq!(session.profile_of("home"), Some(settings.profile()));
+        // The defaults need none.
+        let profile = Some(settings.profile()).filter(|profile| *profile != Profile::default());
+        assert_eq!(session.profile_of("home"), profile);
         assert!(!session.app.status_is_error());
     }
-    let defaults = "Connected to home, the default settings kept on wlan3";
-    assert_eq!(session.status(), (defaults, false));
+    assert_eq!(session.status(), (REMOVED, false));
+    assert_eq!(
+        session.helper().calls().last().unwrap(),
+        "Remove wlan3 home"
+    );
 
     // Now there is nothing left to do.
     session.disconnect("home").await;
@@ -383,7 +394,7 @@ async fn after_a_problem_with_undoing_the_defaults_are_applied_again() {
         session.press(KeyCode::Char('y'));
         session.until_action_ends().await;
 
-        assert_eq!(session.profile_of("home"), Some(Profile::default()));
+        assert_eq!(session.profile_of("home"), None);
         assert_eq!(session.dns.mode_in_use(), "opportunistic");
         assert!(!session.app.status_is_error());
     }
@@ -767,11 +778,10 @@ async fn saved_defaults_replace_what_was_kept_before_a_restart() {
         session.disconnect("home").await;
         session.connect_and_keep("home").await;
         let kept = "Connected to home, the default settings kept on wlan3";
-        assert_eq!(session.status(), (kept, false));
+        let status = if is_managed { REMOVED } else { kept };
+        assert_eq!(session.status(), (status, false));
         assert_eq!(session.dns.mode_in_use(), "opportunistic");
-        if is_managed {
-            assert_eq!(session.profile_of("home"), Some(Profile::default()));
-        }
+        assert_eq!(session.profile_of("home"), None);
 
         // From now on, there is nothing left to do.
         session.disconnect("home").await;
@@ -977,7 +987,7 @@ async fn an_unconfirmed_profile_can_still_be_taken_back() {
 
     session.connect_and_keep("home").await;
 
-    assert_eq!(session.profile_of("home"), Some(Profile::default()));
+    assert_eq!(session.profile_of("home"), None);
 }
 
 #[tokio::test]
@@ -1316,7 +1326,17 @@ async fn netui_and_the_real_helper_understand_each_other() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // It waits for polkit, so the arguments were accepted. Then it is told to stop.
+    // Both wait for polkit, so the arguments were accepted.
+    let (handle, mut cancel) = Cancel::new();
+    let client = Client::open(&bus).await.expect("a connection");
+    let remove = client.remove(&bus, &link, &events, &mut cancel);
+    let (result, ()) = tokio::join!(remove, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle.cancel();
+    });
+    assert!(matches!(result, Err(BackendError::Canceled)), "{result:?}");
+
+    // Then the helper is told to stop.
     let mut cancel = Cancel::never();
     let profile = EVERYTHING.profile();
     let apply = Trial::start(&bus, &link, &profile, &events, &mut cancel);

@@ -9,6 +9,7 @@ mod connected_profiles;
 mod core_dumps;
 mod dns_over_tls;
 mod ethernet_profiles;
+mod forgetting;
 mod iwd_backend;
 mod kept;
 mod keys;

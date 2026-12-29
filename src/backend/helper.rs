@@ -1,4 +1,4 @@
-//! Asks `netui-helper`, which is root, to put a profile into use.
+//! Asks `netui-helper`, which is root, to put a profile into use or to remove it.
 //!
 //! The helper undoes a profile that is not kept: if netui says so, if its bus connection goes,
 //! or after three minutes. So every [`Trial`] has a connection of its own, and whatever ends
@@ -42,16 +42,21 @@ trait Helper {
         dns_servers: Vec<Vec<u8>>,
         dns_over_tls: u8,
     ) -> zbus::Result<()>;
+    #[zbus(allow_interactive_auth)]
+    fn remove(&self, interface: &str, ssid: &[u8]) -> zbus::Result<()>;
     fn keep(&self) -> zbus::Result<()>;
     fn revert(&self) -> zbus::Result<()>;
 }
 
-/// A profile that is in use until it is undone, unless it is kept.
-pub struct Trial {
+/// A connection of its own to the helper.
+pub struct Client {
     connection: Connection,
     helper: HelperProxy<'static>,
     call_timeout: Duration,
 }
+
+/// A profile that is in use until it is undone, unless it is kept.
+pub struct Trial(Client);
 
 /// Why there is no [`Trial`].
 #[derive(Debug)]
@@ -76,20 +81,16 @@ impl Trial {
         events: &mpsc::Sender<BackendEvent>,
         cancel: &mut Cancel,
     ) -> Result<Self, NotApplied> {
-        let trial = Self::open(bus).await.map_err(|reason| NotApplied {
+        let client = Client::open(bus).await.map_err(|reason| NotApplied {
             reason,
             undone: Ok(()),
             has_helper_failed: false,
         })?;
-        // Longer than the helper waits for polkit, networkd and resolved, so that it can still
-        // say what went wrong. This is for all attempts together.
-        let limit = bus.timeouts.authorize + 3 * trial.call_timeout;
-        let apply = within(HELPER, limit, trial.apply(link, profile, events));
-        match cancel.before(apply).await {
-            Ok(()) => Ok(trial),
+        match client.apply(bus, link, profile, events, cancel).await {
+            Ok(()) => Ok(Self(client)),
             // The call goes on without netui, and polkit may still be asking.
             Err(reason) if reason.is_unconfirmed() || matches!(reason, BackendError::Canceled) => {
-                let undone = trial.revert().await;
+                let undone = Self(client).revert().await;
                 Err(NotApplied {
                     reason,
                     undone,
@@ -97,7 +98,7 @@ impl Trial {
                 })
             }
             Err(reason) => {
-                trial.close().await;
+                client.close().await;
                 Err(NotApplied {
                     undone: Ok(()),
                     has_helper_failed: !matches!(
@@ -113,7 +114,35 @@ impl Trial {
         }
     }
 
-    async fn open(bus: &Bus) -> Result<Self, BackendError> {
+    /// The profile stays in use. Only `Ok` means that. After an error that
+    /// [`BackendError::is_unconfirmed`], it may or may not.
+    ///
+    /// Returns the connection, on which the profile can be removed. polkit then knows the caller
+    /// already.
+    pub async fn keep(self) -> Result<Client, BackendError> {
+        let Self(client) = self;
+        let keep = async { client.helper.keep().await.map_err(failure) };
+        match within(HELPER, client.call_timeout, keep).await {
+            Ok(()) => Ok(client),
+            Err(error) => {
+                // If the helper has not kept it, it undoes it now.
+                client.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The previous settings are back. Only `Ok` means that they are.
+    pub async fn revert(self) -> Result<(), BackendError> {
+        let Self(client) = self;
+        let result = client.helper.revert().await.map_err(failure);
+        client.close().await;
+        result
+    }
+}
+
+impl Client {
+    pub async fn open(bus: &Bus) -> Result<Self, BackendError> {
         let call_timeout = bus.timeouts.call;
         // `Revert` waits for networkd and resolved, each for as long as one call may take.
         let connection = bus.connect(3 * call_timeout).await?;
@@ -127,27 +156,63 @@ impl Trial {
 
     async fn apply(
         &self,
+        bus: &Bus,
         link: &Link,
         profile: &Profile,
         events: &mpsc::Sender<BackendEvent>,
+        cancel: &mut Cancel,
     ) -> Result<(), BackendError> {
-        let mut attempt = 1;
-        loop {
-            match self.call_apply(link, profile).await.map_err(failure) {
-                Err(BackendError::HelperStopping) if attempt < ATTEMPTS => attempt += 1,
-                result => return result,
+        let call = move || self.call_apply(link, profile);
+        self.authorized(bus, call, events, cancel).await
+    }
+
+    /// Takes the profile of `link` out of use for good. Can mean that a person types a password.
+    ///
+    /// Nothing can take this back. If the user cancels, closing the connection only ends the
+    /// question for a password. So after that, as after an error that
+    /// [`BackendError::is_unconfirmed`], the profile may be gone or not.
+    pub async fn remove(
+        self,
+        bus: &Bus,
+        link: &Link,
+        events: &mpsc::Sender<BackendEvent>,
+        cancel: &mut Cancel,
+    ) -> Result<(), BackendError> {
+        let interface = link.interface().as_str();
+        let call = || self.helper.remove(interface, ssid(link));
+        let result = self.authorized(bus, call, events, cancel).await;
+        self.close().await;
+        result
+    }
+
+    /// Makes a call that polkit has to allow first, again if the helper is stopping.
+    async fn authorized<F: Future<Output = zbus::Result<()>>>(
+        &self,
+        bus: &Bus,
+        call: impl Fn() -> F,
+        events: &mpsc::Sender<BackendEvent>,
+        cancel: &mut Cancel,
+    ) -> Result<(), BackendError> {
+        let attempts = async {
+            let mut attempt = 1;
+            loop {
+                match call().await.map_err(failure) {
+                    Err(BackendError::HelperStopping) if attempt < ATTEMPTS => attempt += 1,
+                    result => return result,
+                }
+                let message = format!(
+                    "[Profile] {HELPER} was stopping, trying again ({attempt} of {ATTEMPTS})"
+                );
+                let _ = events.send(BackendEvent::Log(message)).await;
             }
-            let message =
-                format!("[Profile] {HELPER} was stopping, trying again ({attempt} of {ATTEMPTS})");
-            let _ = events.send(BackendEvent::Log(message)).await;
-        }
+        };
+        // Longer than the helper waits for polkit, networkd and resolved, so that it can still
+        // say what went wrong. This is for all attempts together.
+        let limit = bus.timeouts.authorize + 3 * self.call_timeout;
+        cancel.before(within(HELPER, limit, attempts)).await
     }
 
     async fn call_apply(&self, link: &Link, profile: &Profile) -> zbus::Result<()> {
-        let ssid = match link {
-            Link::Wifi { ssid, .. } => ssid.as_str().as_bytes(),
-            Link::Ethernet { .. } => &[],
-        };
         let (address, gateway, prefix) = match profile.address {
             Some(address) => (
                 address.address().octets().to_vec(),
@@ -165,7 +230,7 @@ impl Trial {
         self.helper
             .apply(
                 link.interface().as_str(),
-                ssid,
+                ssid(link),
                 &address,
                 &gateway,
                 prefix,
@@ -175,25 +240,16 @@ impl Trial {
             .await
     }
 
-    /// The profile stays in use. Only `Ok` means that. After an error that
-    /// [`BackendError::is_unconfirmed`], it may or may not.
-    pub async fn keep(self) -> Result<(), BackendError> {
-        let keep = async { self.helper.keep().await.map_err(failure) };
-        let result = within(HELPER, self.call_timeout, keep).await;
-        // If the helper has not kept it, it undoes it now.
-        self.close().await;
-        result
-    }
-
-    /// The previous settings are back. Only `Ok` means that they are.
-    pub async fn revert(self) -> Result<(), BackendError> {
-        let result = self.helper.revert().await.map_err(failure);
-        self.close().await;
-        result
-    }
-
-    async fn close(self) {
+    pub async fn close(self) {
         let _ = self.connection.close().await;
+    }
+}
+
+/// As the helper takes it: empty on Ethernet.
+fn ssid(link: &Link) -> &[u8] {
+    match link {
+        Link::Wifi { ssid, .. } => ssid.as_str().as_bytes(),
+        Link::Ethernet { .. } => &[],
     }
 }
 
