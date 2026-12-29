@@ -8,7 +8,7 @@ mod broker;
 mod daemon;
 mod mocks;
 
-use std::{fs, future::Future, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs, future::Future, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 use futures_util::StreamExt;
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -281,6 +281,14 @@ impl Fixture {
     /// The names in netui's directory.
     fn files(&self) -> Vec<String> {
         self.directories.names("run")
+    }
+
+    /// Makes `.swap` one that the helper cannot remove: it removes only files and links.
+    fn block_swap(&self) -> PathBuf {
+        let swap = self.directories.path(&format!("run/{HOME_SWAP}"));
+        fs::create_dir_all(swap.join("directory")).unwrap();
+        fs::set_permissions(&swap, fs::Permissions::from_mode(0o755)).unwrap();
+        swap
     }
 
     fn is_on_trial(&self) -> bool {
@@ -1188,10 +1196,7 @@ async fn a_recovery_that_fails_halfway_is_loaded() {
     let before = fixture.system.text("wlan0");
     fixture.caller().await.apply_dns(NEW).await.unwrap();
     helper.crash(&fixture).await;
-    // The helper removes only files and links.
-    let swap = fixture.directories.path(&format!("run/{HOME_SWAP}"));
-    fs::create_dir_all(swap.join("directory")).unwrap();
-    fs::set_permissions(&swap, fs::Permissions::from_mode(0o755)).unwrap();
+    let swap = fixture.block_swap();
     fs::write(swap.join("not-kept"), "").unwrap();
     fixture.system.take_log();
 
@@ -1211,6 +1216,130 @@ async fn a_recovery_that_fails_halfway_is_loaded() {
     let _helper = fixture.start().await;
     assert_eq!(fixture.system.text("wlan0"), before);
     assert!(fixture.files().is_empty());
+}
+
+/// What the caller gets after a removal like the ones below, following what became of the profile.
+fn left_after_removal() -> String {
+    format!(
+        "Some files of the profile are left: Cannot remove {HOME_SWAP}/directory: \
+         Is a directory (os error 21)"
+    )
+}
+
+/// Like the recovery above. The caller learns that the profile no longer applies.
+#[tokio::test]
+async fn a_removal_that_fails_halfway_is_loaded() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.keep_old().await;
+    let swap = fixture.block_swap();
+    let caller = fixture.caller().await;
+
+    let told = format!("The profile no longer applies. {}", left_after_removal());
+    let loaded = [
+        "reload",
+        "reset with wlan0=opportunistic eth0=opportunistic",
+    ];
+    // The second time, it is out of use from the start.
+    for _ in 0..2 {
+        let result = caller.helper.remove("wlan0", b"Home").await;
+        assert_eq!(message(result), told);
+        assert_eq!(fixture.system.text("wlan0"), before);
+        assert_eq!(fixture.system.take_systemd_log(), loaded);
+        assert_eq!(fixture.files(), [HOME_DIRECTORY, HOME_SWAP]);
+    }
+
+    // It does not get in the way of another profile.
+    let cable = fixture.system.text("eth0");
+    let ethernet = Change {
+        interface: "eth0",
+        ssid: &[],
+        ..STRICT
+    };
+    caller.apply(ethernet).await.unwrap();
+    assert_ne!(fixture.system.text("eth0"), cable);
+    assert_eq!(
+        message(caller.helper.remove("wlan0", b"Home").await),
+        "Another change has not been kept or undone yet"
+    );
+    caller.helper.revert().await.unwrap();
+    assert_eq!(fixture.system.text("eth0"), cable);
+    assert_eq!(fixture.files(), [HOME_DIRECTORY, HOME_SWAP]);
+
+    // The next helper cannot finish it either, and the one after that can.
+    helper.crash(&fixture).await;
+    let helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert_eq!(fixture.files(), [HOME_DIRECTORY, HOME_SWAP]);
+    helper.crash(&fixture).await;
+    fs::remove_dir_all(swap).unwrap();
+    let _helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert!(fixture.files().is_empty());
+}
+
+#[tokio::test]
+async fn a_removal_that_failed_halfway_can_be_finished_by_another() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.keep_old().await;
+    let swap = fixture.block_swap();
+    let caller = fixture.caller().await;
+    assert!(caller.helper.remove("wlan0", b"Home").await.is_err());
+
+    fs::remove_dir_all(swap).unwrap();
+    caller.helper.remove("wlan0", b"Home").await.unwrap();
+    assert_eq!(fixture.system.text("wlan0"), before);
+    assert!(fixture.files().is_empty());
+}
+
+#[tokio::test]
+async fn a_profile_that_cannot_be_taken_out_of_use_is_not_loaded() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    fixture.keep_old().await;
+    let caller = fixture.caller().await;
+    let directory = fixture.directories.path("run");
+    let set_mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode));
+
+    set_mode(0o555).unwrap();
+    let result = caller.helper.remove("wlan0", b"Home").await;
+    set_mode(0o755).unwrap();
+    let told = format!("Cannot remove {HOME}: Permission denied (os error 13)");
+    assert_eq!(message(result), told);
+    assert!(fixture.system.take_systemd_log().is_empty());
+    assert_eq!(fixture.dns(), ["9.9.9.9"]);
+    assert_eq!(fixture.files(), [HOME, HOME_DIRECTORY]);
+
+    caller.helper.remove("wlan0", b"Home").await.unwrap();
+    assert!(fixture.files().is_empty());
+}
+
+#[tokio::test]
+async fn the_helper_starts_over_if_half_a_removal_cannot_be_loaded() {
+    let fixture = Fixture::new().await;
+    let helper = fixture.start().await;
+    let before = fixture.system.text("wlan0");
+    fixture.keep_old().await;
+    fixture.block_swap();
+    let caller = fixture.caller().await;
+
+    let failure = Failure::AccessDenied("Access denied".into());
+    fixture.system.state().reload_failures.push(failure);
+    let told = format!(
+        "The profile may still apply: systemd-networkd: \
+         org.freedesktop.DBus.Error.AccessDenied: Access denied. {}",
+        left_after_removal()
+    );
+    let result = caller.helper.remove("wlan0", b"Home").await;
+    assert_eq!(message(result), told);
+    assert!(helper.ended().await.is_err());
+    assert_eq!(fixture.dns(), ["9.9.9.9"]);
+
+    let _helper = fixture.start().await;
+    assert_eq!(fixture.system.text("wlan0"), before);
 }
 
 /// The change itself cannot be loaded, and neither can what was there before.
@@ -1537,6 +1666,35 @@ async fn the_caller_is_told_if_resolved_does_not_start_over_after_going_back() {
         assert_eq!(fixture.system.take_log(), ["reload", &reset]);
         assert!(!fixture.files().contains(&HOME_SWAP.into()));
     }
+}
+
+#[tokio::test]
+async fn the_caller_is_told_if_resolved_does_not_start_over_after_half_a_removal() {
+    let fixture = Fixture::new().await;
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..LIMITS
+    };
+    let helper = fixture.start_with(limits).await;
+    let caller = strict_with_off_on_trial(&fixture).await;
+    caller.helper.keep().await.unwrap();
+    fixture.block_swap();
+
+    fixture.system.state().reset_failures = 1;
+    let told = format!(
+        "The previous settings of wlan0 are back, but DNS queries may stay unencrypted: \
+         {RESET_REFUSED}. {}",
+        left_after_removal()
+    );
+    let result = caller.helper.remove("wlan0", b"Home").await;
+    assert_eq!(message(result), told);
+
+    // The helper goes on, and tries again before it ends.
+    assert_eq!(message(caller.helper.keep().await), NO_TRIAL);
+    assert_eq!(fixture.system.take_systemd_log(), ["reload"]);
+    helper.ended().await.unwrap();
+    let reset = "reset with wlan0=opportunistic eth0=opportunistic";
+    assert_eq!(fixture.system.take_log(), ["reload", reset]);
 }
 
 /// As long as resolved refuses, systemd has to start the helper again and again.

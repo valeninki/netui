@@ -49,6 +49,9 @@ pub enum Error {
     NotKeptYet,
     #[error("There is no change to keep or undo")]
     NothingToKeep,
+    /// The profile is out of use, but networkd may still have it loaded.
+    #[error("Some files of the profile are left: {0}")]
+    Leftovers(Box<Self>),
 }
 
 /// The `.network` file that a link uses without netui. The caller has made sure that these
@@ -273,8 +276,9 @@ impl Store {
 
     /// Takes a profile out of use for good. The user's own file applies again.
     ///
-    /// Returns whether networkd has to load the files. A removal that fails halfway is
-    /// finished by the next change or `recover`.
+    /// Returns whether networkd has to load the files. It has to after [`Error::Leftovers`] as
+    /// well, and the next change or `recover` finishes such a removal. After any other error, the
+    /// profile is as before.
     pub fn remove(&mut self, link: &Link) -> Result<bool, Error> {
         let names = Names::new(link);
         let found = self.look(&names)?;
@@ -284,7 +288,8 @@ impl Store {
         if found.is_linked {
             self.directory.remove_file(&names.file)?;
         }
-        let has_leftovers = self.settle(&names)?;
+        let settled = self.settle(&names);
+        let has_leftovers = settled.map_err(|error| Error::Leftovers(error.into()))?;
         Ok(found.is_linked || has_leftovers)
     }
 

@@ -125,6 +125,13 @@ pub enum Error {
         interface: String,
         source: Box<Error>,
     },
+    /// A removal that failed halfway, after networkd was told to load the files.
+    #[error("{state}. {leftovers}")]
+    HalfRemoved {
+        /// Whether the profile still applies.
+        state: String,
+        leftovers: store::Error,
+    },
     #[error("netui-helper is already running")]
     AlreadyRunning,
     #[error("D-Bus: {}", bus_error::text(.0))]
@@ -438,7 +445,8 @@ async fn overdue(trial: &mut Option<Trial>) {
 
 /// Why a request was not carried out.
 enum Failure {
-    /// The helper can go on. What was asked for is not in use, or it is [`Error::NotReset`].
+    /// The helper can go on. What was asked for is not in use, or it is [`Error::NotReset`] or
+    /// [`Error::HalfRemoved`].
     Refused(Error),
     /// networkd may be using something else than the files say. The helper has to start over.
     Unfinished(Error),
@@ -622,11 +630,28 @@ impl Worker {
         if self.trial.is_some() {
             return Err(Error::Busy.into());
         }
-        if self.store.remove(link)? {
-            let changed = std::slice::from_ref(link);
-            self.load(changed).await?;
+        let changed = std::slice::from_ref(link);
+        match self.store.remove(link) {
+            Ok(true) => self.load(changed).await,
+            Ok(false) => Ok(()),
+            // It is out of use all the same. The caller has to know both what is left and what
+            // came of loading the files.
+            Err(leftovers @ store::Error::Leftovers(_)) => {
+                let half_removed = |state| Error::HalfRemoved { state, leftovers };
+                Err(match self.load(changed).await {
+                    Ok(()) => {
+                        Failure::Refused(half_removed("The profile no longer applies".into()))
+                    }
+                    Err(Failure::Refused(error)) => {
+                        Failure::Refused(half_removed(error.to_string()))
+                    }
+                    Err(Failure::Unfinished(error)) => Failure::Unfinished(half_removed(format!(
+                        "The profile may still apply: {error}"
+                    ))),
+                })
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     fn keep(&mut self, caller: &OwnedUniqueName) -> Result<(), Failure> {

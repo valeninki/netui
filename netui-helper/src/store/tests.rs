@@ -409,7 +409,7 @@ fn prepared(kept: Option<Profile>, tried: Option<Profile>) -> (Directories, Load
     (directories, loaded)
 }
 
-const INTERRUPTED: [Interrupted; 11] = [
+const INTERRUPTED: [Interrupted; 13] = [
     Interrupted {
         name: "apply the first version",
         prepare: || prepared(None, None),
@@ -443,6 +443,26 @@ const INTERRUPTED: [Interrupted; 11] = [
     Interrupted {
         name: "remove",
         prepare: || prepared(Some(old()), None),
+        work: |_, store| store.remove(&home()).map(drop),
+    },
+    Interrupted {
+        name: "remove with an old version that is left",
+        prepare: || {
+            let (directories, loaded) = prepared(Some(old()), Some(new()));
+            let (kept, _) = stop::after(1, || directories.open().keep(&home()));
+            kept.unwrap();
+            (directories, loaded)
+        },
+        work: |_, store| store.remove(&home()).map(drop),
+    },
+    Interrupted {
+        name: "remove after a removal that failed halfway",
+        prepare: || {
+            let (directories, loaded) = prepared(Some(old()), None);
+            let (removed, _) = stop::after(1, || directories.open().remove(&home()));
+            removed.unwrap_err();
+            (directories, loaded)
+        },
         work: |_, store| store.remove(&home()).map(drop),
     },
     Interrupted {
@@ -491,7 +511,8 @@ fn is_on_trial(directories: &Directories) -> bool {
 
 /// Wherever a change is stopped, and wherever the recovery after it is stopped too: networkd
 /// never finds a part of a version, the last kept version comes back, and networkd is told if
-/// it may have loaded something else. The same goes for a recovery that fails there and goes on.
+/// it may have loaded something else. The same goes for a recovery or a removal that fails there
+/// and goes on.
 #[test]
 fn every_change_can_be_stopped_anywhere() {
     for case in INTERRUPTED {
@@ -526,11 +547,19 @@ fn stop_and_recover(
         );
         let (directories, networkd) = (case.prepare)();
 
-        let (_, is_work_stopped) = stop::after(changes, || {
+        let (result, is_work_stopped) = stop::after(changes, || {
             (case.work)(&directories, &mut directories.open())
         });
         let stopped = directories.loaded();
         assert!(versions.contains(&&stopped), "{context}: {stopped:?}");
+        // Then networkd is told right away, and not only after the next recovery.
+        let is_half_removed =
+            case.name.starts_with("remove") && result.is_err() && stopped.is_empty();
+        assert_eq!(
+            matches!(result, Err(Error::Leftovers(_))),
+            is_half_removed,
+            "{context}: {result:?}"
+        );
         let expected = if is_on_trial(&directories) {
             kept
         } else {
