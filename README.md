@@ -13,8 +13,8 @@ A lightweight, keyboard-driven Terminal User Interface (TUI) network manager bui
 `netui` keeps each responsibility small and explicit:
 
 - **Wi-Fi association and scanning:** direct IWD D-Bus integration through `net.connman.iwd`.
-- **Interface and link tracking:** systemd-networkd D-Bus data, supplemented by sysfs where appropriate.
-- **DNS and DNS-over-TLS:** systemd-resolved through `org.freedesktop.resolve1`.
+- **Interface and link tracking:** systemd-networkd over D-Bus.
+- **DNS and DNS-over-TLS:** systemd-resolved through `org.freedesktop.resolve1`, and on links that systemd-networkd manages, the profile.
 - **Profile management:** profiles are kept as files for systemd-networkd until you reboot. netui reads the ones that were kept before it started, and shows them in the editor.
 
 The application does not require or invoke NetworkManager.
@@ -22,12 +22,13 @@ The application does not require or invoke NetworkManager.
 ## Features
 
 - Dual-pane layout for active connections and network interfaces.
-- Keyboard-first navigation, connection actions, and session-profile editing.
+- Keyboard-first navigation and connection actions.
+- Profiles for networks and Ethernet links: a static IPv4 address, DNS servers and DNS-over-TLS. A changed profile is undone unless you confirm it.
 - Direct IWD scanning and association with non-fatal handling for disabled Wi-Fi adapters.
-- Privacy-first address formatting: link-local IPv6 (`fe80::/10`) addresses are always hidden to avoid EUI-64 MAC-address leakage.
-- Live IPv6 display toggle with only non-link-local IPv6 addresses shown when enabled.
+- Link-local IPv6 (`fe80::/10`) addresses are always hidden, because they often contain the MAC address. A global IPv6 address can contain it too, and is shown while the IPv6 display is on.
+- IPv6 display on and off with one key.
 - Clean `[LOOP]` classification and neutral loopback state for loopback interfaces.
-- DNS-over-TLS policy control through systemd-resolved.
+- DNS-over-TLS off, strict or as the system has it. netui says so if it cannot confirm that lookups are encrypted.
 - No core dumps, so that a crash cannot write a passphrase to disk.
 - Clamped single-line status footer with responsive, styled keybind badges.
 - Backend errors are contained in the TUI state rather than leaking D-Bus failures into the terminal.
@@ -36,14 +37,19 @@ The application does not require or invoke NetworkManager.
 
 | Key | Action |
 | --- | --- |
-| `q` / `Esc` / `Ctrl+C` | Quit |
+| `q` / `Ctrl+C` | Quit. A change that you have not kept is undone first |
+| `Esc` | Cancel the running action or close the dialog; otherwise quit |
 | `Tab` | Switch pane |
 | `↑` / `↓` or `j` / `k` | Navigate items |
-| `Enter` | Activate / connect selected item |
-| `e` | Edit session profile |
-| `d` | Forget selected Wi-Fi network and its profile |
+| `Enter` | Connect to the selected network, or disconnect from it after a question |
+| `e` | Edit the profile of the selected network or Ethernet link |
+| `d` | Forget the selected Wi-Fi network and its profile, after a question |
 | `l` | Show the log; `Esc` or `l` closes it |
 | `6` | Toggle IPv6 display |
+
+In a question, `y` means yes and `n` or `Esc` means no. In the editor, `Tab` or `↑` / `↓` change the
+field, `←` / `→` or `Space` change a choice, `Enter` saves and `Esc` cancels. A network that is not
+connected gets its profile when you connect to it.
 
 ## Building And Installation
 
@@ -63,13 +69,13 @@ nix develop -c cargo run
 
 ### Cargo
 
-Install the Rust toolchain and D-Bus development headers, then build an optimized binary:
+With a stable Rust toolchain, build an optimized binary:
 
 ```sh
 cargo build --release
 ```
 
-The binary is written to `target/release/netui`.
+The binary is written to `target/release/netui`. The tests also need `dbus-daemon` and `dbus-broker`.
 
 ### The helper
 
@@ -135,7 +141,33 @@ The script installs only the helper, not netui:
 - `systemd-networkd`
 - `systemd-resolved`
 
-The application uses the system D-Bus. Wi-Fi association requires an active IWD service; DNS-over-TLS controls require an active systemd-resolved service.
+netui uses the system D-Bus. It never starts one of these services: it shows less while one is
+missing, and notices once that runs.
+
+**Groups.** iwd answers only root and members of the group that its D-Bus policy names. That is `wheel` or
+`netdev`, depending on the distribution. Without that, netui shows no Wi-Fi networks.
+
+**Passwords.** polkit asks for the password of an administrator before a profile changes. Without a
+graphical agent, for example over SSH, run `pkttyagent --process $(pgrep -n -x netui)` in a second
+terminal first.
+
+**wpa_supplicant.** If it runs in place of iwd, netui lists its networks and can forget saved ones. It
+can neither connect nor disconnect. For that, netui needs iwd.
+
+### Known limits
+
+- Profiles last until you reboot. Permanent settings belong in your own files for `systemd-networkd`.
+- Profiles set IPv4 only. The IPv6 settings of your own file stay.
+- DNS servers cannot have a name for their certificate, as in `9.9.9.9#dns.quad9.net`. In strict mode,
+  the certificate has to be valid for the address.
+- A profile with an address needs a file of yours without one. netui says which file is in the way.
+- A drop-in that you add to your own file later counts for a kept profile only once you save that again.
+- Saving or removing a profile makes `systemd-networkd` load all of its files, also changes of yours
+  that it had not loaded yet.
+- iwd has to know an 802.1X network such as eduroam already. netui can join it, but not set it up.
+- On a link that networkd does not manage, you have 25 seconds to type the password for a DNS-over-TLS
+  mode. That is a limit of systemd-resolved.
+- Hidden networks cannot be joined for the first time.
 
 ## License
 

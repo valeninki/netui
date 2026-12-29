@@ -80,8 +80,6 @@
             version = "0.1.0";
             src = craneLib.cleanCargoSource ./.;
             strictDeps = true;
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.dbus ];
           };
           # The tests start a private bus of each kind. dbus-broker is for Linux only.
           testInputs = [ pkgs.dbus ]
@@ -138,7 +136,6 @@
               pkgs.rust-analyzer
               pkgs.cargo-audit
               pkgs.gcc
-              pkgs.pkg-config
             ] ++ testInputs;
           };
 
