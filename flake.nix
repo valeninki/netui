@@ -124,6 +124,7 @@
           };
 
           checks = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            dist-files = import ./tests/dist-files.nix { inherit pkgs netui-helper; };
             netui-helper-vm = import ./tests/vm/netui-helper.nix {
               inherit pkgs;
               module = self.nixosModules.default;

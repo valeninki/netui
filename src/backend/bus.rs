@@ -266,7 +266,19 @@ impl Cancel {
 mod tests {
     use std::time::Duration;
 
-    use super::{Timeouts, has_answered};
+    use super::{NETWORK_FILES, Timeouts, has_answered};
+
+    #[test]
+    fn the_helper_knows_the_same_directories_of_networkd() {
+        let helper = include_str!("../../netui-helper/src/main.rs");
+        let list = helper
+            .split_once("const NETWORKD: [&str; 4] = [")
+            .unwrap()
+            .1;
+        let list = list.split_once("];").unwrap().0;
+        let directories: Vec<_> = list.split('"').skip(1).step_by(2).collect();
+        assert_eq!(directories, NETWORK_FILES);
+    }
 
     #[test]
     fn a_gateway_has_answered_once_its_hardware_address_is_known() {

@@ -53,7 +53,7 @@ impl PrivateBus {
     }
 
     /// `more` goes into the configuration of the bus.
-    fn start_in(directory: PathBuf, more: &str) -> Self {
+    pub(super) fn start_in(directory: PathBuf, more: &str) -> Self {
         let config = directory.join("bus.conf");
         std::fs::write(
             &config,

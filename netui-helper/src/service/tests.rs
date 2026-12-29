@@ -6,6 +6,7 @@ mod attacker;
 mod broker;
 #[path = "../../../src/behavior_tests/mock_bus/daemon.rs"]
 mod daemon;
+mod dist;
 mod mocks;
 
 use std::{fs, future::Future, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
