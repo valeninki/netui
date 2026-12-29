@@ -141,6 +141,18 @@
               pkgs.pkg-config
             ] ++ testInputs;
           };
+
+          # For coverage and mutation tests by hand, `nix develop .#mutants`. A shell of its own, so
+          # that the usual one needs no more downloads.
+          devShells.mutants = (craneLib.overrideToolchain (rustToolchain.override {
+            extensions = [ "llvm-tools-preview" ];
+          })).devShell {
+            inputsFrom = [ netui ];
+            packages = [
+              pkgs.cargo-llvm-cov
+              pkgs.cargo-mutants
+            ] ++ testInputs;
+          };
         })
     // {
       nixosModules = {

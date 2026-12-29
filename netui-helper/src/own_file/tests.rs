@@ -123,6 +123,26 @@ fn a_file_elsewhere_is_refused() {
     }
 }
 
+/// It could set an address, which the profile would then not replace.
+#[test]
+fn a_drop_in_that_cannot_be_read_is_an_error() {
+    // Neither is what its name says: a file as the directory, and a directory as a drop-in.
+    for (name, unreadable) in [
+        ("etc/20-wifi.network.d", "etc/20-wifi.network.d"),
+        (
+            "etc/20-wifi.network.d/a.conf/b",
+            "etc/20-wifi.network.d/a.conf",
+        ),
+    ] {
+        let directories = directories("");
+        directories.write(name, "");
+        match find(&directories, WIFI).unwrap_err() {
+            Error::Unreadable { path, .. } => assert_eq!(path, directories.path(unreadable)),
+            error => panic!("{error}"),
+        }
+    }
+}
+
 #[test]
 fn a_file_that_is_gone_is_an_error() {
     let directories = TestDirectories::new();
@@ -326,6 +346,11 @@ fn dhcp_is_read_as_networkd_does() {
     ] {
         let text = format!("[Network]\nDHCP={value}\n");
         assert_eq!(base(&text).dhcp, expected, "{value}");
+        // The last one counts.
+        for before in ["yes", "no"] {
+            let text = format!("[Network]\nDHCP={before}\nDHCP={value}\n");
+            assert_eq!(base(&text).dhcp, expected, "{before} {value}");
+        }
         // Lines that networkd does not understand are ignored.
         let text = format!("[Network]\nDHCP={value}\nDHCP=\nDHCP=IPv4\nDHCP=maybe\n");
         assert_eq!(base(&text).dhcp, expected, "{value}");

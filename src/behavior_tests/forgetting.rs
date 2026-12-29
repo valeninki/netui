@@ -825,6 +825,30 @@ async fn a_kept_mode_that_is_refused_leaves_that_of_the_other_network() {
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
 }
 
+/// The profile may still be there, so netui must not say that it is gone.
+#[tokio::test]
+async fn a_directory_that_cannot_be_read_is_not_an_empty_one() {
+    let mut session = Session::with_home(Setup::default(), Script::default(), STRICT).await;
+    session.connect_and_keep("home").await;
+    let profiles = session.private.location().1.join("run");
+    let allow = |mode| fs::set_permissions(&profiles, Permissions::from_mode(mode)).expect("mode");
+    allow(0o000);
+    let is_root = fs::read_dir(&profiles).is_ok();
+
+    session.forget("home").await;
+
+    // Or the directory cannot be removed after the test.
+    allow(0o755);
+    if is_root {
+        return;
+    }
+    let shown = "Error: Not confirmed that the profile of home was removed on wlan3: backend \
+                 operation failed: cannot look for a kept profile: Permission denied (os error \
+                 13). Network forgotten";
+    assert_eq!(session.status(), (shown, true));
+    assert_eq!(session.profile_of("home"), Some(STRICT.profile()));
+}
+
 /// Someone can take minutes to type the password for the profile on another adapter.
 #[tokio::test]
 async fn netui_looks_at_a_mode_again_right_before_resetting_it() {

@@ -1138,6 +1138,29 @@ async fn invalid_arguments_are_refused_before_anyone_is_asked() {
     assert!(fixture.files().is_empty());
 }
 
+#[tokio::test]
+async fn each_mode_has_its_own_number() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    for (dns_over_tls, expected) in [
+        (0, None),
+        (1, Some("DNSOverTLS=no")),
+        (2, Some("DNSOverTLS=yes")),
+    ] {
+        let change = Change {
+            dns_servers: &[&OLD],
+            dns_over_tls,
+            ..STRICT
+        };
+        caller.apply(change).await.unwrap();
+        let text = fixture.system.text("wlan0");
+        let mode = text.lines().find(|line| line.starts_with("DNSOverTLS="));
+        assert_eq!(mode, expected);
+        caller.helper.revert().await.unwrap();
+    }
+}
+
 /// Bytes for an IPv4 address, often as many as it needs.
 fn ip_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![

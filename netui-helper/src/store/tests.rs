@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fs,
+    net::Ipv4Addr,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
@@ -1031,6 +1032,42 @@ fn text_that_is_too_large_is_not_read() {
     let written = fs::read_to_string(&text).unwrap();
     fs::write(&text, format!("{written}{}", "#".repeat(1 << 20))).unwrap();
     assert!(matches!(read(&directories), Err(super::Unread::TooLarge)));
+}
+
+#[test]
+fn the_longest_text_is_not_too_large() {
+    let ip = |last| Ipv4Addr::new(192, 168, 199, last);
+    let longest = Profile {
+        address: Some(StaticAddress::new(ip(201), 24, ip(202)).unwrap()),
+        dns_servers: DnsServers::new((201..=208).map(ip).collect()).unwrap(),
+        dns_over_tls: DnsOverTlsMode::Strict,
+    };
+    let link = Link::Wifi {
+        interface: InterfaceName::new("wlp0s20f3u1u4i5").unwrap(),
+        // Each of these is written as five characters.
+        ssid: Ssid::new(&[b'"'; 32]).unwrap(),
+    };
+    let base = Base {
+        dhcp: Dhcp::Yes,
+        route_metric: Some(u32::MAX),
+    };
+    let length = file::write(&link, &longest, base).len();
+    assert!(length < 1000, "{length}");
+}
+
+/// Only root can change what is there, but netui must not follow a link to somewhere else.
+#[test]
+fn what_is_not_a_directory_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    let directory = directories.at(HOME_DIRECTORY);
+    fs::rename(&directory, directories.at("real")).unwrap();
+    symlink("real", &directory).unwrap();
+    let is_refused = || matches!(read(&directories), Err(super::Unread::Unexpected(_)));
+    assert!(is_refused());
+
+    fs::remove_file(&directory).unwrap();
+    fs::write(&directory, "").unwrap();
+    assert!(is_refused());
 }
 
 #[test]
