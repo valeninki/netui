@@ -1,7 +1,7 @@
-# netui-helper with the real systemd, networkd, resolved, polkit, iwd and dbus-broker, on
-# simulated Wi-Fi with two access points. One part is about netui itself. It runs in the Nix
-# sandbox, needs KVM and cannot reach the host's network. It takes about 20 minutes, as it
-# waits for the real time limits of the helper.
+# netui-helper and netui with the real systemd, networkd, resolved, polkit, iwd and dbus-broker,
+# on simulated Wi-Fi with two access points. It runs in the Nix sandbox, needs KVM and cannot
+# reach the host's network. It takes about 25 minutes, as it waits for the real time limits of
+# the helper.
 #
 #   nix build -L .#checks.x86_64-linux.netui-helper-vm
 { pkgs, module }:
@@ -246,8 +246,13 @@ pkgs.testers.runNixOSTest {
         def screen(self):
             return machine.succeed(f"{tmux} capture-pane -p -J -t {self.name}")
 
-        def wait_screen(self, text):
-            machine.wait_until_succeeds(f"{tmux} capture-pane -p -J -t {self.name} | grep -qF '{text}'", timeout=60)
+        def wait_screen(self, text, timeout=60):
+            """Shows the screen if the text does not come."""
+            for _ in range(timeout):
+                if text in self.screen():
+                    return
+                machine.sleep(1)
+            raise Exception(f"no {text!r}:\n{self.screen()}")
 
         def press(self, keys):
             machine.succeed(f"{tmux} send-keys -t {self.name} {keys}")
@@ -280,9 +285,12 @@ pkgs.testers.runNixOSTest {
         for unit in ["systemd-networkd", "systemd-resolved", "hostapd-ap", "dnsmasq-ap", "iwd", "multi-user.target"]:
             machine.wait_for_unit(unit)
 
-    def connect(ssid):
+    def find_network(ssid):
         # The path of a network has the numbers of the radio and the adapter before the name.
-        find = f"busctl tree --list net.connman.iwd | grep -E '/[0-9]+/[0-9]+/{ssid}_psk$'"
+        return f"busctl tree --list net.connman.iwd | grep -E '/[0-9]+/[0-9]+/{ssid}_psk$'"
+
+    def connect(ssid):
+        find = find_network(ssid)
         network = machine.wait_until_succeeds(f"iwctl station wlan0 scan >/dev/null 2>&1; {find}", timeout=60).strip()
         machine.wait_until_succeeds(f"busctl call net.connman.iwd {network} net.connman.iwd.Network Connect", timeout=60)
 
@@ -302,6 +310,10 @@ pkgs.testers.runNixOSTest {
         assert show("ActiveState") == "inactive"
         assert show("StartLimitIntervalUSec") == "0"
         assert show("Restart") == "on-failure"
+        action = machine.succeed("runuser -u bob -- pkaction --verbose --action-id dev.valentinus.netui1.change-profile")
+        print(action)
+        for who, answer in [("any", "auth_admin"), ("inactive", "auth_admin"), ("active", "auth_admin_keep")]:
+            assert re.search(f"implicit {who}: +{answer}\n", action), action
         print(machine.succeed("ls -ld /run/systemd/network || true"))
 
     with subtest("bus policy and polkit"):
@@ -550,11 +562,11 @@ pkgs.testers.runNixOSTest {
     class Netui(Caller):
         """netui itself, in the login session of carol."""
 
-        def __init__(self):
+        def __init__(self, shows="Home"):
             Caller.count += 1
             self.name = f"netui{Caller.count}"
             machine.succeed(f"{tmux} new-window -d -n {self.name} 'netui; echo ended with $?; sleep 3600'")
-            self.wait_screen("Home")
+            self.wait_screen(shows)
             self.pid = machine.succeed("pgrep -n -x netui").strip()
 
         def press_when_idle(self, key):
@@ -566,31 +578,122 @@ pkgs.testers.runNixOSTest {
                     return
             raise Exception(f"still busy:\n{self.screen()}")
 
-        def edit_home(self):
-            """Opens the editor, with the default settings."""
+        def select(self, name):
+            """Moves to the row of a connection."""
+            for _ in range(10):
+                if re.search(rf"> \[\S+\] +{name} ", self.screen()):
+                    return
+                self.press("Down")
+                machine.sleep(1)
+            raise Exception(f"no row for {name}:\n{self.screen()}")
+
+        def edit(self, name):
+            """Opens the editor. It shows the profile that netui knows about."""
             for _ in range(10):
                 self.press_when_idle("e")
                 screen = self.screen()
-                if "Connection Profile: Home on wlan0 " in screen:
+                if f"Connection Profile: {name} " in screen:
                     return
                 # Without an editor, Escape would quit.
                 if "Connection Profile: " in screen:
                     self.press("Escape")
                     machine.sleep(1)
                 self.press("Down")
-            raise Exception(f"no row for Home:\n{self.screen()}")
+            raise Exception(f"no row for {name}:\n{self.screen()}")
+
+        def edit_home(self):
+            self.edit("Home on wlan0")
+
+        def value(self, field):
+            """What the open editor shows, up to the first space."""
+            found = re.search(rf"{field} *: ([\w./]*)", self.screen())
+            assert found, f"no field {field}:\n{self.screen()}"
+            return found[1]
+
+        def assert_shows(self, address, gateway, dns, mode):
+            shown = [self.value(field) for field in ["Method", "IP address/CIDR", "Gateway", "DNS servers", "DoT mode"]]
+            assert shown == ["Static", address, gateway, dns, mode], shown
+
+        def fill(self, address="", gateway="", dns="", mode="Default"):
+            """Replaces what the editor shows, which has just been opened."""
+
+            def choose(field, value):
+                for _ in range(3):
+                    if self.value(field) == value:
+                        return
+                    self.press("Right")
+                    machine.sleep(1)
+                assert self.value(field) == value, self.screen()
+
+            def write(text):
+                self.press("-N 60 BSpace")
+                if text:
+                    self.press(f"-l '{text}'")
+                self.press("Down")
+
+            choose("Method", "Static" if address else "DHCP")
+            self.press("Down")
+            if address:
+                write(address)
+                write(gateway)
+            write(dns)
+            choose("DoT mode", mode)
+            print(self.screen())
+
+        def save(self, name, **settings):
+            self.edit(name)
+            self.fill(**settings)
+            self.press("Enter")
 
         def choose_strict(self):
-            self.edit_home()
-            for key in ["Down", "Down", "Right", "Right"]:
-                self.press(key)
-            machine.sleep(1)
-            print(self.screen())
-            self.press("Enter")
+            self.save("Home on wlan0", mode="Strict")
             self.wait_screen("Profile saved")
+
+        def wait_log(self, text):
+            """The log has the whole text of a status that the footer cuts off."""
+            self.press("l")
+            self.wait_screen("Log, newest last")
+            self.wait_screen(text)
+            print(self.screen())
+            self.press("l")
+            machine.sleep(1)
+
+        def quit(self):
+            self.press("q")
+            self.wait_screen("ended with 0")
 
         def connect(self):
             self.press_when_idle("Enter")
+
+    class Agent(Caller):
+        """pkttyagent for one process, in the login session of carol."""
+
+        def __init__(self, pid):
+            Caller.count += 1
+            self.name = f"agent{Caller.count}"
+            self.answered = 0
+            machine.succeed(f"{tmux} new-window -d -n {self.name} 'pkttyagent --process {pid}; sleep 3600'")
+            machine.sleep(2)
+
+        def type_password(self):
+            self.press("carol-password Enter")
+            self.answered += 1
+
+        def answer_until(self, netui, text):
+            """Types the password as often as it is asked for, until netui shows the text."""
+            for _ in range(60):
+                asked = machine.succeed(f"{tmux} capture-pane -p -J -S - -t {self.name}").count("Password:")
+                if asked > self.answered:
+                    self.type_password()
+                if text in netui.screen():
+                    return
+                machine.sleep(1)
+            raise Exception(f"no {text!r}:\n{netui.screen()}\n{self.screen()}")
+
+    def forget_passwords():
+        """polkit remembers them for some minutes."""
+        machine.execute("rm /run/allow-carol")
+        machine.succeed("systemctl restart polkit")
 
     def leave_home():
         machine.execute("iwctl station wlan0 disconnect")
@@ -603,6 +706,8 @@ pkgs.testers.runNixOSTest {
         return machine.succeed("cat /run/user/$(id -u carol)/netui/unkept-dot-wlan0 2>/dev/null || true").strip()
 
     with subtest("netui undoes a DoT mode where networkd does not manage the link"):
+        # The editor would show it, and it could not be used there.
+        hold(f"remove wlan0 {home}").stop()
         unmanaged = f"{d}/00-a-unmanaged.network"
         machine.succeed(f"printf '[Match]\nName=wlan0\n[Link]\nUnmanaged=yes\n' > {unmanaged}")
         machine.succeed("networkctl reload")
@@ -653,37 +758,78 @@ pkgs.testers.runNixOSTest {
             assert dot() == before, f"{end}: {dot()} instead of {before}"
             assert marker() == "", f"{end}: {marker()}"
             if end in ["n", "KILL"]:
-                netui.press("q")
-                netui.wait_screen("ended with 0")
+                netui.quit()
 
     with subtest("the undo of a signal does not ask for the password again"):
-        machine.succeed("rm /run/allow-carol")
+        forget_passwords()
         leave_home()
         machine.succeed("resolvectl dnsovertls wlan0 opportunistic")
         netui = Netui()
         netui.choose_strict()
-        machine.succeed(f"{tmux} new-window -d -n agent 'pkttyagent --process {netui.pid}; sleep 3600'")
-        machine.sleep(2)
+        agent = Agent(netui.pid)
         netui.connect()
-        machine.wait_until_succeeds(f"{tmux} capture-pane -p -J -t agent | grep -qF 'Password:'", timeout=60)
-        machine.succeed(f"{tmux} send-keys -t agent carol-password Enter")
+        agent.wait_screen("Password:")
+        agent.type_password()
         netui.wait_screen("Keep DoT strict on wlan0?")
         assert dot() == "yes"
         machine.succeed(f"kill -TERM {netui.pid}")
         netui.wait_screen("ended with")
         print(netui.screen())
-        print(machine.succeed(f"{tmux} capture-pane -p -J -t agent"))
+        print(agent.screen())
         assert dot() == "opportunistic" and marker() == "", f"{dot()} {marker()}"
         machine.succeed("resolvectl revert wlan0")
 
-    with subtest("saved defaults replace a profile that netui does not know about"):
+    with subtest("a password that is typed too late does nothing"):
+        # resolved gives up on polkit after 25 seconds, long before netui does. And polkit drops
+        # the question if the connection that has asked is closed, which netui relies on (K9).
+        for end in ["resolved gives up", "netui is gone"]:
+            forget_passwords()
+            leave_home()
+            assert dot() == "no"
+            netui = Netui()
+            netui.choose_strict()
+            agent = Agent(netui.pid)
+            netui.connect()
+            agent.wait_screen("Password:")
+            assert marker()
+            if end == "netui is gone":
+                machine.succeed(f"kill -KILL {netui.pid}")
+                netui.wait_screen("ended with 137")
+                machine.sleep(2)
+            else:
+                netui.wait_screen("Error: ", timeout=150)
+            print(netui.screen())
+            assert dot() == "no"
+            agent.type_password()
+            machine.sleep(5)
+            print(agent.screen())
+            assert "AUTHENTICATION COMPLETE" not in agent.screen()
+            assert dot() == "no", f"{end}: the late password has set the mode"
+            if end != "netui is gone":
+                netui.quit()
+            # The next one makes sure, and does not need a password for that.
+            netui = Netui()
+            for _ in range(30):
+                if marker() == "":
+                    break
+                machine.sleep(1)
+            print(netui.screen())
+            assert marker() == "" and dot() == "no", f"{end}: {dot()} {marker()}"
+            netui.quit()
+
+    with subtest("saved defaults replace a profile that was kept before"):
         machine.succeed(f"rm {unmanaged}")
         machine.succeed("networkctl reload")
+        machine.wait_until_fails("networkctl --json=short status wlan0 | grep -q '\"AdministrativeState\":\"unmanaged\"'", timeout=30)
         machine.succeed("touch /run/allow-carol")
-        machine.succeed(f"test -e {wifi_profile(home)}")
+        caller = hold(home_at(a))
+        caller.ok("keep")
+        caller.stop()
         leave_home()
         netui = Netui()
         netui.edit_home()
+        netui.assert_shows(a, "192.168.1.1", "192.168.1.1", "Default")
+        netui.fill()
         netui.press("Enter")
         netui.wait_screen("Profile saved")
         netui.connect()
@@ -701,12 +847,225 @@ pkgs.testers.runNixOSTest {
         netui.connect()
         netui.wait_screen("Keep the default settings on wlan0?")
         netui.press("y")
-        netui.wait_screen("the default settings kept on wlan0")
-        netui.press("q")
-        netui.wait_screen("ended with 0")
+        netui.wait_screen("profile removed")
+        print(netui.screen())
+        netui.quit()
+        machine.fail(f"test -e {wifi_profile(home)}")
         machine.sleep(3)
         assert not has_address("wlan0", a)
         wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+
+    c = "192.168.1.70/24"
+    c_settings = f"{c} via 192.168.1.1, DNS 192.168.1.1, DoT off"
+
+    with subtest("netui keeps a Wi-Fi profile, and the next netui knows it"):
+        machine.succeed("touch /run/allow-carol")
+        netui = Netui()
+        netui.save("Home on wlan0", address=c, gateway="192.168.1.1", dns="192.168.1.1", mode="Off")
+        # At once, because the network is connected.
+        netui.wait_screen(f"Keep {c_settings} on wlan0?")
+        print(netui.screen())
+        wait_address("wlan0", c)
+        machine.succeed(f"test -e {wifi_profile(home)}.d/not-kept")
+        netui.press("y")
+        netui.wait_screen(f"{c_settings} kept on wlan0")
+        machine.fail(f"test -e {wifi_profile(home)}.d/not-kept")
+        netui.quit()
+        assert has_address("wlan0", c) and network_file("wlan0") == wifi_profile(home)
+
+        netui = Netui()
+        netui.edit_home()
+        netui.assert_shows(c, "192.168.1.1", "192.168.1.1", "Off")
+        netui.press("Escape")
+        leave_home()
+        machine.sleep(3)
+        netui.connect()
+        netui.wait_screen(f"Connected to Home, {c_settings} in use on wlan0")
+        wait_address("wlan0", c)
+
+    with subtest("netui names settings made with resolvectl"):
+        machine.succeed("resolvectl dns wlan0 192.0.2.99")
+        machine.succeed("resolvectl dnsovertls wlan0 opportunistic")
+        netui.edit_home()
+        netui.press("Enter")
+        netui.wait_screen("Error: Profile not in use: wlan0 has other DNS servers and the DoT mode")
+        netui.wait_log("To undo that, run: resolvectl revert wlan0")
+        machine.succeed("resolvectl revert wlan0")
+        machine.wait_until_succeeds("resolvectl dns wlan0 | grep -q ': 192.168.1.1$'", timeout=30)
+        machine.wait_until_succeeds("resolvectl dnsovertls wlan0 | grep -q ': no$'", timeout=30)
+        netui.edit_home()
+        netui.assert_shows(c, "192.168.1.1", "192.168.1.1", "Off")
+        netui.press("Enter")
+        netui.wait_screen(f"Keep {c_settings} on wlan0?")
+        netui.press("y")
+        netui.wait_screen(f"{c_settings} kept on wlan0")
+
+    def lost_connections():
+        return machine.succeed("journalctl -b -u hostapd-ap | grep -c AP-STA-DISCONNECTED || true").strip()
+
+    with subtest("saved defaults remove the profile, with a password and without a new connection"):
+        forget_passwords()
+        agent = Agent(netui.pid)
+        before = lost_connections()
+        assert before != "0", "the access point does not say who leaves"
+        netui.save("Home on wlan0")
+        agent.answer_until(netui, "Keep the default settings on wlan0?")
+        assert agent.answered >= 1
+        netui.press("y")
+        agent.answer_until(netui, "profile removed")
+        print(netui.screen())
+        print(f"{agent.answered} questions for a password")
+        print(agent.screen())
+        machine.fail(f"test -e {wifi_profile(home)}")
+        assert network_file("wlan0").endswith("/80-wlan.network")
+        wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+        wait_no_address("wlan0", c)
+        assert lost_connections() == before
+        netui.quit()
+
+    with subtest("netui keeps an Ethernet profile, and the next netui removes it"):
+        machine.succeed("touch /run/allow-carol")
+        netui = Netui()
+        netui.save("eth1", address="192.0.2.10/24", gateway="192.0.2.1", dns="9.9.9.9", mode="Strict")
+        netui.wait_screen("Keep 192.0.2.10/24 via 192.0.2.1, DNS 9.9.9.9, DoT strict on eth1?")
+        # There is nobody else on this network.
+        netui.wait_screen("Gateway 192.0.2.1 does not answer")
+        print(netui.screen())
+        wait_address("eth1", "192.0.2.10/24")
+        netui.press("y")
+        netui.wait_log("Ethernet eth1, profile kept")
+        netui.quit()
+        assert network_file("eth1") == eth_profile
+        machine.fail(f"test -e {eth_profile}.d/not-kept")
+
+        netui = Netui()
+        netui.edit("eth1")
+        netui.assert_shows("192.0.2.10/24", "192.0.2.1", "9.9.9.9", "Strict")
+        netui.fill()
+        netui.press("Enter")
+        netui.wait_screen("Keep the default settings on eth1?")
+        netui.press("y")
+        netui.wait_log("Ethernet eth1, profile removed")
+        netui.quit()
+        machine.fail(f"test -e {eth_profile}")
+        wait_no_address("eth1", "192.0.2.10/24")
+        assert network_file("eth1").endswith("/30-eth1.network")
+
+    known = "/var/lib/iwd/Home.psk"
+
+    def ask_for_passphrase():
+        """netui, with the prompt for Home open and the passphrase typed."""
+        netui = Netui()
+        netui.select("Home")
+        netui.connect()
+        netui.wait_screen("Password for Home")
+        netui.press("-l ${passphrase}")
+        netui.wait_screen("Password: " + "*" * len("${passphrase}"))
+        assert "${passphrase}" not in netui.screen()
+        return netui
+
+    with subtest("netui forgets a network with its profile"):
+        caller = hold(home_at(a))
+        caller.ok("keep")
+        caller.stop()
+        machine.succeed(f"test -e {known}")
+        netui = Netui()
+        netui.select("Home")
+        netui.press_when_idle("d")
+        netui.wait_screen("Forget this network?")
+        netui.press("y")
+        netui.wait_screen("Network Home forgotten, profile removed")
+        machine.fail(f"test -e {known}")
+        machine.fail(f"test -e {wifi_profile(home)}")
+        netui.quit()
+
+    with subtest("a crash of netui leaves no core dump"):
+        # What is recorded if any other program of carol crashes.
+        machine.succeed("runuser -u carol -- sh -c 'sleep 100 & sleep 1; kill -SEGV $!'")
+        machine.wait_until_succeeds("coredumpctl list sleep", timeout=30)
+        netui = ask_for_passphrase()
+        # The first one only makes the runtime of Rust give up its handler. A real fault would
+        # come again by itself.
+        machine.succeed(f"kill -SEGV {netui.pid}")
+        machine.sleep(1)
+        machine.succeed(f"kill -SEGV {netui.pid}")
+        netui.wait_screen("ended with 139")
+        machine.sleep(5)
+        print(machine.succeed("coredumpctl list; ls -l /var/lib/systemd/coredump"))
+        machine.fail("coredumpctl list netui")
+        machine.fail("ls /var/lib/systemd/coredump | grep netui")
+
+    with subtest("netui joins a network with a typed passphrase"):
+        netui = ask_for_passphrase()
+        netui.press("Enter")
+        netui.wait_screen("Connected to Home")
+        wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+        machine.succeed(f"test -e {known}")
+
+    with subtest("iwd asks again if the saved passphrase is wrong, and only iwd can ask"):
+        leave_home()
+        wrong = "[Security]\\nPassphrase=not-the-passphrase\\n[Settings]\\nAutoConnect=false\\n"
+        machine.succeed(f"printf '{wrong}' > {known}")
+        machine.sleep(3)
+        netui.connect()
+        netui.wait_screen("Error: ", timeout=100)
+        print(netui.screen())
+        netui.connect()
+        netui.wait_screen("iwd asks for the password of Home")
+        netui.wait_screen("Password for Home")
+
+        network = machine.succeed(find_network(home)).strip()
+        names = machine.succeed(f"busctl list --unique --no-legend | awk '$2 == {netui.pid} {{ print $1 }}'").split()
+        assert names
+        answers = []
+        for name in names:
+
+            def call(user, path):
+                call = "net.connman.iwd.Agent.RequestPassphrase"
+                _, out = machine.execute(
+                    f"timeout 5 runuser -u {user} -- dbus-send --system --print-reply "
+                    f"--dest={name} /org/netui/IwdPasswordAgent {call} objpath:{path} 2>&1"
+                )
+                print(f"{user} to {name}: {out}")
+                return out
+
+            for user in ["bob", "carol"]:
+                assert "org.freedesktop.DBus.Error.AccessDenied" in call(user, network)
+            # Root may ask, as iwd does, but gets nothing for another network.
+            answers.append(call("root", "/another"))
+        assert any("net.connman.iwd.Agent.Error.Canceled" in answer for answer in answers), answers
+        netui.press("-l ${passphrase}")
+        netui.press("Enter")
+        netui.wait_screen("Connected to Home")
+        wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+        netui.quit()
+        machine.fail("journalctl -b -o cat | grep -F ${passphrase}")
+
+    with subtest("netui finds iwd when it starts late, and does not start it"):
+        machine.succeed("systemctl stop iwd")
+        # Only netui connects.
+        machine.succeed(f"install -m 0600 ${knownNetwork} {known}")
+        netui = Netui(shows="eth1")
+        machine.sleep(10)
+        print(netui.screen())
+        assert "Home" not in netui.screen()
+        assert machine.succeed("systemctl show -P ActiveState iwd").strip() == "inactive"
+        machine.succeed("systemctl start iwd")
+
+        def join():
+            netui.wait_screen("Home")
+            netui.select("Home")
+            netui.connect()
+            netui.wait_screen("Connected to Home")
+            wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
+
+        join()
+        machine.succeed("systemctl stop iwd")
+        netui.wait_screen("Error: iwd is not running")
+        assert "[Wi-Fi]" not in netui.screen()
+        machine.succeed("systemctl start iwd")
+        join()
+        netui.quit()
         machine.succeed("rm /run/allow-carol")
         # As it was, for what follows.
         caller = hold(home_at(a))
