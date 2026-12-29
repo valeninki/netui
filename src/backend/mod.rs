@@ -33,6 +33,9 @@ use bus::{BUS, Bus, Cancel, Timeouts};
 use signals::name_owner;
 
 const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
+const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+/// The bus says so if a service ends before it has answered a call.
+const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -282,6 +285,8 @@ pub enum BackendError {
     UnmanagedEthernet { interface: String },
     #[error("systemd-networkd manages the link by now, connect again")]
     ManagedByNetworkd,
+    #[error("{interface} is no longer connected to {ssid}")]
+    ConnectionLost { interface: String, ssid: String },
     /// The link does not use its profile, and this is what is different.
     #[error("{0}")]
     ProfileNotInUse(String),
@@ -296,6 +301,12 @@ pub enum BackendError {
     /// The reason that the helper gave.
     #[error("{0}")]
     Helper(String),
+    /// The same if polkit did not allow it, so the helper did nothing.
+    #[error("{0}")]
+    HelperRefused(String),
+    /// The link may have the mode or not. This is why netui cannot tell.
+    #[error("{0}")]
+    UnknownDnsOverTls(String),
     /// The mode was accepted, but nothing shows that queries follow it.
     #[error("{0}")]
     UnconfirmedDnsOverTls(String),
@@ -327,7 +338,11 @@ impl BackendError {
     /// Whether a setting may be in effect or not. After a timeout it can still happen, if
     /// polkit is still asking.
     pub fn is_unconfirmed(&self) -> bool {
-        self.is_timeout() || matches!(self, Self::UnconfirmedDnsOverTls(_) | Self::HelperVanished)
+        self.is_timeout()
+            || matches!(
+                self,
+                Self::UnconfirmedDnsOverTls(_) | Self::UnknownDnsOverTls(_) | Self::HelperVanished
+            )
     }
 
     fn into_unconfirmed(self) -> Self {
@@ -480,6 +495,39 @@ pub async fn require_profile_support(bus: &Bus, sets_ip: bool) -> Result<(), Bac
         ActiveWifiBackend::Iwd(backend) if sets_ip => backend.require_no_own_addresses().await,
         ActiveWifiBackend::Iwd(_) => Ok(()),
         ActiveWifiBackend::WpaSupplicant(_) => Err(wpa_supplicant::cannot_connect()),
+    }
+}
+
+/// Fails unless the adapter of `network` is connected to it right now. It can leave at any time,
+/// and join another network by itself.
+pub async fn require_connection(bus: &Bus, network: &WifiNetwork) -> Result<(), BackendError> {
+    let is_connected = match running_wifi_backend(bus, bus.timeouts.call).await? {
+        ActiveWifiBackend::Iwd(backend) => backend.is_connected(network).await?,
+        ActiveWifiBackend::WpaSupplicant(_) => {
+            return Err(BackendError::Unavailable(
+                "netui needs iwd for the profiles of networks, and this one is connected through \
+                 wpa_supplicant"
+                    .into(),
+            ));
+        }
+    };
+    if is_connected {
+        return Ok(());
+    }
+    Err(BackendError::ConnectionLost {
+        interface: network.objects.interface.clone(),
+        ssid: network.ssid.clone(),
+    })
+}
+
+/// The name of the network that `interface` is connected to, as it was broadcast. `None` does not
+/// mean that it has left one, see [`iwd::IwdBackend::connected_ssid`].
+async fn connected_ssid(bus: &Bus, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
+    match running_wifi_backend(bus, bus.timeouts.call).await? {
+        ActiveWifiBackend::Iwd(backend) => backend.connected_ssid(interface).await,
+        ActiveWifiBackend::WpaSupplicant(_) => {
+            Err(BackendError::Unavailable("iwd is not running".into()))
+        }
     }
 }
 

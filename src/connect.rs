@@ -281,6 +281,9 @@ impl Connection {
         // Or the mode of another network would go on applying to this one.
         let must_reset = is_connected
             && has_mode_of_netui(&self.applier.bus, &self.changed, &self.network).await;
+        // A mode is certain again once it is reset.
+        let is_uncertain = self.applier.wanted.is_uncertain && !must_reset;
+        let doubt = doubt.or(is_uncertain.then(|| "Not confirmed which profile is in use".into()));
         let result = match (result, doubt) {
             (Ok(()), Some(doubt)) => Err(format!("{doubt}. {outcome}")),
             (Ok(()), None) if must_reset => Ok(dns_pending_message(&outcome)),
@@ -335,6 +338,9 @@ impl Connection {
                 Some(trial) => trial.revert().await,
                 None => Ok(()),
             };
+            if undone.is_err() {
+                self.applier.forget_kept().await;
+            }
             return match (error, undone) {
                 (BackendError::Canceled, Ok(())) => Ok(self.canceled()),
                 (error, Ok(())) => Err(error.to_string()),
@@ -362,7 +368,7 @@ impl Connection {
             },
         };
         if !is_managed {
-            if self.sets_ip() {
+            if self.applier.sets_ip() {
                 return self.leave_again(cannot_apply(self.unmanaged())).await;
             }
             let (network, changed) = (&self.network, &self.changed);
@@ -391,7 +397,7 @@ impl Connection {
     /// Finds out who can apply the profile. Fails if that is nobody, before anything has
     /// changed and before anyone is asked for a password.
     async fn prepare(&self) -> Result<Manager, BackendError> {
-        require_profile_support(&self.applier.bus, self.sets_ip()).await?;
+        require_profile_support(&self.applier.bus, self.applier.sets_ip()).await?;
 
         let networkd = LinkReader::open(&self.applier.bus, self.interface()).await?;
         let is_managed = match networkd.read().await {
@@ -410,17 +416,11 @@ impl Connection {
         };
         if is_managed {
             Ok(Manager::Networkd)
-        } else if self.sets_ip() {
+        } else if self.applier.sets_ip() {
             Err(self.unmanaged())
         } else {
             Ok(Manager::Resolved)
         }
-    }
-
-    /// Whether the profile has more than the DNS-over-TLS mode.
-    fn sets_ip(&self) -> bool {
-        let profile = &self.applier.wanted.profile;
-        profile.address.is_some() || !profile.dns_servers.as_slice().is_empty()
     }
 
     fn unmanaged(&self) -> BackendError {

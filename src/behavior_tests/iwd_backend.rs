@@ -715,3 +715,27 @@ async fn the_listener_reports_wifi_off_when_there_is_no_station() {
     .await;
     listener.abort();
 }
+
+#[tokio::test]
+async fn each_adapter_has_its_own_connection() {
+    let (_bus, iwd, backend) = start(
+        vec![
+            station(3, vec![network("home", "psk", -4000).connected()]),
+            station(4, vec![network("cafe", "psk", -4000).connected()]),
+            station(5, vec![network("home", "psk", -4000)]),
+        ],
+        Vec::new(),
+    )
+    .await;
+    iwd.rename(5, "wifi0");
+
+    for (interface, ssid) in [
+        ("wlan3", Some("home")),
+        ("wlan4", Some("cafe")),
+        ("wifi0", None),
+        ("wlan5", None),
+    ] {
+        let connected = backend.connected_ssid(interface).await.unwrap();
+        assert_eq!(connected, ssid.map(Into::into), "{interface}");
+    }
+}

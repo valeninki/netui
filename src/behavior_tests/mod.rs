@@ -5,6 +5,7 @@
 
 mod config;
 mod confirm;
+mod connected_profiles;
 mod dns_over_tls;
 mod ethernet_profiles;
 mod iwd_backend;

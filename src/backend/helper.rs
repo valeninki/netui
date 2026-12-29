@@ -13,7 +13,7 @@ use zbus::{Connection, proxy};
 use crate::app::BackendEvent;
 
 use super::{
-    AUTHORIZATION_REQUIRED, BackendError,
+    ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, NO_REPLY,
     bus::{Bus, Cancel, within},
     call_error, is_service_unavailable_error, no_polkit_agent,
 };
@@ -22,8 +22,6 @@ const HELPER: &str = "netui-helper";
 
 /// How many helpers to ask if each one is just stopping.
 const ATTEMPTS: u32 = 3;
-
-const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
 
 /// See `netui_helper::service`. The bus starts the helper if it is not running.
 #[proxy(
@@ -61,8 +59,8 @@ pub struct NotApplied {
     pub reason: BackendError,
     /// If this is an error, the profile may still be in use, or be applied later.
     pub undone: Result<(), BackendError>,
-    /// The helper was asked and has failed. It undoes the profile then, but if that fails too, only
-    /// the text of `reason` says so.
+    /// The helper was allowed to apply the profile and has failed. It undoes it then, but if that
+    /// fails too, only the text of `reason` says so.
     pub has_helper_failed: bool,
 }
 
@@ -102,7 +100,13 @@ impl Trial {
                 trial.close().await;
                 Err(NotApplied {
                     undone: Ok(()),
-                    has_helper_failed: !matches!(reason, BackendError::HelperMissing),
+                    has_helper_failed: !matches!(
+                        reason,
+                        BackendError::HelperMissing
+                            | BackendError::HelperStopping
+                            | BackendError::NotAuthorized(_)
+                            | BackendError::HelperRefused(_)
+                    ),
                     reason,
                 })
             }
@@ -205,6 +209,7 @@ fn failure(error: zbus::Error) -> BackendError {
         // It has crashed, or was killed.
         NO_REPLY => BackendError::HelperVanished,
         AUTHORIZATION_REQUIRED => no_polkit_agent(),
+        ACCESS_DENIED => BackendError::HelperRefused(text.unwrap_or(name.as_str()).into()),
         _ => BackendError::Helper(text.unwrap_or(name.as_str()).into()),
     }
 }

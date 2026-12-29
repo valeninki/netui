@@ -13,6 +13,7 @@ use super::{
         iwd::{Radio, network_path},
     },
     session::{DEFAULTS, STRICT, Session, Settings, soon},
+    unkept::someone_sets,
 };
 use crate::{
     app::{App, BackendEvent},
@@ -128,6 +129,61 @@ async fn netui_says_so_if_it_cannot_take_the_mode_back() {
                  polkit not running. Connected to home";
     assert_eq!(session.status(), (shown, true));
     assert_eq!(session.dns.mode_in_use(), "yes");
+}
+
+/// resolved has taken the mode, but netui does not know.
+#[tokio::test]
+async fn a_mode_that_may_have_been_set_does_not_stay_for_the_next_network() {
+    let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+    session.connect_and_keep("home").await;
+    session.connect("cafe").await;
+    session.dns.change(|setup| setup.crashes = Some(true));
+    session.connect("home").await;
+    let unknown = "Error: DoT not confirmed: systemd-resolved ended without an answer. \
+                   Connected to home";
+    assert_eq!(session.status(), (unknown, true));
+    assert_eq!(session.dns.mode_in_use(), "yes");
+
+    session.connect("cafe").await;
+
+    let reset = "Connected to cafe, DoT reset to default on wlan3";
+    assert_eq!(session.status(), (reset, false));
+}
+
+/// Then the kept mode is on trial again, as for every profile. resolved can fail to undo it after
+/// it has taken the mode or while it goes on with another one.
+#[tokio::test]
+async fn a_kept_mode_is_asked_about_again_if_another_one_could_not_be_undone() {
+    for ignores_modes in [false, true] {
+        let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+        session.connect_and_keep("home").await;
+        session.disconnect("home").await;
+        session.save("home", OFF);
+        if ignores_modes {
+            // It drops the kept one, and does not take a new one.
+            someone_sets(&session.private, "opportunistic").await;
+            session.dns.change(|setup| setup.ignores_modes = true);
+            session.connect("home").await;
+            session.dns.change(|setup| setup.ignores_modes = false);
+        } else {
+            session.connect_until_asked("home").await;
+            session.dns.set_polkit(Polkit::Denies);
+            session.press(KeyCode::Char('n'));
+            session.until_action_ends().await;
+            session.dns.set_polkit(Polkit::Allows);
+        }
+        let (status, _) = session.status();
+        assert!(
+            status.contains("Not confirmed that the profile was undone"),
+            "{status}"
+        );
+
+        session.save("home", STRICT);
+        session.connect_and_keep("home").await;
+
+        assert_eq!(session.status(), (CONFIRMED, false));
+        assert_eq!(session.dns.mode_in_use(), "yes");
+    }
 }
 
 #[tokio::test]
@@ -322,7 +378,7 @@ trait Network {
 }
 
 /// iwd joins a saved network without netui.
-async fn iwd_joins(session: &Session, ssid: &str) {
+pub async fn iwd_joins(session: &Session, ssid: &str) {
     let connection = session.private.connect().await;
     let network = NetworkProxy::builder(&connection)
         .path(network_path(3, ssid, "psk"))

@@ -104,6 +104,11 @@ pub enum BackendEvent {
         target: ConfigTarget,
         profile: Option<Profile>,
     },
+    /// The user wants to keep the profile, but nobody has confirmed that it was kept. So a network
+    /// uses it from now on, as if it had been saved before connecting.
+    ProfileUnconfirmed {
+        target: ConfigTarget,
+    },
     /// How resetting the DNS-over-TLS mode after an action has ended.
     DnsOverTlsSet {
         /// The status that the action completed with. A success only replaces this one. A
@@ -171,10 +176,16 @@ pub struct KeepQuestion {
 pub struct WantedProfile {
     pub target: ConfigTarget,
     pub profile: Profile,
+    /// The network that stays connected while its profile is applied at once. `None` on Ethernet,
+    /// and for a network that netui joins.
+    pub connected: Option<WifiNetwork>,
     /// The one that was kept before, if netui knows it.
     pub kept: Option<Profile>,
     /// Whether it has to be applied and kept first.
     pub is_changed: bool,
+    /// Nobody has saved anything for the network, and an undo has failed or may have. So it is not
+    /// known what the link uses, and netui leaves it alone.
+    pub is_uncertain: bool,
     /// The user has saved the default settings, but netui does not know what was kept before it
     /// was started. So it has to look whether `is_changed` is true.
     pub may_replace: bool,
@@ -228,6 +239,14 @@ impl ConfigField {
             Self::DnsOverTls => "DoT mode",
         }
     }
+}
+
+/// What the user has saved for a link that uses it at once.
+struct SavedProfile {
+    target: ConfigTarget,
+    config: WifiConfig,
+    /// See [`WantedProfile::connected`].
+    connected: Option<WifiNetwork>,
 }
 
 /// What a profile belongs to. networkd cannot tell Wi-Fi networks apart by their security, so
@@ -336,12 +355,12 @@ pub struct App {
     /// Takes the passphrase if the running action has asked for it.
     password_answer: Option<mpsc::Sender<Secret>>,
     edit_config: WifiConfig,
-    /// What the editor shows. For Ethernet, only what was kept.
+    /// What the editor shows. For Ethernet and the network that is connected, only what was kept,
+    /// or may have been, see [`BackendEvent::ProfileUnconfirmed`].
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
-    /// What the user has saved for a link that uses it at once. It becomes a session profile if
-    /// it is kept, and is dropped when the action ends, so that the editor never shows a profile
-    /// that was refused or undone.
-    saved_profile: Option<(ConfigTarget, WifiConfig)>,
+    /// It becomes a session profile if it is kept, and is dropped when the action ends, so that the
+    /// editor never shows a profile that was refused or undone.
+    saved_profile: Option<SavedProfile>,
     /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session.
     kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
     /// Takes the answer to the question of [`InputMode::Keep`].
@@ -508,12 +527,20 @@ impl App {
             }
             BackendEvent::ProfileKept { target, profile } => {
                 if profile.is_some()
-                    && let Some((_, config)) =
-                        self.saved_profile.take_if(|(saved, _)| *saved == target)
+                    && let Some(saved) = self.saved_profile.take_if(|saved| saved.target == target)
                 {
-                    self.session_profiles.insert(target.clone(), config);
+                    self.session_profiles.insert(target.clone(), saved.config);
                 }
                 self.kept_profiles.insert(target, profile);
+            }
+            BackendEvent::ProfileUnconfirmed { target } => {
+                if let Some(saved) = self
+                    .saved_profile
+                    .take_if(|saved| saved.target == target && saved.connected.is_some())
+                {
+                    self.session_profiles.insert(target.clone(), saved.config);
+                }
+                self.kept_profiles.insert(target, None);
             }
             BackendEvent::ActionCompleted(result) => {
                 self.close_questions();
@@ -977,20 +1004,27 @@ impl App {
 
     /// What [`Self::submit_config`] has left to be applied at once, if anything.
     pub fn profile_to_apply(&self) -> Option<WantedProfile> {
-        let (target, config) = self.saved_profile.as_ref()?;
-        let profile = config.profile().ok()?;
-        Some(self.wanted(target.clone(), profile, true))
+        let saved = self.saved_profile.as_ref()?;
+        let profile = saved.config.profile().ok()?;
+        Some(WantedProfile {
+            connected: saved.connected.clone(),
+            ..self.wanted(saved.target.clone(), profile, true)
+        })
     }
 
     fn wanted(&self, target: ConfigTarget, profile: Profile, is_chosen: bool) -> WantedProfile {
         let kept = self.kept_profiles.get(&target);
+        let is_uncertain =
+            !is_chosen && matches!(kept, Some(None)) && profile == Profile::default();
         WantedProfile {
+            is_uncertain,
             may_replace: is_chosen && kept.is_none() && profile == Profile::default(),
             is_changed: match kept {
-                Some(kept) => kept.as_ref() != Some(&profile),
+                Some(kept) => !is_uncertain && kept.as_ref() != Some(&profile),
                 None => profile != Profile::default(),
             },
             kept: kept.cloned().flatten(),
+            connected: None,
             elsewhere: None,
             is_chosen,
             profile,
@@ -1068,8 +1102,14 @@ impl App {
         }
     }
 
-    /// Whether the profile was accepted. For Ethernet, it still has to be applied, see
-    /// [`Self::profile_to_apply`].
+    /// The network that `target` is about, if the list shows it as connected.
+    fn connected_network(&self, target: &ConfigTarget) -> Option<&WifiNetwork> {
+        let mut networks = self.wifi_networks.iter();
+        networks.find(|network| network.connected && ConfigTarget::wifi(network) == *target)
+    }
+
+    /// Whether the profile was accepted. For Ethernet and the network that is connected, it still
+    /// has to be applied, see [`Self::profile_to_apply`].
     pub fn submit_config(&mut self) -> bool {
         let InputMode::Edit { target, .. } = &self.input_mode else {
             return false;
@@ -1087,21 +1127,23 @@ impl App {
         }
 
         self.input_mode = InputMode::Normal;
-        match target {
-            ConfigTarget::Wifi { .. } => {
-                // Begins with what a narrow footer must not cut off.
-                let message = "Profile saved, not in use until you connect again";
-                self.session_profiles.insert(target, config);
-                self.notify(message);
-                self.add_log(message.into());
-            }
-            ConfigTarget::Ethernet { .. } => {
-                self.notify(format!(
-                    "Applying the profile of {}...",
-                    target.display_name()
-                ));
-                self.saved_profile = Some((target, config));
-            }
+        let connected = self.connected_network(&target).cloned();
+        if connected.is_none() && matches!(target, ConfigTarget::Wifi { .. }) {
+            // Begins with what a narrow footer must not cut off.
+            let message = "Profile saved, not in use until you connect again";
+            self.session_profiles.insert(target, config);
+            self.notify(message);
+            self.add_log(message.into());
+        } else {
+            self.notify(format!(
+                "Applying the profile of {}...",
+                target.display_name()
+            ));
+            self.saved_profile = Some(SavedProfile {
+                target,
+                config,
+                connected,
+            });
         }
         true
     }
@@ -1226,6 +1268,11 @@ impl App {
             previous.abort();
             self.add_log("[DNS] Stopped waiting for DoT because of a new action".into());
         }
+    }
+
+    /// The last connection or disconnection on `adapter`, see [`Self::replace_adapter_task`].
+    pub fn adapter_task(&self, adapter: &OwnedObjectPath) -> Option<AbortHandle> {
+        self.adapter_tasks.get(adapter).cloned()
     }
 
     pub fn show_wait_message(&mut self) {

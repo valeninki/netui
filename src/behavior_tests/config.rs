@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 
 use crossterm::event::KeyCode;
 
-use super::{Harness, ethernet, secured};
+use super::{Harness, connected, ethernet, known, secured};
 use crate::{
     app::BackendEvent,
     backend::{DnsOverTlsMode, Ipv4Method, WifiConfig},
@@ -217,6 +217,41 @@ fn an_ethernet_profile_is_applied_at_once_and_not_shown_before_it_is_kept() {
     harness.press(KeyCode::Char('e'));
 
     assert_eq!(harness.app.edit_config(), &WifiConfig::default());
+}
+
+/// What the list shows when the profile is saved decides, for the adapter that it was opened for.
+#[test]
+fn only_the_profile_of_the_connected_network_is_applied_at_once() {
+    let mut on_another_adapter = connected("home", 80);
+    on_another_adapter.objects.interface = "wlan1".into();
+    for (networks, is_applied) in [
+        (vec![connected("home", 80)], true),
+        (vec![known("home", 80)], false),
+        (vec![known("home", 80), connected("cafe", 80)], false),
+        (vec![on_another_adapter], false),
+        (Vec::new(), false),
+    ] {
+        let mut harness = Harness::with_networks(vec![connected("home", 80)]);
+        harness.press(KeyCode::Char('e'));
+        harness.press(KeyCode::Down);
+        harness.type_text("1.1.1.1");
+
+        harness.networks(networks);
+        harness.press(KeyCode::Enter);
+
+        let (status, shown) = if is_applied {
+            ("Applying the profile of home...", "")
+        } else {
+            (
+                "Profile saved, not in use until you connect again",
+                "1.1.1.1",
+            )
+        };
+        assert_eq!(harness.app.status_message(), status);
+        assert_eq!(harness.spawned(), usize::from(is_applied));
+        let config = harness.app.wifi_config(&known("home", 80));
+        assert_eq!(config.dns_servers, shown);
+    }
 }
 
 #[test]

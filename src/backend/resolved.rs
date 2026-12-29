@@ -34,7 +34,7 @@ use tokio::fs;
 use zbus::{Connection, OwnedObjectPath, proxy, proxy::CacheProperties};
 
 use super::{
-    AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, WifiNetwork,
+    ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, NO_REPLY, WifiNetwork,
     bus::{Bus, Timeouts, within},
     dbus_service_error,
     kept::KeptMode,
@@ -45,7 +45,6 @@ pub(super) const RESOLVED: &str = "systemd-resolved";
 const LINK_BUSY: &str = "org.freedesktop.resolve1.LinkBusy";
 const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
-const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
 
 /// The domain that every name is in. `~.` in the configuration.
 const EVERY_NAME: &str = ".";
@@ -242,7 +241,7 @@ impl ModeChange {
             // networkd has taken over the link since, and resolved has dropped what it was told.
             Err(BackendError::ManagedByNetworkd) if mode == DnsOverTlsMode::Default => true,
             Err(error) => {
-                if is_first_change && !error.is_timeout() {
+                if is_first_change && !error.is_unconfirmed() {
                     changed.remove(&adapter);
                 }
                 return Err(error);
@@ -253,7 +252,11 @@ impl ModeChange {
         if mode == DnsOverTlsMode::Default {
             // If this fails, netui has to try again later.
             if !is_managed {
-                link.require_mode(LinkMode::UNSET).await?;
+                let reset = link.require_mode(LinkMode::UNSET).await;
+                reset.map_err(|error| match error {
+                    BackendError::OtherDnsOverTlsMode { .. } => error,
+                    error => BackendError::UnknownDnsOverTls(error.to_string()),
+                })?;
             }
             changed.remove(&adapter);
             KeptMode::forget(&bus, &interface);
@@ -843,6 +846,11 @@ fn refusal(error: zbus::Error) -> BackendError {
                 return BackendError::NotAuthorized("authorization denied or polkit not running");
             }
             AUTHORIZATION_REQUIRED => return no_polkit_agent(),
+            NO_REPLY => {
+                return BackendError::UnknownDnsOverTls(format!(
+                    "{RESOLVED} ended without an answer"
+                ));
+            }
             _ => {}
         }
     }

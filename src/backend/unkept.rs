@@ -28,6 +28,7 @@ use zbus::OwnedObjectPath;
 use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
     bus::Bus,
+    connected_ssid,
     kept::{KeptMode, parse_ssid},
     resolved::{ChangedAdapters, DnsLink, LinkMode, RESOLVED},
 };
@@ -43,7 +44,8 @@ struct Change {
     /// index is another one.
     ifindex: i32,
     set: LinkMode,
-    /// What to go back to: the mode that was kept for the network, or else `original`.
+    /// What to go back to, unless the link is connected to another network: the mode that was
+    /// kept for this one, or else `original`. See [`Self::mode_to_restore`].
     before: LinkMode,
     /// The mode from before netui changed it for any network.
     original: LinkMode,
@@ -76,6 +78,22 @@ impl Change {
         format!("{change}\n")
     }
 
+    /// The mode that was there before, unless iwd says in time that the link is connected to
+    /// another network than that of the change. Without a connection, iwd most likely joins the
+    /// same one again by itself.
+    async fn mode_to_restore(&self, bus: &Bus) -> LinkMode {
+        if self.before == self.original {
+            return self.before;
+        }
+        // The rest of the time is for resolved.
+        let limit = bus.timeouts.exit / 2;
+        let connected = tokio::time::timeout(limit, connected_ssid(bus, &self.interface));
+        match connected.await {
+            Ok(Ok(Some(ssid))) if ssid != self.ssid => self.original,
+            _ => self.before,
+        }
+    }
+
     /// Undoes it if the link still has the mode. Returns whether it had.
     async fn undo(&self, bus: &Bus) -> Result<bool, BackendError> {
         if bus.ifindex(&self.interface).await.ok() != Some(self.ifindex) {
@@ -85,9 +103,10 @@ impl Change {
         if !link.is_set_to(self.set).await? {
             return Ok(false);
         }
-        link.restore(self.before).await?;
+        let before = self.mode_to_restore(bus).await;
+        link.restore(before).await?;
         // The marker is there to tell the next netui if this fails.
-        let _ = self.leave(bus, self.before);
+        let _ = self.leave(bus, before);
         Ok(true)
     }
 
@@ -430,6 +449,14 @@ impl ModeTrial {
         Some(written)
     }
 
+    /// Whether the link certainly has the mode before right now.
+    pub async fn has_mode_before(&self) -> bool {
+        self.link
+            .is_set_to(self.change.before)
+            .await
+            .unwrap_or(false)
+    }
+
     /// resolved has refused the mode, so there is nothing to undo.
     pub fn discard(self) {
         if self.is_first_change {
@@ -443,14 +470,12 @@ impl ModeTrial {
         }
     }
 
-    /// `Ok` means that the link has the mode before.
-    pub async fn undo(self) -> Result<(), BackendError> {
-        let Change {
-            set,
-            before,
-            original,
-            ..
-        } = self.change;
+    /// Returns whether the link has the mode before. If not, it has the original one, because it
+    /// was connected to another network.
+    pub async fn undo(self) -> Result<bool, BackendError> {
+        let Change { set, original, .. } = self.change;
+        let before = self.change.mode_to_restore(&self.bus).await;
+        let is_as_before = before == self.change.before;
         let is_answered = |trial: &OnTrial| trial.is_answered;
         let is_answered = self
             .modes
@@ -474,7 +499,7 @@ impl ModeTrial {
         if !is_answered {
             // netui cannot see that polkit has really dropped the question. So the next
             // connection resets the mode, and so does the next netui.
-            return Ok(());
+            return Ok(is_as_before);
         }
         if before == original {
             self.changed.remove(&self.adapter);
@@ -482,7 +507,7 @@ impl ModeTrial {
             self.changed.insert(&self.adapter, original);
         }
         self.clear_marker();
-        Ok(())
+        Ok(is_as_before)
     }
 
     fn clear_marker(&self) {

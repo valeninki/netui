@@ -145,6 +145,14 @@ impl Drop for SilentBus {
 /// A D-Bus error reply: its name and message.
 pub struct Failure(pub &'static str, pub String);
 
+/// What the bus answers in place of a program that has ended.
+fn crashed() -> Failure {
+    Failure(
+        "org.freedesktop.DBus.Error.NoReply",
+        "Message recipient disconnected from message bus without replying".into(),
+    )
+}
+
 /// Wait for `wanted` to return something for a backend event, running `poke` while
 /// nothing arrives.
 pub async fn wait_for_event<E, T>(

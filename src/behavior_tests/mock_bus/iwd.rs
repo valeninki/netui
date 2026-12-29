@@ -82,6 +82,8 @@ impl Network {
 /// A station and the networks it can see. Station `n` is at `/net/connman/iwd/0/<n>`.
 pub struct Station {
     index: u32,
+    /// The kernel's name for the adapter.
+    name: String,
     state: &'static str,
     scanning: bool,
     networks: Vec<Network>,
@@ -96,6 +98,7 @@ pub fn station(index: u32, networks: Vec<Network>) -> Station {
 
     Station {
         index,
+        name: format!("wlan{index}"),
         state,
         scanning: false,
         networks,
@@ -266,7 +269,7 @@ impl State {
         match interface {
             DEVICE => {
                 if let Some(station) = self.stations.iter().find(|s| s.path() == path) {
-                    set("Name", format!("wlan{}", station.index).into());
+                    set("Name", station.name.clone().into());
                 }
             }
             STATION => {
@@ -467,6 +470,15 @@ impl RunningIwd {
             let station = state.stations.iter().find(|s| s.index == index)?;
             let network = station.networks.iter().find(|network| network.connected);
             network.map(|network| network.ssid)
+        }
+    }
+
+    /// Someone gives the adapter another name. iwd keeps its objects.
+    pub fn rename(&self, index: u32, name: &str) {
+        for station in &mut self.mock.lock().stations {
+            if station.index == index {
+                station.name = name.into();
+            }
         }
     }
 

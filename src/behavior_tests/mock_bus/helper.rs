@@ -14,7 +14,7 @@ use netui_helper::{
 use zbus::{Connection, Message, fdo::DBusProxy, names::OwnedUniqueName};
 
 use super::{
-    Failure, PrivateBus,
+    Failure, PrivateBus, crashed,
     dns::{self, Polkit, RunningDns, ask_polkit},
 };
 
@@ -183,14 +183,6 @@ async fn dispatch(
 
 fn stopping() -> Failure {
     Failure(STOPPING, "The helper is stopping. Try again".into())
-}
-
-/// What the bus answers in place of a program that has ended.
-fn crashed() -> Failure {
-    Failure(
-        "org.freedesktop.DBus.Error.NoReply",
-        "Message recipient disconnected from message bus without replying".into(),
-    )
 }
 
 /// `None` if there is no answer.

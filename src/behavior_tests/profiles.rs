@@ -281,6 +281,166 @@ async fn a_problem_with_undoing_is_an_error() {
     }
 }
 
+/// How a profile can stay in use although netui wants to undo it, or has to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Left {
+    AfterAnswer(char),
+    /// The helper fails while it applies the profile, and cannot take that back.
+    WhileApplying,
+    WhileAuthorizing,
+    WhileJoining,
+    /// Applied after joining, because of the user's own files.
+    AfterJoining {
+        can_disconnect: bool,
+    },
+}
+
+/// Strict stays in use for `home`, although the default settings were kept before.
+async fn with_leftover(left: Left) -> Session {
+    let mut session = with_everything(Script::default()).await;
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+    session.save("home", DEFAULTS);
+    session.connect_and_keep("home").await;
+    session.disconnect("home").await;
+
+    let reply = Reply::Fails("No space left");
+    session.helper().change(|script| {
+        script.cannot_undo = true;
+        script.revert = reply;
+        script.keep = reply;
+        script.apply = match left {
+            Left::WhileApplying | Left::AfterJoining { .. } => reply,
+            Left::WhileAuthorizing => Reply::WorksSilently,
+            _ => Reply::Works,
+        };
+    });
+    if let Left::AfterJoining { can_disconnect } = left {
+        let text = "[Match]\nSSID=home\n";
+        session.private.write("etc/20-home.network", text);
+        if !can_disconnect {
+            session.iwd.silence("Disconnect");
+        }
+    }
+    session.save("home", STRICT);
+    match left {
+        Left::AfterAnswer(key) => {
+            session.connect_until_asked("home").await;
+            session.press(KeyCode::Char(key));
+        }
+        Left::WhileJoining => {
+            session.iwd.set_radio(Radio {
+                joining: Duration::from_secs(60),
+                ..Radio::default()
+            });
+            session.start_connection("home");
+            let is_joining = || session.iwd.station_state(3) == "connecting";
+            soon("iwd joins", is_joining).await;
+            session.press(KeyCode::Esc);
+        }
+        _ => session.start_connection("home"),
+    }
+    session.until_action_ends().await;
+
+    let (status, is_error) = session.status();
+    assert!(is_error && status.contains("No space left"), "{status}");
+    assert_eq!(session.profile_of("home"), Some(STRICT.profile()));
+    session.iwd.set_radio(Radio::default());
+    session.helper().change(|now| *now = Script::default());
+    session
+}
+
+/// The check alone would not notice what is left, because it looks only at what the default
+/// settings set.
+#[tokio::test]
+async fn after_a_problem_with_undoing_the_defaults_are_applied_again() {
+    for left in [
+        Left::AfterAnswer('n'),
+        Left::AfterAnswer('y'),
+        Left::WhileApplying,
+        Left::WhileAuthorizing,
+        Left::WhileJoining,
+        Left::AfterJoining {
+            can_disconnect: true,
+        },
+        Left::AfterJoining {
+            can_disconnect: false,
+        },
+    ] {
+        let mut session = with_leftover(left).await;
+
+        session.save("home", DEFAULTS);
+        session.start_connection("home");
+        session
+            .apply_until(|event| {
+                assert!(
+                    !matches!(event, BackendEvent::ActionCompleted(_)),
+                    "{left:?}: {event:?}"
+                );
+                matches!(event, BackendEvent::KeepProfile { .. })
+            })
+            .await;
+        session.press(KeyCode::Char('y'));
+        session.until_action_ends().await;
+
+        assert_eq!(session.profile_of("home"), Some(Profile::default()));
+        assert_eq!(session.dns.mode_in_use(), "opportunistic");
+        assert!(!session.app.status_is_error());
+    }
+}
+
+/// Nothing is left then, so nobody is asked again.
+#[tokio::test]
+async fn after_a_change_that_was_certainly_undone_the_kept_profile_is_still_known() {
+    let refused = Script {
+        polkit: Polkit::Denies,
+        ..Script::default()
+    };
+    let stopping = Script {
+        stopping: 3,
+        ..Script::default()
+    };
+    // What the user presses, and whether netui is still joining by then.
+    for (script, key) in [
+        (Script::default(), Some((KeyCode::Char('n'), false))),
+        (Script::default(), Some((KeyCode::Esc, true))),
+        (refused, None),
+        (stopping, None),
+    ] {
+        let mut session = with_everything(Script::default()).await;
+        session.connect_and_keep("home").await;
+        session.disconnect("home").await;
+        session.helper().change(|now| *now = script);
+        session.save("home", STRICT);
+        match key {
+            Some((key, true)) => {
+                session.iwd.set_radio(Radio {
+                    joining: Duration::from_secs(60),
+                    ..Radio::default()
+                });
+                session.start_connection("home");
+                let is_joining = || session.iwd.station_state(3) == "connecting";
+                soon("iwd joins", is_joining).await;
+                session.press(key);
+            }
+            Some((key, false)) => {
+                session.connect_until_asked("home").await;
+                session.press(key);
+            }
+            None => session.start_connection("home"),
+        }
+        session.until_action_ends().await;
+        session.iwd.set_radio(Radio::default());
+        session.helper().change(|now| *now = Script::default());
+
+        session.save("home", EVERYTHING);
+        session.connect("home").await;
+
+        let in_use = KEPT.replace("kept", "in use");
+        assert_eq!(session.status(), (in_use.as_str(), false));
+    }
+}
+
 #[tokio::test]
 async fn the_profile_is_undone_if_netui_vanishes() {
     // Its task ends, and with it the connection, as when the process ends.

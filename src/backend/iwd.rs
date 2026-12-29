@@ -42,6 +42,9 @@ trait IwdStation {
     fn disconnect(&self) -> zbus::Result<()>;
     fn get_ordered_networks(&self) -> zbus::Result<Vec<(OwnedObjectPath, i16)>>;
 
+    /// Reading this fails if there is none.
+    #[zbus(property)]
+    fn connected_network(&self) -> zbus::Result<OwnedObjectPath>;
     #[zbus(property)]
     fn scanning(&self) -> zbus::Result<bool>;
 }
@@ -561,6 +564,39 @@ impl IwdBackend {
             .name()
             .await
             .map_err(dbus_error)
+    }
+
+    /// Whether the adapter of `network` is connected to it right now, and not to another one. An
+    /// adapter with another name by now is not the same.
+    pub async fn is_connected(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
+        let objects = &network.objects;
+        let name = unless_gone(self.device_name(&objects.adapter).await)?;
+        if name.as_ref() != Some(&objects.interface) {
+            return Ok(false);
+        }
+        let network = self.network_proxy(objects.network.clone()).await?;
+        let connected = network.connected().await.map_err(dbus_error);
+        Ok(unless_gone(connected)?.unwrap_or(false))
+    }
+
+    /// The name of the network that the adapter `interface` is connected to. `None` if there is
+    /// none, but also if iwd does not list the adapter or refuses to say.
+    pub async fn connected_ssid(&self, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        for path in self.station_paths().await? {
+            let adapter = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
+            let name = unless_gone(self.device_name(&adapter).await)?;
+            if name.as_deref() != Some(interface) {
+                continue;
+            }
+            let station = self.station_proxy(&adapter).await?;
+            let network = station.connected_network().await.map_err(dbus_error);
+            let Some(network) = unless_gone(network)? else {
+                return Ok(None);
+            };
+            let ssid = self.network_proxy(network).await?.name().await;
+            return Ok(unless_gone(ssid.map_err(dbus_error))?.map(String::into_bytes));
+        }
+        Ok(None)
     }
 
     /// Fails if iwd sets addresses, routes and DNS servers itself, or does not say whether it

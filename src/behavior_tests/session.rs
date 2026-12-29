@@ -189,7 +189,14 @@ impl Session {
         handle_terminal_event(&mut self.app, Event::Key(KeyEvent::from(code)));
     }
 
-    /// Edits the settings of a network, as a user would. For `eth0`, this applies them.
+    /// The list as the backend sends it when something has changed.
+    pub async fn refresh(&mut self) {
+        self.networks = listed(&self.app.bus()).await;
+        list_networks(&mut self.app, self.networks.clone());
+    }
+
+    /// Edits the settings of a network, as a user would. For `eth0`, and for a network that the
+    /// list shows as connected, this applies them.
     pub fn save(&mut self, ssid: &str, settings: Settings) {
         while self.app.begin_config_edit().expect("a row").display_name() != ssid {
             self.press(KeyCode::Esc);
@@ -284,9 +291,12 @@ impl Session {
 
     /// Longer than any check of the mocks takes.
     pub async fn assert_no_more_events(&mut self) {
+        self.assert_no_event_for(Duration::from_secs(1)).await;
+    }
+
+    pub async fn assert_no_event_for(&mut self, time: Duration) {
         let next = self.app.recv_backend_event();
-        let next = tokio::time::timeout(Duration::from_secs(1), next).await;
-        assert!(next.is_err());
+        assert!(tokio::time::timeout(time, next).await.is_err());
     }
 
     pub fn start_connection(&mut self, ssid: &str) {

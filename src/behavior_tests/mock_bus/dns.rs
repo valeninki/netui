@@ -26,7 +26,7 @@ use zbus::{
     Connection, Message, ObjectPath, OwnedObjectPath, Variant, fdo::DBusProxy, message::Flags,
 };
 
-use super::{Failure, PrivateBus};
+use super::{Failure, PrivateBus, crashed};
 
 /// `wlan3`, the adapter of the mock iwd's station 3, or `eth0`.
 pub const IFINDEX: i32 = 3;
@@ -74,6 +74,11 @@ pub struct Setup {
     pub takeover: Option<Duration>,
     /// resolved accepts a mode, but goes on with the one it has.
     pub ignores_modes: bool,
+    /// resolved ends when it is told the next mode, and starts again. `Some(true)` if it has taken
+    /// the mode before that.
+    pub crashes: Option<bool>,
+    /// How many times the mode cannot be read after resolved has accepted the next one.
+    pub unreadable_after_mode: usize,
     /// The answer to `ResetServerFeatures`, which is a polkit action of its own.
     pub reset_polkit: Polkit,
     /// When DHCP starts to give out a DNS server. `None` if it never does.
@@ -110,6 +115,8 @@ impl Default for Setup {
             handover: Some(Duration::from_millis(100)),
             takeover: None,
             ignores_modes: false,
+            crashes: None,
+            unreadable_after_mode: 0,
             reset_polkit: Polkit::Allows,
             servers_after: Some(Duration::ZERO),
             static_server: false,
@@ -141,6 +148,8 @@ pub(super) struct State {
     /// The DNS servers that resolved has used without TLS, and goes on using like that.
     plain: BTreeSet<Ipv4Addr>,
     started: Instant,
+    /// How many times the mode still cannot be read.
+    unreadable: usize,
     calls: Vec<String>,
     /// The calls that set a mode and wait for a password.
     questions: Vec<(Connection, Message)>,
@@ -383,6 +392,11 @@ impl RunningDns {
         state.look_up();
     }
 
+    /// The mode can be read again.
+    pub fn fix(&self) {
+        lock(&self.0).unreadable = 0;
+    }
+
     pub fn mode_in_use(&self) -> String {
         lock(&self.0).in_use()
     }
@@ -452,6 +466,7 @@ impl MockDns {
             known: (Vec::new(), String::new()),
             plain: BTreeSet::new(),
             started: Instant::now(),
+            unreadable: 0,
             calls: Vec::new(),
             questions: Vec::new(),
         }));
@@ -540,8 +555,13 @@ async fn dispatch(
         "Get" if is_resolved && interface == "org.freedesktop.DBus.Properties" => {
             let (interface, name): (String, String) = call.body().deserialize()?;
             lock(&state).look_up();
-            let value = property(&lock(&state), path, &interface, &name);
-            return connection.reply(&header, &value).await;
+            if name == "DNSOverTLS" && lock(&state).unreadable > 0 {
+                lock(&state).unreadable -= 1;
+                Failure("org.freedesktop.DBus.Error.Failed", "Cannot read".into())
+            } else {
+                let value = property(&lock(&state), path, &interface, &name);
+                return connection.reply(&header, &value).await;
+            }
         }
         _ => Failure(
             "org.freedesktop.DBus.Error.UnknownMethod",
@@ -639,7 +659,14 @@ fn set(
     }
     let answer = ask_polkit(state.setup.polkit, call);
     if matches!(answer, Some(Ok(()))) {
-        state.accept(mode);
+        let crashes = state.setup.crashes.take();
+        if crashes != Some(false) {
+            state.accept(mode);
+        }
+        if crashes.is_some() {
+            return Some(Err(crashed()));
+        }
+        state.unreadable = std::mem::take(&mut state.setup.unreadable_after_mode);
     }
     answer
 }
