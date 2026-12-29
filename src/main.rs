@@ -37,7 +37,10 @@ use ratatui::{
 };
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use text::sanitize;
-use tokio::time::MissedTickBehavior;
+use tokio::{
+    runtime::{self, Runtime},
+    time::MissedTickBehavior,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy)]
@@ -216,10 +219,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A crash must not write a passphrase to disk. A size limit of 0 (`RLIMIT_CORE`) is not
     // enough: the kernel ignores it if core dumps go to a program, such as systemd-coredump.
     let core_dumps_off = set_dumpable_behavior(DumpableBehavior::NotDumpable);
-    run(core_dumps_off)
+    runtime()?.block_on(run(core_dumps_off))
 }
 
-#[tokio::main(flavor = "multi_thread")]
+/// Two threads are enough: netui mostly waits. The default is one per core, and the allocator keeps
+/// memory for each.
+fn runtime() -> io::Result<Runtime> {
+    runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+}
+
 async fn run(core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(Bus::default());
     if let Err(error) = core_dumps_off {

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::{
     app::{App, BackendEvent, KeepQuestion, NEWS_DURATION},
     backend::bus::Bus,
-    run_app,
+    run_app, runtime,
 };
 
 /// Longer than a few ticks of the loop.
@@ -111,4 +111,11 @@ async fn the_countdown_of_a_question_goes_on_by_itself() {
     // It has said 10 and 9 before.
     assert!(screen.contains("Undone in 8 s."), "{screen}");
     assert!((3..=5).contains(&count), "{count}");
+}
+
+#[test]
+fn netui_does_not_start_a_thread_for_every_core() {
+    let runtime = runtime().expect("a runtime");
+
+    assert_eq!(runtime.metrics().num_workers(), 2);
 }

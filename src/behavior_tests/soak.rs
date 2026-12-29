@@ -31,7 +31,6 @@ use ratatui::{
 };
 use rustix::time::{ClockId, clock_gettime};
 use tokio::{
-    runtime::Runtime,
     sync::{Mutex, mpsc},
     time::sleep,
 };
@@ -49,7 +48,7 @@ use super::{
 use crate::{
     app::App,
     backend::bus::{Bus, Timeouts},
-    run_app, start_backends,
+    run_app, runtime, start_backends,
 };
 
 // ---------------------------------------------------------------------------
@@ -301,7 +300,7 @@ fn soaked_netui_in_a_process_of_its_own() {
     thread::spawn(move || obey(&press, &shown));
 
     // As in `main`.
-    let last_words = Runtime::new().expect("a runtime").block_on(async {
+    let last_words = runtime().expect("a runtime").block_on(async {
         let mut app = App::new(Bus::at(&address, directory.into(), PATIENT));
         // The log is full from the start, or it would count as growth.
         for number in 0..200 {
