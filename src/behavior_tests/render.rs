@@ -283,6 +283,20 @@ fn the_confirmation_tells_names_apart_that_are_drawn_the_same() {
         row_with(&screen, &format!("Hex name : {hex} "));
     }
 
+    // Invisible characters that are replaced give a different name too.
+    for (name, hex) in [
+        ("H\u{34f}ome", "48cd8f6f6d65"),
+        ("a\u{3164}", "61e385a4"),
+        ("a\u{e0100}", "61f3a08480"),
+        ("Home\u{fe0f}", "486f6d65efb88f"),
+    ] {
+        let mut harness = Harness::with_networks(vec![known(name, 80)]);
+        harness.press(KeyCode::Char('d'));
+        let screen = screen(&mut harness, 90, 14);
+
+        row_with(&screen, &format!("Hex name : {hex} "));
+    }
+
     let mut plain = Harness::with_networks(vec![known("Café ", 80)]);
     plain.press(KeyCode::Char('d'));
     let screen = screen(&mut plain, 90, 14);

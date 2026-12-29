@@ -18,24 +18,29 @@ const ZERO_WIDTH_JOINER: char = '\u{200d}';
 /// from passing for `"Home"`.
 pub fn sanitize(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
+    // The last character that was kept, `None` if it was replaced or there was none.
     let mut previous = None;
     let mut characters = value.chars().peekable();
 
     while let Some(character) = characters.next() {
+        let next = characters.peek().copied();
         let safe = if is_joiner(character) {
-            joins_script(previous) && joins_script(characters.peek().copied())
+            joins_script(previous) && joins_script(next)
+        } else if is_variation_selector(character) {
+            selector_has_effect(previous, character, next)
         } else {
             !is_unsafe(character)
         };
         output.push(if safe { character } else { REPLACEMENT });
-        previous = Some(character);
+        previous = safe.then_some(character);
     }
 
     output
 }
 
 /// Persian, Indic scripts and emoji need joiners, so they are kept between two visible
-/// non-ASCII characters. Anywhere else they only make look-alike names.
+/// non-ASCII characters. Anywhere else they only make look-alike names. A variation selector
+/// that was kept counts as a visible character: emoji such as heart on fire need it.
 fn is_joiner(character: char) -> bool {
     matches!(character, ZERO_WIDTH_NON_JOINER | ZERO_WIDTH_JOINER)
 }
@@ -46,6 +51,46 @@ fn joins_script(neighbor: Option<char>) -> bool {
     })
 }
 
+fn is_variation_selector(character: char) -> bool {
+    matches!(character, '\u{fe00}'..='\u{fe0f}')
+}
+
+/// A variation selector changes how the character before it is drawn. Anywhere else it is
+/// invisible and only makes look-alike names, so it is kept only:
+///
+/// - after a kept non-ASCII character that is not a selector or a joiner, for emoji, CJK and
+///   other scripts with variants. Not after Latin, Greek, Cyrillic and what is below U+0530
+///   (without U+00A9 and U+00AE, which are emoji too): their letters have no variants;
+/// - as U+FE0F between an ASCII digit, `#` or `*` and U+20E3, the keycap emoji.
+///
+/// What is left looks the same as the name without the selector: letters of the scripts above
+/// U+0530 (Arabic, Hebrew, Indic and others), and Hangul and CJK, where an unknown variant
+/// draws like the plain character.
+fn selector_has_effect(previous: Option<char>, selector: char, next: Option<char>) -> bool {
+    match previous {
+        None => false,
+        Some(base) if base.is_ascii() => {
+            selector == '\u{fe0f}'
+                && matches!(base, '0'..='9' | '#' | '*')
+                && next == Some('\u{20e3}')
+        }
+        Some(base) => {
+            !is_joiner(base)
+                && !is_variation_selector(base)
+                && (base >= '\u{530}' || matches!(base, '\u{a9}' | '\u{ae}'))
+        }
+    }
+}
+
+/// Everything with the Unicode property Default_Ignorable_Code_Point (Unicode 16, checked
+/// against the tables of `regex-syntax` 0.8.11) is replaced, except:
+///
+/// - U+FE00 to U+FE0F, the variation selectors, which `sanitize` keeps where they have an
+///   effect (see `selector_has_effect`);
+/// - U+200C and U+200D, which `sanitize` keeps between two visible non-ASCII characters.
+///
+/// U+E0100 to U+E01EF, the second block of variation selectors, are replaced: no emoji
+/// needs them.
 fn is_unsafe(character: char) -> bool {
     // C0, DEL and C1. This covers ESC, BEL, newlines and the one-character CSI and OSC.
     character.is_control()
@@ -55,12 +100,16 @@ fn is_unsafe(character: char) -> bool {
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             // Line and paragraph separators.
             | '\u{2028}' | '\u{2029}'
-            // Invisible: soft hyphen, Mongolian vowel separator, zero-width space, word
-            // joiner and invisible operators, deprecated format characters, byte order
-            // mark, interlinear annotations and tags.
-            | '\u{00ad}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2065}'
-            | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
+            // Invisible: soft hyphen, combining grapheme joiner, Hangul and Khmer fillers,
+            // Mongolian free variation selectors and vowel separator, zero-width space,
+            // word joiner and invisible operators, deprecated format characters, byte
+            // order mark, specials and interlinear annotations, musical and shorthand
+            // format controls, and tags with the second block of variation selectors.
+            | '\u{00ad}' | '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{2060}'..='\u{2065}'
+            | '\u{206a}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -142,6 +191,103 @@ mod tests {
     }
 
     #[test]
+    fn every_default_ignorable_character_is_replaced_except_the_kept_ones() {
+        let ranges = [
+            ('\u{ad}', '\u{ad}'),
+            ('\u{34f}', '\u{34f}'),
+            ('\u{61c}', '\u{61c}'),
+            ('\u{115f}', '\u{1160}'),
+            ('\u{17b4}', '\u{17b5}'),
+            ('\u{180b}', '\u{180f}'),
+            ('\u{200b}', '\u{200b}'),
+            ('\u{200e}', '\u{200f}'),
+            ('\u{202a}', '\u{202e}'),
+            ('\u{2060}', '\u{206f}'),
+            ('\u{3164}', '\u{3164}'),
+            ('\u{feff}', '\u{feff}'),
+            ('\u{ffa0}', '\u{ffa0}'),
+            ('\u{fff0}', '\u{fffb}'),
+            ('\u{1bca0}', '\u{1bca3}'),
+            ('\u{1d173}', '\u{1d17a}'),
+            ('\u{e0000}', '\u{e0fff}'),
+        ];
+        for (first, last) in ranges {
+            for character in first..=last {
+                assert_eq!(
+                    sanitize(&format!("H{character}ome")),
+                    "H�ome",
+                    "U+{:04X}",
+                    character as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn variation_selectors_only_stay_where_they_have_an_effect() {
+        for selector in '\u{fe00}'..='\u{fe0f}' {
+            let code = selector as u32;
+            // Replaced: at the start, after ASCII, after letters of scripts without
+            // variants (Latin with accents, Greek, Cyrillic), after a replaced character
+            // or a joiner.
+            for (before, shown_before, after) in [
+                ("", "", "Home"),
+                ("Home", "Home", ""),
+                ("Ho", "Ho", "me"),
+                ("Home ", "Home ", ""),
+                ("Caf\u{e9}", "Caf\u{e9}", ""),
+                ("Cafe\u{301}", "Cafe\u{301}", ""),
+                ("\u{3b1}", "\u{3b1}", ""),
+                ("\u{416}", "\u{416}", ""),
+                ("a\u{1}", "a\u{fffd}", ""),
+                ("\u{e9}\u{202e}", "\u{e9}\u{fffd}", ""),
+                ("\u{e9}\u{200c}", "\u{e9}\u{200c}", ""),
+            ] {
+                let raw = format!("{before}{selector}{after}");
+                let shown = sanitize(&raw);
+                assert_ne!(shown, "Home", "U+{code:04X}");
+                assert_eq!(
+                    shown,
+                    format!("{shown_before}\u{fffd}{after}"),
+                    "U+{code:04X} {raw:?}"
+                );
+            }
+            // Kept: after a visible non-ASCII character that can have variants, once.
+            for base in ['\u{2615}', '\u{a9}', '\u{ae}', '\u{4e00}', '\u{2764}'] {
+                let name = format!("{base}{selector}");
+                assert_eq!(sanitize(&name), name, "U+{code:04X}");
+                assert_eq!(
+                    sanitize(&format!("{name}{selector}")),
+                    format!("{name}\u{fffd}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keycaps_and_joined_emoji_keep_their_selectors() {
+        for name in [
+            "1\u{fe0f}\u{20e3}",
+            "#\u{fe0f}\u{20e3}",
+            "*\u{fe0f}\u{20e3}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}",
+            "\u{1f1f9}\u{1f1f7}",
+        ] {
+            assert_eq!(sanitize(name), name, "{name:?}");
+        }
+        // Without the keycap, the selector after a digit does nothing.
+        assert_eq!(sanitize("1\u{fe0f}"), "1\u{fffd}");
+        assert_eq!(sanitize("a\u{fe0f}\u{20e3}"), "a\u{fffd}\u{20e3}");
+        assert_eq!(sanitize("1\u{fe0e}\u{20e3}"), "1\u{fffd}\u{20e3}");
+    }
+
+    #[test]
+    fn joiners_between_letters_are_kept() {
+        assert_eq!(sanitize("é\u{200d}é\u{200c}é"), "é\u{200d}é\u{200c}é");
+    }
+    #[test]
     fn ordinary_names_are_unchanged() {
         for name in [
             "",
@@ -155,6 +301,9 @@ mod tests {
             "咖啡店",
             "カフェ",
             "커피숍",
+            // The same in decomposed form: leading consonants, vowels, trailing consonants.
+            "\u{110b}\u{1161}\u{1101}\u{1175}\u{11a8}\u{110f}\u{1165}\u{1111}\u{1175}",
+            "\u{1109}\u{116d}\u{11bc}\u{1100}\u{1161}\u{11ab}\u{1112}\u{1161}\u{11b7}",
             "ร้านกาแฟ",
             // Right-to-left text without explicit controls.
             "בית קפה",
@@ -178,6 +327,10 @@ mod tests {
             "é\u{200d}\u{200d}é",
             "é\u{200d}\x1b",
             "👩\u{200d}👧",
+            "Home\u{fe0f}\u{fe0f}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}\u{fe0f}\u{fe0f}",
+            "\u{e9}\u{fe0f}\u{200d}\u{fe0f}\u{e9}",
+            "1\u{fe0f}\u{20e3}\u{fe0f}",
         ] {
             let once = sanitize(raw);
             assert!(!once.contains(is_unsafe), "{raw:?}");
