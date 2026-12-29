@@ -1131,6 +1131,38 @@ async fn invalid_arguments_are_refused_before_anyone_is_asked() {
     assert!(fixture.files().is_empty());
 }
 
+/// The bus lets through far more than any profile needs.
+#[tokio::test]
+async fn very_large_arguments_are_refused_before_anyone_is_asked() {
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start().await;
+    let caller = fixture.caller().await;
+    let long_name = vec![b'a'; 1_000_000];
+    let many_servers: Vec<&[u8]> = vec![&OLD; 100_000];
+
+    let name = Change {
+        ssid: &long_name,
+        ..STRICT
+    };
+    let servers = Change {
+        dns_servers: &many_servers,
+        ..STRICT
+    };
+    for result in [
+        caller.apply(name).await,
+        caller.helper.remove("wlan0", &long_name).await,
+        caller.apply(servers).await,
+    ] {
+        let (name, _) = error(result);
+        assert_eq!(name, "org.freedesktop.DBus.Error.InvalidArgs");
+    }
+
+    assert!(fixture.system.take_log().is_empty());
+    assert!(fixture.files().is_empty());
+    // Whoever sent this has not used up anything.
+    caller.apply(STRICT).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // networkd and resolved
 // ---------------------------------------------------------------------------
@@ -1475,6 +1507,45 @@ async fn a_service_that_hangs_does_not_stop_the_helper() {
         }
         assert_eq!(fixture.system.text("wlan0"), before);
     }
+}
+
+/// They need no authorization, so nothing limits how many of them wait for the worker.
+#[tokio::test]
+async fn a_thousand_calls_that_pile_up_are_all_answered() {
+    let limits = Limits {
+        answer: Duration::from_millis(1000),
+        ..LIMITS
+    };
+    let fixture = Fixture::new().await;
+    let _helper = fixture.start_with(limits).await;
+    let caller = fixture.caller().await;
+    // The bus allows 128 unanswered calls per connection.
+    let mut others = Vec::new();
+    for _ in 0..10 {
+        others.push(fixture.caller().await);
+    }
+    fixture.system.state().stuck = Some(Stuck::DescribeLink);
+
+    let blocked = caller.apply(STRICT);
+    let waiting = async {
+        wait_until(|| async { !fixture.system.take_log().is_empty() }).await;
+        let calls = others
+            .iter()
+            .flat_map(|other| (0..100).map(|_| other.helper.revert()));
+        futures_util::future::join_all(calls).await
+    };
+    let both = tokio::time::timeout(CALL_TIMEOUT, async { tokio::join!(blocked, waiting) });
+    let (blocked, answers) = both.await.expect("answers");
+
+    assert_eq!(message(blocked), "systemd-networkd did not finish in time");
+    assert_eq!(answers.len(), 1000);
+    for answer in answers {
+        assert_eq!(message(answer), NO_TRIAL);
+    }
+    fixture.system.state().stuck = None;
+    caller.apply_dns(NEW).await.unwrap();
+    caller.helper.keep().await.unwrap();
+    assert_eq!(fixture.dns(), ["149.112.112.112"]);
 }
 
 #[tokio::test]
