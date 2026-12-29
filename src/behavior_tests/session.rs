@@ -22,7 +22,7 @@ use crate::{
     backend::{
         DnsOverTlsMode, Ipv4Method, NetworkInterface, WifiBackend, WifiNetwork,
         bus::{Bus, Timeouts},
-        detect_wifi_backend,
+        detect_wifi_backend, stored,
     },
     handle_terminal_event, render, start_connection, start_disconnection, start_forgetting,
 };
@@ -165,8 +165,7 @@ impl Session {
         session
     }
 
-    /// Another netui, which knows nothing about the last one. To be called while no action is
-    /// running.
+    /// Another netui, which knows only what is on disk. To be called while no action is running.
     pub fn restart(&mut self) {
         self.restart_on(self.app.bus());
     }
@@ -176,9 +175,25 @@ impl Session {
     }
 
     fn restart_on(&mut self, bus: Bus) {
+        self.restart_unread_on(bus);
+        self.read_profiles();
+    }
+
+    /// Another netui that has not read the profiles yet.
+    pub fn restart_unread(&mut self) {
+        self.restart_unread_on(self.app.bus());
+    }
+
+    fn restart_unread_on(&mut self, bus: Bus) {
         self.app = App::new(bus);
         list_networks(&mut self.app, self.networks.clone());
         self.list_interfaces();
+    }
+
+    /// What `start_backends` does in the background, here at once.
+    pub fn read_profiles(&mut self) {
+        let event = stored::read(&self.app.bus());
+        self.app.apply_backend_event(event);
     }
 
     pub fn helper(&self) -> &RunningHelper {
@@ -278,6 +293,12 @@ impl Session {
                 assert_eq!(self.dns.mode_in_use(), mode, "{status}");
             }
         }
+    }
+
+    /// The profiles that were read during an action are read again when it has ended.
+    pub async fn until_read_again(&mut self) {
+        self.apply_until(|event| matches!(event, BackendEvent::ProfilesRead { .. }))
+            .await;
     }
 
     /// Also waits for a reset of the DNS policy, if it is said to be pending.

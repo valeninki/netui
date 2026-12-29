@@ -163,6 +163,16 @@ async fn b5_the_screen_and_the_keys_work_while_the_bus_does_not_answer() {
     }
 }
 
+/// The next event of the services, not the one of the profiles that were read at the start.
+async fn backend_event(app: &mut App) -> BackendEvent {
+    loop {
+        let event = soon(app.recv_backend_event()).await.expect("event");
+        if !matches!(event, BackendEvent::ProfilesRead { .. }) {
+            return event;
+        }
+    }
+}
+
 #[tokio::test]
 async fn startup_reports_a_silent_bus_and_goes_on_trying() {
     let silent = SilentBus::start();
@@ -177,7 +187,7 @@ async fn startup_reports_a_silent_bus_and_goes_on_trying() {
     let mut app = App::new(silent.bus(SHORT));
 
     start_backends(&app);
-    let reported = soon(app.recv_backend_event()).await.expect("event");
+    let reported = backend_event(&mut app).await;
     assert!(matches!(
         &reported,
         BackendEvent::Failed { error, .. } if error == "timed out: the system bus did not answer"
@@ -206,7 +216,7 @@ async fn a_silent_iwd_does_not_hold_up_networkd() {
     let mut app = App::new(private.bus(Timeouts::default()));
 
     start_backends(&app);
-    let event = soon(app.recv_backend_event()).await.expect("event");
+    let event = backend_event(&mut app).await;
     app.apply_backend_event(event);
 
     assert_eq!(app.interfaces().len(), 1);

@@ -270,7 +270,9 @@ async fn apply(
         match state.script.apply {
             Reply::Fails(text) => {
                 if state.script.cannot_undo {
-                    dns::lock(&state.link).set_profile(&ssid, Some(profile));
+                    let mut link = dns::lock(&state.link);
+                    link.set_profile(&ssid, Some(profile));
+                    link.mark_on_trial(&ssid);
                 }
                 return Some(Err(Failure(FAILED, text.into())));
             }
@@ -281,6 +283,7 @@ async fn apply(
         let link = state.link.clone();
         let mut link = dns::lock(&link);
         let before = link.set_profile(&ssid, Some(profile));
+        link.mark_on_trial(&ssid);
         state.trial = Some(Trial {
             caller: caller.clone(),
             ssid: ssid.clone(),
@@ -405,7 +408,9 @@ fn end_trial(
         Reply::Works | Reply::WorksSilently => {}
     }
     if keep {
-        state.trial = None;
+        if let Some(trial) = state.trial.take() {
+            dns::lock(&state.link).mark_kept(&trial.ssid);
+        }
     } else {
         state.undo();
     }

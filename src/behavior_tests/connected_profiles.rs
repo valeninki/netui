@@ -1072,7 +1072,8 @@ async fn a_profile_that_may_have_been_kept_is_applied_again_by_the_next_connecti
     }
 }
 
-/// netui does not know what was kept before it was started, and must not replace it.
+/// netui does not know what was kept before it was started, and must not replace it. Here it
+/// cannot know, because the change was not kept.
 #[tokio::test]
 async fn the_next_connection_does_not_try_defaults_that_nobody_has_chosen() {
     let apply = Script {
@@ -1090,6 +1091,7 @@ async fn the_next_connection_does_not_try_defaults_that_nobody_has_chosen() {
     for (script, key) in [(apply, None), (keep, Some('y')), (revert, Some('n'))] {
         let mut session = at_home(Setup::default(), Script::default()).await;
         save_and_keep(&mut session, STRICT).await;
+        session.dns.leave_on_trial("home");
         session.restart();
         session.helper().change(|now| *now = script);
         session.save("home", SERVERS);

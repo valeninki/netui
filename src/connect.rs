@@ -270,7 +270,8 @@ impl Connection {
     }
 
     /// Whether the link would use something else than the default settings for the network. The
-    /// user has saved those, but netui does not know what was kept before it was started.
+    /// user has saved those, but netui does not know what was kept before it was started, if that
+    /// was a mode or a profile that it could not read.
     async fn has_other_settings(&self) -> Result<bool, BackendError> {
         if self.applier.has_profile().await? {
             return Ok(true);

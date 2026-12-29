@@ -58,14 +58,17 @@ impl KeptMode {
         .to_string()
     }
 
+    /// What is written down for `interface`, whether or not the link still has it.
+    pub fn written(bus: &Bus, interface: &str) -> Option<Self> {
+        let directory = bus.markers().ok()?;
+        let text = fs::read_to_string(directory.join(format!("{PREFIX}{interface}"))).ok()?;
+        Self::parse(&text)
+    }
+
     /// The mode that netui has left on `interface`, if the link still has it.
     pub async fn find(bus: &Bus, interface: &str) -> Result<Option<Self>, BackendError> {
-        let Ok(directory) = bus.markers() else {
-            return Ok(None);
-        };
         // Usually, there is no such file, and resolved need not be asked.
-        let text = fs::read_to_string(directory.join(format!("{PREFIX}{interface}")));
-        let Some(kept) = text.ok().and_then(|text| Self::parse(&text)) else {
+        let Some(kept) = Self::written(bus, interface) else {
             return Ok(None);
         };
         let link = DnsLink::open(bus, interface).await?;

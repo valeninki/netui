@@ -23,7 +23,7 @@ use app::{
 use apply::start_applying;
 use backend::{
     DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus, networkd,
-    spawn_wifi_listener,
+    spawn_wifi_listener, stored,
 };
 use connect::{start_connection, start_disconnection, start_forgetting, undo_leftovers};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -254,6 +254,7 @@ async fn run(core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error
 fn start_backends(app: &App) {
     spawn_wifi_listener(app.bus(), app.backend_event_sender(), app.actions_ended());
     networkd::spawn_listener(app.bus(), app.backend_event_sender());
+    stored::spawn(app.bus(), app.backend_event_sender());
 }
 
 /// The next event that is already there, without waiting for one.

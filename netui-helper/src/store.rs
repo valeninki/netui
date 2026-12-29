@@ -22,11 +22,17 @@
 //! ([`Store::clean_up`]).
 
 use std::{
-    io,
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read},
+    os::{fd::OwnedFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
 };
 
-use rustix::fs::FileType;
+use rustix::{
+    fs::{AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+};
 use thiserror::Error;
 
 use crate::{
@@ -156,6 +162,160 @@ pub fn file_name(link: &Link) -> String {
 /// The link whose profile is in the file `name`, see [`file_name`]. `None` for every other name.
 pub fn link_of_file(name: &str) -> Option<Link> {
     Names::link_of(name).filter(|link| file_name(link) == name)
+}
+
+/// Why [`read_kept`] gives no profile.
+#[derive(Debug, Error)]
+pub enum Unread {
+    #[error("it is not the name of a profile")]
+    NotProfile,
+    #[error("its files are gone")]
+    Gone,
+    #[error("{0}")]
+    Unexpected(&'static str),
+    #[error("its last change has not been kept")]
+    OnTrial,
+    #[error("an older version is left, so networkd may use another one")]
+    Unsettled,
+    #[error("it changed while it was read")]
+    Changed,
+    #[error("its text is too large")]
+    TooLarge,
+    #[error("its text is not what netui writes")]
+    Foreign,
+    #[error("its text is for another link than its name")]
+    OtherLink,
+    #[error("cannot {action}: {source}")]
+    Io {
+        action: &'static str,
+        source: io::Error,
+    },
+}
+
+/// More than the text of any profile.
+const MAX_TEXT: u64 = 16 * 1024;
+
+/// What a user who cannot change `directory` can tell about the profile in the file `name`:
+/// the link that it is for, and the settings, if networkd reads a version that was kept. The
+/// result is that of one version, also if the helper changes the profile meanwhile.
+///
+/// Nothing counts while a `.swap` directory exists: networkd may then use another version than
+/// the files show.
+///
+/// The files are all there is to go by: they do not say whether networkd has loaded them.
+pub fn read_kept(directory: &Path, name: &str) -> Result<(Link, Profile), Unread> {
+    let link = link_of_file(name).ok_or(Unread::NotProfile)?;
+    let names = Names::new(&link);
+    let io = |action| {
+        move |error: Errno| Unread::Io {
+            action,
+            source: error.into(),
+        }
+    };
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let directory = rustix::fs::open(directory, flags, Mode::empty()).map_err(io("open"))?;
+    match rustix::fs::readlinkat(&directory, &names.file, Vec::new()) {
+        Ok(target) if Path::new(OsStr::from_bytes(target.to_bytes())) == names.target() => {}
+        Ok(_) | Err(Errno::INVAL) => {
+            return Err(Unread::Unexpected("its link leads somewhere else"));
+        }
+        Err(Errno::NOENT) => return Err(Unread::Gone),
+        Err(error) => return Err(io("read its link")(error)),
+    }
+    // What is open stays one version, also if the helper swaps it for another one meanwhile.
+    let version = match rustix::fs::openat(
+        &directory,
+        &names.directory,
+        flags | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(version) => version,
+        Err(Errno::NOENT) => return Err(Unread::Gone),
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            return Err(Unread::Unexpected("its directory is not one"));
+        }
+        Err(error) => return Err(io("open its directory")(error)),
+    };
+    require_kept(&version)?;
+    // networkd can have loaded another version than the files show while there is one, see the
+    // module doc. It is gone after `keep`, and after `clean_up` for a change that was undone.
+    match rustix::fs::statat(&directory, &names.swap, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(Unread::Unsettled),
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(io("look for an older version")(error)),
+    }
+    let text = read_text(&version)?;
+    #[cfg(test)]
+    if let Some(hook) = tests::AFTER_TEXT.take() {
+        hook();
+    }
+    // The version may have been put on trial while it was read, or reused for another one: it
+    // loses `not-kept` before its text goes. Then it is no longer where its name leads.
+    require_kept(&version)?;
+    require_current(&directory, &names.directory, &version)?;
+
+    let (found, profile) = file::read(&text).map_err(|_| Unread::Foreign)?;
+    if found != link {
+        return Err(Unread::OtherLink);
+    }
+    Ok((link, profile))
+}
+
+/// Fails if the version has `not-kept`, which is how [`Store`] tells a version on trial.
+fn require_kept(version: &OwnedFd) -> Result<(), Unread> {
+    match rustix::fs::statat(version, NOT_KEPT, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Err(Unread::OnTrial),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(Unread::Io {
+            action: "look whether its last change was kept",
+            source: error.into(),
+        }),
+    }
+}
+
+/// Fails unless `name` in `directory` still leads to the directory `version`, which is open.
+fn require_current(directory: &OwnedFd, name: &str, version: &OwnedFd) -> Result<(), Unread> {
+    let io = |error: Errno| Unread::Io {
+        action: "check its directory",
+        source: error.into(),
+    };
+    let open = rustix::fs::fstat(version).map_err(io)?;
+    match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) if (now.st_dev, now.st_ino) == (open.st_dev, open.st_ino) => Ok(()),
+        Ok(_) | Err(Errno::NOENT) => Err(Unread::Changed),
+        Err(error) => Err(io(error)),
+    }
+}
+
+fn read_text(version: &OwnedFd) -> Result<String, Unread> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let io = |action| {
+        move |error: io::Error| Unread::Io {
+            action,
+            source: error,
+        }
+    };
+    let file = match rustix::fs::openat(version, PROFILE, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::NOENT) => return Err(Unread::Gone),
+        Err(Errno::LOOP) => return Err(Unread::Unexpected("its text is a link")),
+        Err(error) => return Err(io("open its text")(error.into())),
+    };
+    let stat = rustix::fs::fstat(&file).map_err(|error| io("read its text")(error.into()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(Unread::Unexpected("its text is not a regular file"));
+    }
+    // It can grow while this reads it.
+    let mut text = Vec::new();
+    File::from(file)
+        .take(MAX_TEXT + 1)
+        .read_to_end(&mut text)
+        .map_err(io("read its text"))?;
+    if text.len() as u64 > MAX_TEXT {
+        return Err(Unread::TooLarge);
+    }
+    String::from_utf8(text).map_err(|_| Unread::Foreign)
 }
 
 fn from_hex(digits: &str) -> Option<Vec<u8>> {

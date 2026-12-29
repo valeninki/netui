@@ -6,6 +6,7 @@ pub mod networkd;
 pub mod profile;
 pub mod resolved;
 mod signals;
+pub mod stored;
 pub mod unkept;
 mod wifi_listener;
 pub mod wpa_supplicant;
@@ -147,6 +148,31 @@ impl Default for WifiConfig {
 }
 
 impl WifiConfig {
+    /// What the editor shows for `profile`, if that gives the same profile back. Nothing else
+    /// may be shown as if it were the profile.
+    pub fn showing(profile: &Profile) -> Option<Self> {
+        let (ipv4_method, ip_address, gateway) = match profile.address {
+            Some(address) => (
+                Ipv4Method::Static,
+                format!("{}/{}", address.address(), address.prefix()),
+                address.gateway().to_string(),
+            ),
+            None => (Ipv4Method::Dhcp, String::new(), String::new()),
+        };
+        let servers = profile.dns_servers.as_slice().iter();
+        let config = Self {
+            ipv4_method,
+            ip_address,
+            gateway,
+            dns_servers: servers
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            dns_over_tls: profile.dns_over_tls,
+        };
+        (config.profile().ok().as_ref() == Some(profile)).then_some(config)
+    }
+
     pub fn dns_server_list(&self) -> Result<Vec<std::net::Ipv4Addr>, BackendError> {
         self.dns_servers
             .split(',')

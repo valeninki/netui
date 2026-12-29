@@ -23,6 +23,7 @@ mod render;
 mod selection;
 mod session;
 mod status;
+mod stored_profiles;
 mod unkept;
 mod unknown_header;
 mod unresponsive;

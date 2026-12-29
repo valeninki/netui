@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,7 @@ use crate::{
         BackendError, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
         bus::{Bus, Cancel, CancelHandle},
         resolved::ChangedAdapters,
+        stored,
         unkept::UnkeptModes,
     },
     secret::Secret,
@@ -63,6 +64,39 @@ struct Status {
     since: Instant,
 }
 
+/// A profile that was kept before netui was started.
+#[derive(Debug, Clone)]
+pub struct StoredProfile {
+    pub target: ConfigTarget,
+    pub profile: Profile,
+    /// What the editor shows for it.
+    pub config: WifiConfig,
+}
+
+/// What the user has done before the profiles on disk were read.
+#[derive(Debug, Default)]
+struct Touched {
+    targets: HashSet<ConfigTarget>,
+    /// Networks that were forgotten, on one adapter or on all.
+    forgotten: Vec<(Vec<u8>, Option<String>)>,
+}
+
+impl Touched {
+    fn has(&self, target: &ConfigTarget) -> bool {
+        self.targets.contains(target)
+            || (self.forgotten.iter())
+                .any(|(ssid, interface)| is_forgotten(target, ssid, interface))
+    }
+}
+
+/// Whether `target` is for a network that was forgotten on `interface`, or on every adapter.
+fn is_forgotten(target: &ConfigTarget, ssid: &[u8], interface: &Option<String>) -> bool {
+    matches!(target, ConfigTarget::Wifi { ssid: name, .. } if name == ssid)
+        && interface
+            .as_ref()
+            .is_none_or(|only| target.interface() == only)
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     WifiScanStateChanged(bool),
@@ -103,6 +137,14 @@ pub enum BackendEvent {
     ProfileKept {
         target: ConfigTarget,
         profile: Option<Profile>,
+    },
+    /// What was found in networkd's directory when netui started, once. Only kept profiles are
+    /// in `found`. `notes` say what was left out. What the user has done since then is not
+    /// overwritten. Not taken while an action runs: a change on trial would be read as it is, so
+    /// they are read again once it has ended.
+    ProfilesRead {
+        found: Vec<StoredProfile>,
+        notes: Vec<String>,
     },
     /// The profile of the default settings that was kept is removed again, so there is none.
     ProfileRemoved {
@@ -200,7 +242,8 @@ pub struct WantedProfile {
     /// known what the link uses, and netui leaves it alone.
     pub is_uncertain: bool,
     /// The user has saved the default settings, but netui does not know what was kept before it
-    /// was started. So it has to look whether `is_changed` is true.
+    /// was started, if that was a mode or a profile that it could not read. So it has to look
+    /// whether `is_changed` is true.
     pub may_replace: bool,
     /// Whether the user has saved it. Otherwise it is netui's own choice for the network.
     pub is_chosen: bool,
@@ -377,6 +420,11 @@ pub struct App {
     /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session, or it is
     /// removed again.
     kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
+    /// Until the profiles on disk are read.
+    touched: Option<Touched>,
+    /// The profiles were read while an action was running, so they are read again when it has
+    /// ended. They show a change on trial then, and only the outcome of the action counts.
+    must_read_again: bool,
     /// Takes the answer to the question of [`InputMode::Keep`].
     keep_answer: Option<mpsc::Sender<bool>>,
     /// Quit as soon as the running action has ended.
@@ -425,6 +473,8 @@ impl App {
             session_profiles: HashMap::new(),
             saved_profile: None,
             kept_profiles: HashMap::new(),
+            touched: Some(Touched::default()),
+            must_read_again: false,
             keep_answer: None,
             is_quitting: false,
             should_quit: false,
@@ -540,6 +590,7 @@ impl App {
                 self.keep_answer = Some(answer);
             }
             BackendEvent::ProfileKept { target, profile } => {
+                self.touch(&target);
                 if profile.is_some()
                     && let Some(saved) = self.saved_profile.take_if(|saved| saved.target == target)
                 {
@@ -548,22 +599,24 @@ impl App {
                 self.kept_profiles.insert(target, profile);
             }
             BackendEvent::ProfileRemoved { target } => {
+                self.touch(&target);
                 self.kept_profiles.remove(&target);
             }
+            BackendEvent::ProfilesRead { .. } if self.running_action.is_some() => {
+                self.must_read_again = self.touched.is_some();
+            }
+            BackendEvent::ProfilesRead { found, notes } => self.read_profiles(found, notes),
             BackendEvent::NetworkForgotten {
                 ssid,
                 interface,
                 uncertain,
             } => {
-                let is_forgotten = |target: &ConfigTarget| {
-                    matches!(target, ConfigTarget::Wifi { ssid: name, .. } if *name == ssid)
-                        && interface
-                            .as_ref()
-                            .is_none_or(|only| target.interface() == only)
-                };
-                self.session_profiles
-                    .retain(|target, _| !is_forgotten(target));
-                self.kept_profiles.retain(|target, _| !is_forgotten(target));
+                if let Some(touched) = &mut self.touched {
+                    touched.forgotten.push((ssid.clone(), interface.clone()));
+                }
+                let is_gone = |target: &ConfigTarget| is_forgotten(target, &ssid, &interface);
+                self.session_profiles.retain(|target, _| !is_gone(target));
+                self.kept_profiles.retain(|target, _| !is_gone(target));
                 for interface in uncertain {
                     let ssid = ssid.clone();
                     self.kept_profiles
@@ -571,6 +624,7 @@ impl App {
                 }
             }
             BackendEvent::ProfileUnconfirmed { target } => {
+                self.touch(&target);
                 if let Some(saved) = self
                     .saved_profile
                     .take_if(|saved| saved.target == target && saved.connected.is_some())
@@ -582,6 +636,9 @@ impl App {
             BackendEvent::ActionCompleted(result) => {
                 self.close_questions();
                 self.running_action = None;
+                if std::mem::take(&mut self.must_read_again) {
+                    stored::spawn(self.bus.clone(), self.backend_event_tx.clone());
+                }
                 self.saved_profile = None;
                 self.actions_ended.send_modify(|ended| *ended += 1);
 
@@ -1168,6 +1225,7 @@ impl App {
         if connected.is_none() && matches!(target, ConfigTarget::Wifi { .. }) {
             // Begins with what a narrow footer must not cut off.
             let message = "Profile saved, not in use until you connect again";
+            self.touch(&target);
             self.session_profiles.insert(target, config);
             self.notify(message);
             self.add_log(message.into());
@@ -1452,6 +1510,37 @@ impl App {
             })
     }
 
+    /// Remembers that the user has done something for `target`, which the profiles on disk must
+    /// not overwrite. Only until they are read.
+    fn touch(&mut self, target: &ConfigTarget) {
+        if let Some(touched) = &mut self.touched {
+            touched.targets.insert(target.clone());
+        }
+    }
+
+    /// Takes the profiles that were kept before netui was started, unless the user has done
+    /// something for the same target since. Only the first time.
+    fn read_profiles(&mut self, found: Vec<StoredProfile>, notes: Vec<String>) {
+        let Some(touched) = self.touched.take() else {
+            return;
+        };
+        for note in notes {
+            self.add_log(note);
+        }
+        for StoredProfile {
+            target,
+            profile,
+            config,
+        } in found
+        {
+            if touched.has(&target) {
+                continue;
+            }
+            self.session_profiles.insert(target.clone(), config);
+            self.kept_profiles.insert(target, Some(profile));
+        }
+    }
+
     fn session_profile(&self, target: &ConfigTarget) -> WifiConfig {
         self.session_profiles
             .get(target)
@@ -1488,6 +1577,19 @@ impl ConfigTarget {
         Self::Wifi {
             interface: network.objects.interface.clone(),
             ssid: network.ssid_bytes.clone(),
+        }
+    }
+
+    /// What a profile for `link` is for.
+    pub fn of_link(link: &Link) -> Self {
+        match link {
+            Link::Ethernet { interface } => Self::Ethernet {
+                interface: interface.as_str().into(),
+            },
+            Link::Wifi { interface, ssid } => Self::Wifi {
+                interface: interface.as_str().into(),
+                ssid: ssid.as_str().as_bytes().to_vec(),
+            },
         }
     }
 }

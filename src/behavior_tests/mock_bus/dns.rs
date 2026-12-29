@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use netui_helper::{InterfaceName, Link, Profile, Ssid, store};
+use netui_helper::{InterfaceName, Link, Profile, Ssid, file, store};
 use serde_json::json;
 use zbus::{
     Connection, Message, ObjectPath, OwnedObjectPath, Variant, fdo::DBusProxy, message::Flags,
@@ -267,24 +267,64 @@ impl State {
         self.look_up();
     }
 
-    /// Puts a profile into use, or takes it out of use. Returns the previous one.
+    /// Puts a kept profile into use, or takes it out of use, with the files that the helper writes.
+    /// Returns the previous one.
     pub(super) fn set_profile(&mut self, ssid: &str, profile: Option<Profile>) -> Option<Profile> {
         self.look_up();
-        let file = self.files.join(profile_file(ssid));
         let before = match profile {
             Some(profile) => {
-                // It leads to the user's own file, which is not there.
-                std::fs::create_dir_all(&self.files).expect("directory");
-                let _ = symlink("base", file);
+                self.write_files(ssid, &profile);
                 self.profiles.insert(ssid.into(), (profile, Instant::now()))
             }
             None => {
-                let _ = std::fs::remove_file(file);
+                self.remove_files(self.interface(), ssid);
                 self.profiles.remove(ssid)
             }
         };
         self.look_up();
         before.map(|(profile, _)| profile)
+    }
+
+    /// The files of the real helper: the file that networkd reads leads to the version in use,
+    /// which holds the profile and a link to the user's own file, which is not there.
+    fn write_files(&self, ssid: &str, profile: &Profile) {
+        self.remove_files(self.interface(), ssid);
+        let link = link_on(self.interface(), ssid);
+        let name = store::file_name(&link);
+        let directory = self.files.join(format!("{name}.d"));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let base = file::Base {
+            dhcp: file::Dhcp::Yes,
+            route_metric: None,
+        };
+        let text = file::write(&link, profile, base);
+        std::fs::write(directory.join("99-netui.conf"), text).expect("file");
+        symlink("base-missing", directory.join("base")).expect("link");
+        symlink(format!("{name}.d/base"), self.files.join(name)).expect("link");
+    }
+
+    fn remove_files(&self, interface: &str, ssid: &str) {
+        let name = file_on(interface, ssid);
+        let _ = std::fs::remove_file(self.files.join(&name));
+        let _ = std::fs::remove_dir_all(self.files.join(format!("{name}.d")));
+    }
+
+    fn write_swap(&self, ssid: &str) {
+        let name = profile_file(ssid);
+        let swap = self.files.join(format!("{name}.d.swap"));
+        std::fs::create_dir_all(&swap).expect("directory");
+        std::fs::write(swap.join("not-kept"), "").expect("file");
+    }
+
+    /// The profile that was put into use is on trial, as long as it is not kept.
+    pub(super) fn mark_on_trial(&self, ssid: &str) {
+        let name = profile_file(ssid);
+        let _ = std::fs::write(self.files.join(format!("{name}.d")).join("not-kept"), "");
+    }
+
+    pub(super) fn mark_kept(&self, ssid: &str) {
+        let name = profile_file(ssid);
+        let _ = std::fs::remove_file(self.files.join(format!("{name}.d")).join("not-kept"));
     }
 
     /// Takes the profile of a network out of use, also on an interface that this is not about.
@@ -293,7 +333,7 @@ impl State {
             self.set_profile(ssid, None);
             self.forget_features();
         } else {
-            let _ = std::fs::remove_file(self.files.join(file_on(interface, ssid)));
+            self.remove_files(interface, ssid);
         }
     }
 
@@ -418,6 +458,22 @@ impl RunningDns {
         state.profiles.get(ssid).map(|(profile, _)| profile.clone())
     }
 
+    /// A kept profile that is in use before netui starts, as if somebody else had kept it. The
+    /// name of `eth0` is empty.
+    pub fn keep_before_start(&self, ssid: &str, profile: Profile) {
+        lock(&self.0).set_profile(ssid, Some(profile));
+    }
+
+    /// The version that was undone is left in `.swap` until networkd has loaded the files.
+    pub fn leave_swap(&self, ssid: &str) {
+        lock(&self.0).write_swap(ssid);
+    }
+
+    /// The last change to the profile is not kept, as left by a crash or by another netui.
+    pub fn leave_on_trial(&self, ssid: &str) {
+        lock(&self.0).mark_on_trial(ssid);
+    }
+
     /// Whether a lookup can leave the machine without TLS.
     pub fn sends_plain_queries(&self) -> bool {
         let mut state = lock(&self.0);
@@ -442,15 +498,20 @@ fn profile_file(ssid: &str) -> String {
 
 /// The name of the file for a network on `interface`. The name of Ethernet is empty.
 pub fn file_on(interface: &str, ssid: &str) -> String {
+    store::file_name(&link_on(interface, ssid))
+}
+
+/// The link of a network on `interface`. The name of Ethernet is empty.
+pub fn link_on(interface: &str, ssid: &str) -> Link {
     let interface = InterfaceName::new(interface).expect("interface name");
-    store::file_name(&if ssid.is_empty() {
+    if ssid.is_empty() {
         Link::Ethernet { interface }
     } else {
         Link::Wifi {
             interface,
             ssid: Ssid::new(ssid.as_bytes()).expect("SSID"),
         }
-    })
+    }
 }
 
 pub(super) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {

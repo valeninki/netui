@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -7,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{Error, Names, OwnFile, Store, file_name, link_of_file};
+use super::{Error, Names, OwnFile, Store, Unread, file_name, link_of_file};
 use crate::{
     DnsOverTlsMode, DnsServers, InterfaceName, Link, Profile, Ssid, StaticAddress,
     dir::stop,
@@ -891,4 +892,203 @@ fn a_directory_behind_a_link_is_refused() {
     }
     assert!(Store::open(&root.join("missing")).is_err());
     assert!(Store::open(&root.join("own/20-wifi.network")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Reading a profile without being the helper
+// ---------------------------------------------------------------------------
+
+fn read(directories: &Directories) -> Result<(Link, Profile), super::Unread> {
+    super::read_kept(&directories.network(), HOME)
+}
+
+#[test]
+fn a_kept_profile_is_read_back_with_its_link() {
+    let directories = Directories::with_kept(&old());
+    assert_eq!(read(&directories).unwrap(), (home(), old()));
+
+    // Also while a newer version waits for the helper to be done with it.
+    let (directories, _) = prepared(Some(old()), None);
+    directories.apply(&mut directories.open(), &new()).unwrap();
+    directories.open().keep(&home()).unwrap();
+    assert_eq!(read(&directories).unwrap(), (home(), new()));
+}
+
+#[test]
+fn a_version_on_trial_is_not_read() {
+    let (directories, _) = prepared(None, Some(old()));
+    assert!(matches!(read(&directories), Err(super::Unread::OnTrial)));
+
+    // The version that was kept before is in `.swap`, and is not what networkd uses.
+    let (directories, _) = prepared(Some(old()), Some(new()));
+    assert!(matches!(read(&directories), Err(super::Unread::OnTrial)));
+
+    // The undone version is in `.swap` until networkd has loaded the files, and what networkd
+    // uses is not the files' to tell until then.
+    directories.open().undo(&home()).unwrap();
+    assert!(matches!(read(&directories), Err(super::Unread::Unsettled)));
+    directories.open().clean_up().unwrap();
+    assert_eq!(read(&directories).unwrap(), (home(), old()));
+}
+
+#[test]
+fn only_a_profile_that_networkd_reads_is_read() {
+    let directories = Directories::with_kept(&old());
+    let other = directories.at("elsewhere");
+    fs::write(&other, "").unwrap();
+    for target in ["elsewhere", "../own/20-wifi.network", "/etc/passwd"] {
+        fs::remove_file(directories.at(HOME)).unwrap();
+        symlink(target, directories.at(HOME)).unwrap();
+        assert!(read(&directories).is_err(), "{target}");
+    }
+
+    // A file in place of the link.
+    fs::remove_file(directories.at(HOME)).unwrap();
+    fs::write(directories.at(HOME), fs::read_to_string(&other).unwrap()).unwrap();
+    assert!(read(&directories).is_err());
+
+    // The link is gone, as in a removal that was interrupted.
+    fs::remove_file(directories.at(HOME)).unwrap();
+    assert!(matches!(read(&directories), Err(super::Unread::Gone)));
+}
+
+#[test]
+fn a_name_that_is_no_profile_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    for name in [HOME_DIRECTORY, HOME_SWAP, "20-wifi.network", "", "../x"] {
+        let error = super::read_kept(&directories.network(), name).unwrap_err();
+        assert!(matches!(error, super::Unread::NotProfile), "{name}");
+    }
+    assert!(super::read_kept(&directories.root.join("missing"), HOME).is_err());
+}
+
+#[test]
+fn text_that_netui_did_not_write_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    let text = directories.at(HOME_DIRECTORY).join("99-netui.conf");
+    let written = fs::read_to_string(&text).unwrap();
+    let other = file::write(
+        &wifi("Cafe"),
+        &old(),
+        Base {
+            dhcp: Dhcp::Yes,
+            route_metric: None,
+        },
+    );
+    let changed = [
+        written.replace("DNS=9.9.9.9", "DNS=09.9.9.9"),
+        format!("{written}[Link]\nMTUBytes=9000\n"),
+        written.replace("DNSOverTLS=yes", "DNSOverTLS=opportunistic"),
+        String::new(),
+        "\u{0}".into(),
+        // Valid, but for another network than the name says.
+        other,
+    ];
+    for text_of in changed {
+        fs::write(&text, text_of).unwrap();
+        assert!(read(&directories).is_err());
+    }
+    fs::write(&text, [0xff, 0xfe]).unwrap();
+    assert!(read(&directories).is_err());
+}
+
+#[test]
+fn text_that_is_too_large_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    let text = directories.at(HOME_DIRECTORY).join("99-netui.conf");
+    let written = fs::read_to_string(&text).unwrap();
+    fs::write(&text, format!("{written}{}", "#".repeat(1 << 20))).unwrap();
+    assert!(matches!(read(&directories), Err(super::Unread::TooLarge)));
+}
+
+#[test]
+fn text_that_is_not_a_plain_file_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    let text = directories.at(HOME_DIRECTORY).join("99-netui.conf");
+    let written = fs::read_to_string(&text).unwrap();
+    fs::remove_file(&text).unwrap();
+    fs::write(directories.at("real"), written).unwrap();
+    symlink(directories.at("real"), &text).unwrap();
+    assert!(matches!(
+        read(&directories),
+        Err(super::Unread::Unexpected(_))
+    ));
+
+    fs::remove_file(&text).unwrap();
+    let fifo = Command::new("mkfifo").arg(&text).status().unwrap();
+    assert!(fifo.success());
+    assert!(matches!(
+        read(&directories),
+        Err(super::Unread::Unexpected(_))
+    ));
+
+    fs::remove_file(&text).unwrap();
+    fs::create_dir(&text).unwrap();
+    assert!(matches!(
+        read(&directories),
+        Err(super::Unread::Unexpected(_))
+    ));
+}
+
+#[test]
+fn a_profile_that_cannot_be_opened_is_not_read() {
+    let directories = Directories::with_kept(&old());
+    let text = directories.at(HOME_DIRECTORY).join("99-netui.conf");
+    set_mode(&text, 0o000);
+    // root can read anything.
+    let can_read = fs::read(&text).is_ok();
+    assert_eq!(read(&directories).is_ok(), can_read);
+    set_mode(&text, 0o644);
+
+    fs::remove_file(&text).unwrap();
+    assert!(matches!(read(&directories), Err(super::Unread::Gone)));
+    fs::remove_dir(directories.at(HOME_DIRECTORY).join("base")).ok();
+    fs::remove_dir_all(directories.at(HOME_DIRECTORY)).unwrap();
+    assert!(matches!(read(&directories), Err(super::Unread::Gone)));
+}
+
+thread_local! {
+    /// Runs once in `read_kept`, after it has read the text.
+    pub(super) static AFTER_TEXT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[test]
+fn a_leftover_version_is_not_counted_in_any_state() {
+    // After a change that was kept, nothing is left.
+    let (directories, _) = prepared(Some(old()), None);
+    directories.apply(&mut directories.open(), &new()).unwrap();
+    directories.open().keep(&home()).unwrap();
+    assert!(!directories.at(HOME_SWAP).exists());
+
+    for kept in [true, false] {
+        fs::create_dir(directories.at(HOME_SWAP)).unwrap();
+        if !kept {
+            fs::write(directories.at(HOME_SWAP).join("not-kept"), "").unwrap();
+        }
+        assert!(matches!(read(&directories), Err(Unread::Unsettled)));
+        fs::remove_dir_all(directories.at(HOME_SWAP)).unwrap();
+    }
+    assert_eq!(read(&directories).unwrap(), (home(), new()));
+}
+
+/// The helper reuses `.swap` for the next change: it empties the version first, so that the
+/// version that was open loses `not-kept` before it loses its text.
+#[test]
+fn a_version_that_is_gone_from_its_name_while_it_is_read_is_not_counted() {
+    let moves: [fn(&Path); 2] = [
+        |network| fs::rename(network.join(HOME_DIRECTORY), network.join(HOME_SWAP)).unwrap(),
+        |network| {
+            fs::rename(network.join(HOME_DIRECTORY), network.join("moved")).unwrap();
+            fs::create_dir(network.join(HOME_DIRECTORY)).unwrap();
+        },
+    ];
+    for change in moves {
+        let directories = Directories::with_kept(&old());
+        let network = directories.network();
+        AFTER_TEXT.set(Some(Box::new(move || change(&network))));
+
+        let error = read(&directories).unwrap_err();
+
+        assert!(matches!(error, Unread::Changed), "{error}");
+    }
 }

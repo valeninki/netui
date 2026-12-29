@@ -15,7 +15,7 @@ A lightweight, keyboard-driven Terminal User Interface (TUI) network manager bui
 - **Wi-Fi association and scanning:** direct IWD D-Bus integration through `net.connman.iwd`.
 - **Interface and link tracking:** systemd-networkd D-Bus data, supplemented by sysfs where appropriate.
 - **DNS and DNS-over-TLS:** systemd-resolved through `org.freedesktop.resolve1`.
-- **Profile management:** an in-memory session store designed for declarative, NixOS-friendly systems.
+- **Profile management:** profiles are kept as files for systemd-networkd until you reboot. netui reads the ones that were kept before it started, and shows them in the editor.
 
 The application does not require or invoke NetworkManager.
 
