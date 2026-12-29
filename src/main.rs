@@ -266,7 +266,9 @@ fn next_terminal_event() -> io::Result<Option<Event>> {
     }
 }
 
-/// Returns what the user has to know after netui has ended.
+/// Looks for keys all the time, but draws only if the screen may have changed: after an event or a
+/// key, and when the time changes what is shown. Returns what the user has to know after netui has
+/// ended.
 async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     mut app: App,
@@ -274,15 +276,28 @@ async fn run_app<B: Backend>(
 ) -> io::Result<Option<String>> {
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut is_outdated = true;
+    let mut shown_by_clock = app.shown_by_clock(Instant::now());
 
     while !app.should_quit() {
         tokio::select! {
-            Some(event) = app.recv_backend_event() => app.apply_backend_event(event),
+            Some(event) = app.recv_backend_event() => {
+                app.apply_backend_event(event);
+                is_outdated = true;
+            }
             _ = tick.tick() => {
                 while let Some(event) = next_event()? {
                     handle_terminal_event(&mut app, event);
+                    is_outdated = true;
                 }
-                terminal.draw(|frame| render(frame, &mut app))?;
+                // Asked before drawing. If the time changes something in between, the next tick
+                // draws once more.
+                let by_clock = app.shown_by_clock(Instant::now());
+                if is_outdated || by_clock != shown_by_clock {
+                    terminal.draw(|frame| render(frame, &mut app))?;
+                    is_outdated = false;
+                    shown_by_clock = by_clock;
+                }
             }
         }
     }
@@ -682,9 +697,7 @@ fn render_keep_question(
         let rows = wrap_entry(&sanitize(text), usize::from(width.saturating_sub(2)));
         rows.into_iter().map(move |row| Line::styled(row, style))
     };
-    let left = question.until.saturating_duration_since(now);
-    // Rounded up, so that it says 0 only when the time is over.
-    let seconds = left.as_millis().div_ceil(1000);
+    let seconds = question.seconds_left(now);
 
     let settings = format!("Keep {} on {}?", question.settings, question.interface);
     let mut lines: Vec<_> =

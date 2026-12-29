@@ -56,11 +56,10 @@ use crate::{
 // Limits
 // ---------------------------------------------------------------------------
 
-/// Twice the first result. The clock sets how often netui draws, so a slow machine only gets below
-/// this.
-const IDLE_ALLOCATIONS_PER_SECOND: u64 = 34_000;
+/// Without an event, netui draws nothing. If it drew on every tick, this would be about 17,000.
+const IDLE_ALLOCATIONS_PER_SECOND: u64 = 1_500;
 /// Of one core, in percent. This is the time that netui has computed, not the time that has passed.
-const IDLE_CPU: f64 = 2.0;
+const IDLE_CPU: f64 = 0.5;
 /// How many more bytes may be in use after the work than after the warm-up.
 const HEAP_GROWTH: i64 = 64 * 1024;
 /// The allocator decides about this one, so it only catches the worst.

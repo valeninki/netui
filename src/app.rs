@@ -226,6 +226,14 @@ pub struct KeepQuestion {
     pub until: Instant,
 }
 
+impl KeepQuestion {
+    /// Rounded up, so that it says 0 only when the time is over.
+    pub fn seconds_left(&self, now: Instant) -> u64 {
+        let left = self.until.saturating_duration_since(now);
+        left.as_millis().div_ceil(1000) as u64
+    }
+}
+
 /// What a link has to use, on Wi-Fi while it is connected to one network.
 #[derive(Debug, Clone)]
 pub struct WantedProfile {
@@ -1321,6 +1329,17 @@ impl App {
             && self.shown_status().is_none_or(|status| {
                 !self.is_busy() && now.saturating_duration_since(status.since) >= NEWS_DURATION
             })
+    }
+
+    /// What the screen shows at `now` and changes without an event or a key: whether the footer
+    /// shows a scan, and the countdown of an open question. Whatever else is drawn with the time
+    /// has to be in here too, or it would only change with the next event.
+    pub fn shown_by_clock(&self, now: Instant) -> (bool, Option<u64>) {
+        let countdown = match &self.input_mode {
+            InputMode::Keep { question } => Some(question.seconds_left(now)),
+            _ => None,
+        };
+        (self.shows_scan(now), countdown)
     }
 
     /// Whether an action is running, which blocks others. A scan does not: iwd takes requests

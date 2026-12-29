@@ -8,6 +8,7 @@ mod confirm;
 mod connected_profiles;
 mod core_dumps;
 mod dns_over_tls;
+mod drawing;
 mod ethernet_profiles;
 mod forgetting;
 mod iwd_backend;
