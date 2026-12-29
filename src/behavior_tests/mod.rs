@@ -22,6 +22,7 @@ mod profiles;
 mod render;
 mod selection;
 mod session;
+mod soak;
 mod status;
 mod stored_profiles;
 mod unkept;

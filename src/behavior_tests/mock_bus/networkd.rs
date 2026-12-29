@@ -15,7 +15,10 @@ use std::{
 use serde_json::{Value, json};
 use zbus::{Connection, Message, OwnedObjectPath, Variant, names::OwnedUniqueName};
 
-use super::{Failure, PrivateBus};
+use super::{
+    Failure, PrivateBus,
+    dns::{IFINDEX, RunningDns},
+};
 
 const MANAGER_PATH: &str = "/org/freedesktop/network1";
 const MANAGER: &str = "org.freedesktop.network1.Manager";
@@ -124,6 +127,8 @@ struct State {
     failure: Option<&'static str>,
     /// How long after a call `DescribeLink` is answered. The answer is from before that.
     delay: Duration,
+    /// Knows more about the link [`IFINDEX`].
+    dns: Option<RunningDns>,
 }
 
 pub struct RunningNetworkd {
@@ -201,10 +206,30 @@ pub struct MockNetworkd;
 
 impl MockNetworkd {
     pub async fn start(bus: &PrivateBus, links: Vec<Link>) -> RunningNetworkd {
-        let state = Arc::new(Mutex::new(State {
+        let state = State {
             links,
             ..State::default()
-        }));
+        };
+        Self::serve(bus, state).await
+    }
+
+    /// What `dns` knows about its link is part of the description. It must not run a networkd of
+    /// its own.
+    pub async fn start_with(
+        bus: &PrivateBus,
+        links: Vec<Link>,
+        dns: &RunningDns,
+    ) -> RunningNetworkd {
+        let state = State {
+            links,
+            dns: Some(dns.probe()),
+            ..State::default()
+        };
+        Self::serve(bus, state).await
+    }
+
+    async fn serve(bus: &PrivateBus, state: State) -> RunningNetworkd {
+        let state = Arc::new(Mutex::new(state));
         let served = state.clone();
         let connection = bus
             .serve("org.freedesktop.network1", move |connection, call| {
@@ -217,10 +242,19 @@ impl MockNetworkd {
     }
 }
 
+/// Both descriptions of a link as one. The second one counts where they differ.
+fn merged(first: &str, second: &str) -> String {
+    let parse = |text| serde_json::from_str::<serde_json::Map<_, _>>(text).expect("a description");
+    let mut all = parse(first);
+    all.extend(parse(second));
+    Value::Object(all).to_string()
+}
+
 async fn dispatch(connection: Connection, call: Message, state: &Mutex<State>) -> zbus::Result<()> {
-    let (links, failure, delay) = {
+    let (links, failure, delay, dns) = {
         let state = state.lock().expect("mock links");
-        (state.links.clone(), state.failure, state.delay)
+        let dns = state.dns.as_ref().map(RunningDns::probe);
+        (state.links.clone(), state.failure, state.delay, dns)
     };
     let header = call.header();
     let path = header.path().map(|p| p.as_str()).unwrap_or_default();
@@ -248,7 +282,13 @@ async fn dispatch(connection: Connection, call: Message, state: &Mutex<State>) -
             let index: i32 = call.body().deserialize()?;
             let link = links.iter().find(|l| l.index == index && !l.vanished);
             match link {
-                Some(link) => return connection.reply(&header, &link.describe()).await,
+                Some(link) => {
+                    let mut description = link.describe();
+                    if let Some(dns) = dns.filter(|_| index == IFINDEX) {
+                        description = merged(&description, &dns.description());
+                    }
+                    return connection.reply(&header, &description).await;
+                }
                 None if index <= 0 => Failure(
                     "org.freedesktop.DBus.Error.InvalidArgs",
                     "Invalid interface index".into(),

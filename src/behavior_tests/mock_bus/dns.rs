@@ -528,6 +528,11 @@ impl RunningDns {
         lock(&self.0).unreadable = 0;
     }
 
+    /// What networkd says about the link.
+    pub(super) fn description(&self) -> String {
+        lock(&self.0).describe()
+    }
+
     pub fn mode_in_use(&self) -> String {
         lock(&self.0).in_use()
     }

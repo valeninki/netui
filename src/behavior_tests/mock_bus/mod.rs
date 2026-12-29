@@ -92,8 +92,15 @@ impl PrivateBus {
             while let Some(Ok(message)) = messages.next().await {
                 if message.message_type() == Type::MethodCall {
                     // One task per call: `Connect` waits for netui's agent to answer.
-                    let call = handle(server.clone(), message);
-                    tokio::spawn(async move { call.await.expect("mock reply") });
+                    let (call, server) = (handle(server.clone(), message), server.clone());
+                    tokio::spawn(async move {
+                        // A test can stop the mock while it answers.
+                        if let Err(error) = call.await
+                            && !server.is_closed()
+                        {
+                            panic!("mock reply: {error}");
+                        }
+                    });
                 }
             }
         });

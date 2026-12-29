@@ -544,6 +544,14 @@ impl RunningIwd {
         state.lost.notify_waiters();
     }
 
+    /// Announce the state of a station again, although it is the same.
+    pub async fn repeat_station_state(&self, index: u32) {
+        let (path, state) = (station_path(index), self.station_state(index));
+        changed(&self.connection, &path, STATION, "State", state.into())
+            .await
+            .expect("signal");
+    }
+
     /// Change a station's state and announce it, as iwd does.
     pub async fn set_station_state(&self, index: u32, value: &'static str) {
         for station in &mut self.mock.lock().stations {
