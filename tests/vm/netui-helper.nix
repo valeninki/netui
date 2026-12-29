@@ -797,7 +797,9 @@ pkgs.testers.runNixOSTest {
                 netui.wait_screen("ended with 137")
                 machine.sleep(2)
             else:
-                netui.wait_screen("Error: ", timeout=150)
+                # resolved is still running, so that is what netui must not blame.
+                netui.wait_screen("no answer from polkit, maybe nobody typed the password in time", timeout=150)
+                machine.succeed("systemctl is-active systemd-resolved")
             print(netui.screen())
             assert dot() == "no"
             agent.type_password()

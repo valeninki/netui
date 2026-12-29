@@ -84,29 +84,37 @@ impl PrivateBus {
         F: Future<Output = zbus::Result<()>> + Send + 'static,
     {
         let connection = self.connect().await;
-        let mut messages = MessageStream::from(&connection);
-        connection.request_name(name).await.expect("mock bus name");
-
-        let server = connection.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(message)) = messages.next().await {
-                if message.message_type() == Type::MethodCall {
-                    // One task per call: `Connect` waits for netui's agent to answer.
-                    let (call, server) = (handle(server.clone(), message), server.clone());
-                    tokio::spawn(async move {
-                        // A test can stop the mock while it answers.
-                        if let Err(error) = call.await
-                            && !server.is_closed()
-                        {
-                            panic!("mock reply: {error}");
-                        }
-                    });
-                }
-            }
-        });
-
+        serve_on(&connection, name, handle).await;
         connection
     }
+}
+
+/// Like [`PrivateBus::serve`]. Takes `name` away from a mock that has it.
+async fn serve_on<H, F>(connection: &Connection, name: &'static str, handle: H)
+where
+    H: Fn(Connection, Message) -> F + Send + 'static,
+    F: Future<Output = zbus::Result<()>> + Send + 'static,
+{
+    let mut messages = MessageStream::from(connection);
+    connection.request_name(name).await.expect("mock bus name");
+
+    let server = connection.clone();
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = messages.next().await {
+            if message.message_type() == Type::MethodCall {
+                // One task per call: `Connect` waits for netui's agent to answer.
+                let (call, server) = (handle(server.clone(), message), server.clone());
+                tokio::spawn(async move {
+                    // A test can stop the mock while it answers.
+                    if let Err(error) = call.await
+                        && !server.is_closed()
+                    {
+                        panic!("mock reply: {error}");
+                    }
+                });
+            }
+        }
+    });
 }
 
 /// A socket that takes connections and never says anything, like a bus that hangs.

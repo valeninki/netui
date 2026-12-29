@@ -13,9 +13,11 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    future::Future,
     net::Ipv4Addr,
     os::unix::fs::symlink,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -26,7 +28,7 @@ use zbus::{
     Connection, Message, ObjectPath, OwnedObjectPath, Variant, fdo::DBusProxy, message::Flags,
 };
 
-use super::{Failure, PrivateBus, crashed};
+use super::{Failure, PrivateBus, daemon, serve_on};
 
 /// `wlan3`, the adapter of the mock iwd's station 3, or `eth0`.
 pub const IFINDEX: i32 = 3;
@@ -58,6 +60,8 @@ pub enum Polkit {
 pub struct Setup {
     /// For resolved's own calls. The helper has another one.
     pub polkit: Polkit,
+    /// How long resolved waits for polkit. That is the default of sd-bus.
+    pub polkit_limit: Duration,
     /// Whether the link is `eth0`, whatever the mock iwd has joined.
     pub ethernet: bool,
     /// For `eth0`.
@@ -115,6 +119,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             polkit: Polkit::Allows,
+            polkit_limit: Duration::from_secs(25),
             ethernet: false,
             has_cable: true,
             managed: true,
@@ -167,6 +172,10 @@ pub(super) struct State {
     calls: Vec<String>,
     /// The calls that set a mode and wait for a password.
     questions: Vec<(Connection, Message)>,
+    /// Whether resolved ends before it answers.
+    is_crashing: bool,
+    /// Of the bus.
+    address: String,
 }
 
 impl State {
@@ -629,17 +638,29 @@ impl MockDns {
             unreadable: 0,
             calls: Vec::new(),
             questions: Vec::new(),
+            is_crashing: false,
+            address: bus.address.clone(),
         }));
         for (service, _) in runs.into_iter().filter(|(_, runs)| *runs) {
-            let served = state.clone();
-            let _ = bus
-                .serve(service, move |connection, call| {
-                    dispatch(connection, call, service, served.clone())
-                })
-                .await;
+            serve(service, state.clone()).await;
         }
         RunningDns(state)
     }
+}
+
+/// Boxed, because [`dispatch`] calls it again after a crash.
+fn serve(
+    service: &'static str,
+    state: Arc<Mutex<State>>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let address = lock(&state).address.clone();
+        let connection = daemon::connect(&address).await;
+        serve_on(&connection, service, move |connection, call| {
+            dispatch(connection, call, service, state.clone())
+        })
+        .await;
+    })
 }
 
 async fn dispatch(
@@ -680,10 +701,18 @@ async fn dispatch(
                     return follow_up(&state).await;
                 }
                 Some(Err(failure)) => failure,
+                None if std::mem::take(&mut lock(&state).is_crashing) => {
+                    // The next one is there at once. The bus answers for the one that is gone.
+                    serve(service, state).await;
+                    return connection.close().await;
+                }
                 None => {
                     let question = (connection.clone(), call.clone());
                     lock(&state).questions.push(question);
-                    return Ok(());
+                    if !gives_up(&call, &state).await {
+                        return Ok(());
+                    }
+                    no_answer_from_polkit()
                 }
             }
         }
@@ -701,7 +730,11 @@ async fn dispatch(
         "ResetServerFeatures" if is_manager && is_resolved => match reset(&call, &state) {
             Some(Ok(())) => return connection.reply(&header, &()).await,
             Some(Err(failure)) => failure,
-            None => return Ok(()),
+            None => {
+                let limit = lock(&state).setup.polkit_limit;
+                tokio::time::sleep(limit).await;
+                no_answer_from_polkit()
+            }
         },
         "ListDelegates" if is_manager && is_resolved && lock(&state).setup.delegates.is_some() => {
             let count = lock(&state).setup.delegates.unwrap_or_default();
@@ -824,7 +857,8 @@ fn set(
             state.accept(mode);
         }
         if crashes.is_some() {
-            return Some(Err(crashed()));
+            state.is_crashing = true;
+            return None;
         }
         state.unreadable = std::mem::take(&mut state.setup.unreadable_after_mode);
     }
@@ -862,6 +896,28 @@ pub(super) fn ask_polkit(polkit: Polkit, call: &Message) -> Option<Result<(), Fa
                 .into(),
         ))),
     }
+}
+
+/// Waits for the password for `call` as long as resolved does. Returns whether nobody has typed it.
+async fn gives_up(call: &Message, state: &Mutex<State>) -> bool {
+    let limit = lock(state).setup.polkit_limit;
+    tokio::time::sleep(limit).await;
+    let mut state = lock(state);
+    let before = state.questions.len();
+    let id = |call: &Message| {
+        let sender = call.header().sender().map(ToString::to_string);
+        (sender, call.primary_header().serial_num())
+    };
+    state.questions.retain(|(_, other)| id(other) != id(call));
+    state.questions.len() < before
+}
+
+/// What sd-bus says after its time limit. resolved passes it on.
+fn no_answer_from_polkit() -> Failure {
+    Failure(
+        "org.freedesktop.DBus.Error.NoReply",
+        "Method call timed out".into(),
+    )
 }
 
 /// What happens after the reply to a mode that was accepted.

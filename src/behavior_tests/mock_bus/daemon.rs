@@ -100,12 +100,16 @@ impl PrivateBus {
     }
 
     pub async fn connect(&self) -> Connection {
-        Builder::address(self.address.as_str())
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .await
-            .expect("private bus connection")
+        connect(&self.address).await
     }
+}
+
+pub(super) async fn connect(address: &str) -> Connection {
+    Builder::address(address)
+        .method_timeout(CALL_TIMEOUT)
+        .build()
+        .await
+        .expect("private bus connection")
 }
 
 impl Drop for PrivateBus {

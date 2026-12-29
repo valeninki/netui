@@ -9,9 +9,10 @@ use crossterm::event::KeyCode;
 use super::{
     connected_profiles::Unclear,
     mock_bus::{
+        PrivateBus,
         dns::{IFINDEX, Polkit, Setup},
         helper::Script,
-        iwd::{Radio, network_path},
+        iwd::{Radio, network, network_path},
     },
     session::{DEFAULTS, STRICT, Session, Settings, soon},
     unkept::someone_sets,
@@ -152,6 +153,64 @@ async fn a_mode_that_may_have_been_set_does_not_stay_for_the_next_network() {
 
     let reset = "Connected to cafe, DoT reset to default on wlan3";
     assert_eq!(session.status(), (reset, false));
+}
+
+/// resolved is still running then, so netui must not say that it has ended.
+#[tokio::test]
+async fn a_password_that_nobody_types_in_time_is_not_taken_for_a_crash() {
+    const NO_ANSWER: &str = "no answer from polkit, maybe nobody typed the password in time";
+    let limit = Duration::from_millis(100);
+    let setup = Setup {
+        polkit: Polkit::Waits,
+        polkit_limit: limit,
+        ..unmanaged()
+    };
+    let mut session = Session::with_home(setup, None, STRICT).await;
+
+    session.connect("home").await;
+
+    let shown = format!("Error: DoT not confirmed: {NO_ANSWER}. Connected to home");
+    assert_eq!(session.status(), (shown.as_str(), true));
+    assert_eq!(session.dns.type_password().await, 0);
+    assert_eq!(session.dns.mode_in_use(), "opportunistic");
+    // The next start makes sure.
+    assert_ne!(session.private.read(MARKER), "");
+    session.restart();
+    session.clean_up().await;
+    assert_eq!(session.private.read(MARKER), "");
+    assert_eq!(session.dns.calls().len(), 1);
+
+    let setup = Setup {
+        static_server: true,
+        reset_polkit: Polkit::Waits,
+        polkit_limit: limit,
+        ..Setup::default()
+    };
+    let mut session = Session::with_home(setup, Script::default(), STRICT).await;
+    session.connect("cafe").await;
+    let question = session.connect_and_keep("home").await;
+    let doubt = format!("DoT not confirmed: queries may stay unencrypted, {NO_ANSWER}");
+    assert_eq!(question.doubts, [doubt]);
+}
+
+/// On both kinds of bus, because netui relies on what they do when resolved ends.
+#[tokio::test]
+async fn a_crash_is_not_taken_for_a_password_that_nobody_types() {
+    for private in [PrivateBus::start(), PrivateBus::start_broker().await] {
+        let setup = Setup {
+            crashes: Some(false),
+            ..unmanaged()
+        };
+        let home = network("home", "psk", -4000).known();
+        let mut session = Session::with_bus(private, setup, None, vec![home]).await;
+        session.save("home", STRICT);
+
+        session.connect("home").await;
+
+        let shown = "Error: DoT not confirmed: systemd-resolved ended without an answer. \
+                     Connected to home";
+        assert_eq!(session.status(), (shown, true));
+    }
 }
 
 /// Then the kept mode is on trial again, as for every profile. resolved can fail to undo it after

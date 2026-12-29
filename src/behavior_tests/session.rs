@@ -109,7 +109,15 @@ impl Session {
         script: impl Into<Option<Script>>,
         networks: Vec<Network>,
     ) -> Self {
-        let private = PrivateBus::start();
+        Self::with_bus(PrivateBus::start(), setup, script, networks).await
+    }
+
+    pub async fn with_bus(
+        private: PrivateBus,
+        setup: Setup,
+        script: impl Into<Option<Script>>,
+        networks: Vec<Network>,
+    ) -> Self {
         private.set_reachable(&["192.0.2.1"]);
         let iwd = MockIwd::start(&private, vec![station(3, networks)], Vec::new()).await;
         let dns = MockDns::start(&private, setup, iwd.joined(3)).await;

@@ -31,7 +31,13 @@ use std::{
 
 use netui_helper::{Profile, bus_error};
 use tokio::fs;
-use zbus::{Connection, OwnedObjectPath, proxy, proxy::CacheProperties};
+use zbus::{
+    Connection, OwnedObjectPath,
+    fdo::DBusProxy,
+    names::{OwnedUniqueName, WellKnownName},
+    proxy,
+    proxy::CacheProperties,
+};
 
 use super::{
     ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, NO_REPLY, WifiNetwork,
@@ -39,9 +45,11 @@ use super::{
     dbus_service_error,
     kept::KeptMode,
     no_polkit_agent,
+    signals::name_owner,
 };
 
 pub(super) const RESOLVED: &str = "systemd-resolved";
+const RESOLVED_NAME: &str = "org.freedesktop.resolve1";
 const LINK_BUSY: &str = "org.freedesktop.resolve1.LinkBusy";
 const NO_SUCH_LINK: &str = "org.freedesktop.resolve1.NoSuchLink";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
@@ -621,16 +629,7 @@ impl DnsLink {
     /// After a timeout, the link cannot be used any more.
     async fn set(&self, mode: LinkMode) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
-        let call = async {
-            let mode = mode.as_str();
-            match resolved.set_link_dns_over_tls(self.ifindex, mode).await {
-                // resolved checks this before it asks for authorization.
-                Err(error) if bus_error::is(&error, LINK_BUSY) => {
-                    Err(BackendError::ManagedByNetworkd)
-                }
-                result => result.map_err(refusal),
-            }
-        };
+        let call = self.authorized(resolved.set_link_dns_over_tls(self.ifindex, mode.as_str()));
         let result = within(RESOLVED, self.timeouts.authorize, call).await;
         if result.as_ref().is_err_and(BackendError::is_timeout) {
             // polkit may still be asking for a password, and that would make the call count
@@ -639,6 +638,37 @@ impl DnsLink {
             let _ = self.connection.clone().close().await;
         }
         result
+    }
+
+    /// Runs a call to resolved that polkit has to allow first.
+    async fn authorized(
+        &self,
+        call: impl Future<Output = zbus::Result<()>>,
+    ) -> Result<(), BackendError> {
+        let before = self.owner().await?;
+        let Err(error) = call.await else {
+            return Ok(());
+        };
+        if !bus_error::is(&error, NO_REPLY) {
+            return Err(refusal(error));
+        }
+        // The bus answers this if resolved ends, after it has taken away its name. But resolved
+        // also passes it on if polkit has not answered within 25 seconds. See
+        // `async_polkit_callback` in `src/shared/bus-polkit.c` of systemd.
+        Err(BackendError::UnknownDnsOverTls(match self.owner().await {
+            Ok(owner) if owner.is_some() && owner == before => {
+                "no answer from polkit, maybe nobody typed the password in time".into()
+            }
+            Ok(_) => format!("{RESOLVED} ended without an answer"),
+            Err(error) => error.to_string(),
+        }))
+    }
+
+    /// The connection of resolved to the bus, or `None` if it is not running.
+    async fn owner(&self) -> Result<Option<OwnedUniqueName>, BackendError> {
+        let dbus = DBusProxy::new(&self.connection).await.map_err(unreadable)?;
+        let name = WellKnownName::from_static_str_unchecked(RESOLVED_NAME);
+        name_owner(&dbus, name, self.timeouts.call).await
     }
 
     /// The mode in use once `wanted` has lasted for a moment, or any other mode that is in use
@@ -705,8 +735,8 @@ impl DnsLink {
     /// has the new mode.
     async fn reprobe_servers(&self) -> Result<(), BackendError> {
         let resolved = self.resolved().await?;
-        let reset = resolved.reset_server_features().await;
-        reset.map_err(refusal).map_err(|error| {
+        let reset = self.authorized(resolved.reset_server_features()).await;
+        reset.map_err(|error| {
             BackendError::UnconfirmedDnsOverTls(format!("queries may stay unencrypted, {error}"))
         })
     }
@@ -924,11 +954,8 @@ fn refusal(error: zbus::Error) -> BackendError {
                 return BackendError::NotAuthorized("authorization denied or polkit not running");
             }
             AUTHORIZATION_REQUIRED => return no_polkit_agent(),
-            NO_REPLY => {
-                return BackendError::UnknownDnsOverTls(format!(
-                    "{RESOLVED} ended without an answer"
-                ));
-            }
+            // resolved checks this before it asks for authorization.
+            LINK_BUSY => return BackendError::ManagedByNetworkd,
             _ => {}
         }
     }
