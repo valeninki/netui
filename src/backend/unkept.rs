@@ -28,7 +28,7 @@ use zbus::OwnedObjectPath;
 use super::{
     BackendError, DnsOverTlsMode, WifiNetwork,
     bus::Bus,
-    connected_ssid,
+    is_on_another_network,
     kept::{KeptMode, parse_ssid},
     resolved::{ChangedAdapters, DnsLink, LinkMode, RESOLVED},
 };
@@ -82,15 +82,12 @@ impl Change {
     /// another network than that of the change. Without a connection, iwd most likely joins the
     /// same one again by itself.
     async fn mode_to_restore(&self, bus: &Bus) -> LinkMode {
-        if self.before == self.original {
-            return self.before;
-        }
-        // The rest of the time is for resolved.
-        let limit = bus.timeouts.exit / 2;
-        let connected = tokio::time::timeout(limit, connected_ssid(bus, &self.interface));
-        match connected.await {
-            Ok(Ok(Some(ssid))) if ssid != self.ssid => self.original,
-            _ => self.before,
+        if self.before != self.original
+            && is_on_another_network(bus, &self.interface, &self.ssid).await
+        {
+            self.original
+        } else {
+            self.before
         }
     }
 

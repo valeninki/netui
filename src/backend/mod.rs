@@ -520,6 +520,15 @@ pub async fn require_connection(bus: &Bus, network: &WifiNetwork) -> Result<(), 
     })
 }
 
+/// Whether iwd says in time that `interface` is connected to another network than `ssid`. `false`
+/// if it does not name any.
+pub async fn is_on_another_network(bus: &Bus, interface: &str, ssid: &[u8]) -> bool {
+    // If netui is ending, the rest of the time is for resolved.
+    let limit = bus.timeouts.exit / 2;
+    let connected = tokio::time::timeout(limit, connected_ssid(bus, interface));
+    matches!(connected.await, Ok(Ok(Some(connected))) if connected != ssid)
+}
+
 /// The name of the network that `interface` is connected to, as it was broadcast. `None` does not
 /// mean that it has left one, see [`iwd::IwdBackend::connected_ssid`].
 async fn connected_ssid(bus: &Bus, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {

@@ -669,10 +669,6 @@ async fn undoing_does_not_set_the_mode_of_a_network_that_the_adapter_has_left() 
     for is_connecting in [false, true] {
         for key in [Some('y'), Some('n'), None] {
             for is_lost in [false, true] {
-                if is_connecting && key == Some('y') {
-                    // It is kept then, as after every connection.
-                    continue;
-                }
                 let mut session = moved_away(is_connecting).await;
                 if is_lost {
                     // As if iwd had reverted the link.
@@ -762,32 +758,39 @@ async fn a_netui_that_ends_does_not_set_that_mode_either() {
 
 /// Why iwd does not name the network of the adapter.
 #[derive(Clone, Copy, Debug)]
-enum Unclear {
+pub enum Unclear {
     /// The signal drops for a moment.
     NotConnected,
     /// iwd has not found the adapter yet.
     NotListed,
     Refused,
+    /// It takes longer than netui waits.
+    Silent,
 }
 
 impl Unclear {
-    const ALL: [Self; 3] = [Self::NotConnected, Self::NotListed, Self::Refused];
+    pub const ALL: [Self; 3] = [Self::NotConnected, Self::NotListed, Self::Refused];
 
-    async fn begin(self, session: &Session) {
+    pub async fn begin(self, session: &Session) {
         match self {
             Self::NotConnected => session.iwd.lose(&network_path(3, "home", "psk")),
             Self::NotListed => session.iwd.unplug(3).await,
             Self::Refused => session.iwd.fail("ConnectedNetwork", "Operation failed"),
+            Self::Silent => {
+                for name in ["Introspect", "Connected"] {
+                    session.iwd.silence(name);
+                }
+            }
         }
     }
 
     /// iwd is back at `home`, without netui.
-    async fn end(self, session: &Session) {
+    pub async fn end(self, session: &Session) {
         let home = network("home", "psk", -4000).connected();
         match self {
             Self::NotConnected => session.iwd.discover(3, home).await,
             Self::NotListed => session.iwd.plug_in(station(3, vec![home])).await,
-            Self::Refused => {}
+            Self::Refused | Self::Silent => {}
         }
     }
 }

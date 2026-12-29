@@ -22,6 +22,7 @@ use crate::{
         BackendError, WifiNetwork,
         bus::{Bus, Cancel},
         helper::{NotApplied, Trial},
+        is_on_another_network,
         kept::KeptMode,
         networkd::LinkReader,
         profile::{confirm, doubt_about_lookups, doubt_now, require_in_use},
@@ -48,15 +49,11 @@ pub fn start_applying(app: &mut App) {
     let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
     let connected = wanted.connected.as_ref();
     let earlier = connected.and_then(|network| app.adapter_task(&network.objects.adapter));
-    let name = wanted.target.display_name();
-    let outcome = match wanted.target {
-        ConfigTarget::Ethernet { .. } => format!("Ethernet {name}"),
-        ConfigTarget::Wifi { .. } => format!("Wi-Fi {name}"),
-    };
     let mut applier = Applier {
         bus: app.bus(),
         events: app.backend_event_sender(),
-        outcome,
+        outcome: subject(&wanted.target),
+        joined: None,
         wanted,
     };
     tokio::spawn(async move {
@@ -99,6 +96,15 @@ pub fn undo_failed(error: &BackendError) -> String {
         // It says itself what is left of the profile.
         BackendError::Helper(message) => format!("Problem with undoing the profile: {message}"),
         error => format!("Not confirmed that the profile was undone: {error}"),
+    }
+}
+
+/// What a status is about, without saying whether it is connected.
+fn subject(target: &ConfigTarget) -> String {
+    let name = target.display_name();
+    match target {
+        ConfigTarget::Ethernet { .. } => format!("Ethernet {name}"),
+        ConfigTarget::Wifi { .. } => format!("Wi-Fi {name}"),
     }
 }
 
@@ -167,9 +173,14 @@ pub struct Applier {
     pub bus: Bus,
     pub events: mpsc::Sender<BackendEvent>,
     pub wanted: WantedProfile,
-    /// What the action has achieved whatever becomes of the profile. It ends every status. For a
-    /// profile that is applied at once, that is nothing, and this only says what it is about.
+    /// What the action has achieved whatever becomes of the profile. It ends every status, unless
+    /// [`Self::require_connection`] fails. For a profile that is applied at once, that is nothing,
+    /// and this only says what it is about.
     pub outcome: String,
+    /// The network that netui has joined, on a link that networkd does not manage. `None` on the
+    /// others: networkd uses a profile only for its own network, so it does not matter there if
+    /// the adapter moves to another one.
+    pub joined: Option<WifiNetwork>,
 }
 
 impl Applier {
@@ -328,13 +339,27 @@ impl Applier {
         }
     }
 
-    /// Fails if the network whose profile is applied at once is not connected any more. The mode
-    /// of a link that networkd does not manage would then count for another network.
-    async fn require_connection(&self) -> Result<(), BackendError> {
-        match &self.wanted.connected {
-            Some(network) => require_connection(&self.bus, network).await,
-            None => Ok(()),
+    /// Fails if the mode of a link that networkd does not manage would count for another network.
+    ///
+    /// A profile that is applied at once needs its network to be connected. After joining, only
+    /// another network is a reason not to go on: if iwd does not answer or the connection has
+    /// dropped, the adapter is most likely still there or soon back, and must not be without the
+    /// mode then.
+    pub async fn require_connection(&self) -> Result<(), BackendError> {
+        if let Some(network) = &self.wanted.connected {
+            return require_connection(&self.bus, network).await;
         }
+        let Some(network) = &self.joined else {
+            return Ok(());
+        };
+        let interface = &network.objects.interface;
+        if is_on_another_network(&self.bus, interface, &network.ssid_bytes).await {
+            return Err(BackendError::ConnectionLost {
+                interface: interface.clone(),
+                ssid: network.ssid.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Why the profile is not in use: `error`, or that its network is not connected any more.
@@ -347,13 +372,13 @@ impl Applier {
 
     /// How a status ends if the profile is not in use. `is_undone` is whether the settings from
     /// before certainly are.
-    async fn outcome_without_profile(&self, is_undone: bool) -> String {
+    pub async fn outcome_without_profile(&self, is_undone: bool) -> String {
+        if self.require_connection().await.is_err() {
+            return subject(&self.wanted.target);
+        }
         let Some(network) = &self.wanted.connected else {
             return self.outcome.clone();
         };
-        if self.require_connection().await.is_err() {
-            return self.outcome.clone();
-        }
         let settings = if is_undone {
             ", with the settings from before"
         } else {
@@ -568,15 +593,18 @@ impl Applier {
 
     /// Sets a mode that was kept before, so there is nothing to undo.
     async fn set_kept_mode(&self, change: ModeChange, cancel: &mut Cancel) -> Status {
-        let outcome = &self.outcome;
         let mode = self.wanted.profile.dns_over_tls;
-        let not_set = |error| Err(format!("{}. {outcome}", mode_not_set(mode, &error)));
+        let not_set = async |error| {
+            let outcome = self.outcome_without_profile(false).await;
+            Err(format!("{}. {outcome}", mode_not_set(mode, &error)))
+        };
 
         let set = tokio::select! {
             biased;
             // It is sent as soon as this is polled.
             set = change.send(true) => set,
             () = cancel.requested() => {
+                let outcome = self.outcome_without_profile(false).await;
                 return Err(format!(
                     "DoT not confirmed: canceled while it was being set. {outcome}"
                 ));
@@ -584,15 +612,19 @@ impl Applier {
         };
         let mut doubts = match accepted(set) {
             Ok(doubts) => doubts,
-            Err(error) => return not_set(error),
+            Err(error) => return not_set(error).await,
         };
         doubts.extend(self.doubt_about_mode().await);
         forget_leftover(&self.bus, self.wanted.target.interface());
         // The checks can have taken a while.
-        match require_mode(&self.bus, self.wanted.target.interface(), mode).await {
-            Ok(()) => self.in_use(&doubts, "in use"),
-            Err(error) => not_set(error),
+        if let Err(error) = require_mode(&self.bus, self.wanted.target.interface(), mode).await {
+            return not_set(error).await;
         }
+        if let Err(error) = self.require_connection().await {
+            let subject = subject(&self.wanted.target);
+            return Err(format!("Profile not in use: {error}. {subject}"));
+        }
+        self.in_use(&doubts, "in use")
     }
 
     /// Sets a mode that is on trial, and has the user keep it.
@@ -781,7 +813,7 @@ impl Applier {
     async fn undone(&self, result: Result<bool, BackendError>, reason: Undone) -> Status {
         let outcome = match reason {
             // It may be back by now, but that is not the same connection.
-            Undone::NotInUse(BackendError::ConnectionLost { .. }) => self.outcome.clone(),
+            Undone::NotInUse(BackendError::ConnectionLost { .. }) => subject(&self.wanted.target),
             _ => {
                 let is_as_before = matches!(result, Ok(true));
                 self.outcome_without_profile(is_as_before).await

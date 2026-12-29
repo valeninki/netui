@@ -7,6 +7,7 @@ use std::time::Duration;
 use crossterm::event::KeyCode;
 
 use super::{
+    connected_profiles::Unclear,
     mock_bus::{
         dns::{IFINDEX, Polkit, Setup},
         helper::Script,
@@ -31,6 +32,9 @@ const SERVERS: Settings = Settings {
 };
 
 const CONFIRMED: &str = "Connected to home, DoT strict kept on wlan3";
+/// How a status ends if iwd says that the adapter has left the network.
+const LOST: &str = "wlan3 is no longer connected to home. Wi-Fi home";
+const MARKER: &str = "markers/unkept-dot-wlan3";
 
 /// networkd does not manage the link, so only resolved can set the mode.
 fn unmanaged() -> Setup {
@@ -902,20 +906,226 @@ async fn canceling_while_the_mode_is_set_takes_it_back() {
 /// Then there is nothing to take back.
 #[tokio::test]
 async fn canceling_while_a_kept_mode_is_set_again_is_not_a_success() {
-    let mut session = Session::with_home(unmanaged(), None, STRICT).await;
-    session.connect_and_keep("home").await;
-    session.disconnect("home").await;
-    session.dns.set_polkit(Polkit::Waits);
-    let calls = session.dns.calls().len();
+    for (has_left, outcome) in [(false, "Connected to home"), (true, "Wi-Fi home")] {
+        let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+        session.connect_and_keep("home").await;
+        session.disconnect("home").await;
+        session.dns.set_polkit(Polkit::Waits);
+        let calls = session.dns.calls().len();
 
+        session.start_connection("home");
+        soon("polkit asks", || session.dns.calls().len() > calls).await;
+        if has_left {
+            iwd_joins(&session, "cafe").await;
+        }
+        session.press(KeyCode::Esc);
+        session.until_action_ends().await;
+
+        let shown = format!("Error: DoT not confirmed: canceled while it was being set. {outcome}");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.dns.calls().len(), calls + 1);
+    }
+}
+
+/// The mode belongs to the link, whatever it is connected to.
+#[tokio::test]
+async fn an_answer_after_a_move_does_not_keep_the_mode_for_the_network_before() {
+    let left = format!("Error: Profile undone: {LOST}");
+    let nobody = "Error: Profile undone, nobody kept it within 1 s. Wi-Fi home";
+    for (key, status) in [
+        (Some('y'), (left.as_str(), true)),
+        (Some('n'), ("Profile undone. Wi-Fi home", false)),
+        (None, (nobody, true)),
+    ] {
+        let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+        session.connect_until_asked("home").await;
+        iwd_joins(&session, "cafe").await;
+        if let Some(key) = key {
+            session.press(KeyCode::Char(key));
+        }
+        session.until_action_ends().await;
+
+        assert_eq!(session.status(), status);
+        assert_eq!(session.dns.calls(), [r#"resolved "yes""#, r#"resolved """#]);
+        assert_eq!(session.dns.mode_in_use(), "opportunistic");
+        for marker in [MARKER, "markers/kept-dot-wlan3"] {
+            assert_eq!(session.private.read(marker), "", "{marker}");
+        }
+        // It was not kept, so netui asks again.
+        session.connect_and_keep("home").await;
+        assert_eq!(session.status(), (CONFIRMED, false));
+    }
+
+    // networkd uses the profile for its own network only, so it is kept.
+    let mut session = Session::with_home(Setup::default(), Script::default(), STRICT).await;
+    session.connect_until_asked("home").await;
+    iwd_joins(&session, "cafe").await;
+    session.press(KeyCode::Char('y'));
+    session.until_action_ends().await;
+    let kept = "Error: Profile kept, but not in use: systemd-networkd uses \
+                /etc/systemd/network/20-wifi.network instead. Connected to home";
+    assert_eq!(session.status(), (kept, true));
+    assert_eq!(session.profile_of("home"), Some(STRICT.profile()));
+}
+
+#[tokio::test]
+async fn a_mode_is_not_in_use_for_a_network_that_was_left_while_polkit_asked() {
+    for is_kept in [false, true] {
+        let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+        if is_kept {
+            session.connect_and_keep("home").await;
+            session.disconnect("home").await;
+        }
+        session.dns.set_polkit(Polkit::Waits);
+        let calls = session.dns.calls().len();
+        session.start_connection("home");
+        soon("polkit asks", || session.dns.calls().len() > calls).await;
+
+        iwd_joins(&session, "cafe").await;
+        session.dns.set_polkit(Polkit::Allows);
+        assert_eq!(session.dns.type_password().await, 1);
+        session.until_action_ends().await;
+
+        // Only what is on trial is undone.
+        let (state, mode) = if is_kept {
+            ("not in use", "yes")
+        } else {
+            ("undone", "opportunistic")
+        };
+        let shown = format!("Error: Profile {state}: {LOST}");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.dns.mode_in_use(), mode);
+    }
+}
+
+#[tokio::test]
+async fn no_mode_is_sent_if_the_adapter_moves_right_after_joining() {
+    for is_kept in [false, true] {
+        let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+        if is_kept {
+            session.connect_and_keep("home").await;
+            session.disconnect("home").await;
+        }
+        let calls = session.dns.calls().len();
+        let joined = session.iwd.joined(3);
+        // iwd has joined it, but has not told netui yet.
+        session.iwd.delay("Connect", Duration::from_millis(300));
+        session.start_connection("home");
+        soon("iwd joins", || joined() == Some("home")).await;
+        iwd_joins(&session, "cafe").await;
+        session.until_action_ends().await;
+
+        let shown = format!("Error: DoT not set to strict: {LOST}");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.dns.calls().len(), calls);
+        assert_eq!(session.private.read(MARKER), "");
+    }
+}
+
+/// When iwd stops saying that the adapter is connected to `home`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    Joining,
+    Sending,
+    Asking,
+}
+
+/// iwd most likely joins `home` again by itself, and that must not be without the mode.
+async fn assert_strict_in_spite_of(unclear: Unclear, since: Since, is_kept: bool) {
+    let case = format!("{unclear:?}, {since:?}, {is_kept}");
+    let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+    if is_kept {
+        session.connect_and_keep("home").await;
+        session.disconnect("home").await;
+    }
+    let calls = session.dns.calls().len();
+    match since {
+        Since::Joining => {
+            let joined = session.iwd.joined(3);
+            // iwd has joined it, but has not told netui yet.
+            session.iwd.delay("Connect", Duration::from_millis(300));
+            session.start_connection("home");
+            soon("iwd joins", || joined() == Some("home")).await;
+            unclear.begin(&session).await;
+        }
+        Since::Sending => {
+            session.dns.set_polkit(Polkit::Waits);
+            session.start_connection("home");
+            soon("polkit asks", || session.dns.calls().len() > calls).await;
+            unclear.begin(&session).await;
+            session.dns.set_polkit(Polkit::Allows);
+            assert_eq!(session.dns.type_password().await, 1);
+        }
+        Since::Asking => session.start_connection("home"),
+    }
+    if !is_kept {
+        session.until_asked().await;
+        if since == Since::Asking {
+            unclear.begin(&session).await;
+        }
+        session.press(KeyCode::Char('y'));
+    }
+    session.until_action_ends().await;
+    unclear.end(&session).await;
+
+    let status = session.status().0;
+    assert!(status.contains("Connected to home, "), "{case}: {status}");
+    let state = if is_kept { "in use" } else { "kept" };
+    assert!(status.contains(state), "{case}: {status}");
+    assert_eq!(
+        session.dns.calls()[calls..],
+        [r#"resolved "yes""#],
+        "{case}"
+    );
+    assert_eq!(session.dns.mode_in_use(), "yes", "{case}");
+    assert_eq!(session.private.read(MARKER), "", "{case}");
+    let kept = session.private.read("markers/kept-dot-wlan3");
+    assert!(kept.contains(r#""yes""#), "{case}: {kept}");
+}
+
+#[tokio::test]
+async fn a_mode_is_sent_if_iwd_does_not_name_another_network() {
+    for unclear in Unclear::ALL.into_iter().chain([Unclear::Silent]) {
+        for is_kept in [false, true] {
+            assert_strict_in_spite_of(unclear, Since::Joining, is_kept).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mode_that_was_sent_stays_if_iwd_does_not_name_another_network() {
+    for unclear in Unclear::ALL.into_iter().chain([Unclear::Silent]) {
+        for is_kept in [false, true] {
+            assert_strict_in_spite_of(unclear, Since::Sending, is_kept).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_y_counts_if_iwd_does_not_name_another_network() {
+    for unclear in Unclear::ALL.into_iter().chain([Unclear::Silent]) {
+        assert_strict_in_spite_of(unclear, Since::Asking, false).await;
+    }
+}
+
+/// Then there is nothing to disconnect from.
+#[tokio::test]
+async fn canceling_after_a_move_does_not_claim_the_connection() {
+    let mut session = Session::with_home(unmanaged(), None, STRICT).await;
+    // netui is still asking iwd when the user cancels.
+    session
+        .iwd
+        .delay("ConnectedNetwork", Duration::from_millis(300));
     session.start_connection("home");
-    soon("polkit asks", || session.dns.calls().len() > calls).await;
+    let pending = |event: &BackendEvent| matches!(event, BackendEvent::ActionProgress(text) if text.starts_with("DoT pending"));
+    session.apply_until(pending).await;
+    iwd_joins(&session, "cafe").await;
     session.press(KeyCode::Esc);
     session.until_action_ends().await;
 
-    let shown = "Error: DoT not confirmed: canceled while it was being set. Connected to home";
-    assert_eq!(session.status(), (shown, true));
-    assert_eq!(session.dns.calls().len(), calls + 1);
+    assert_eq!(session.status(), ("Connection to home canceled", false));
+    assert!(session.dns.calls().is_empty());
+    assert!(session.is_connected());
 }
 
 #[test]

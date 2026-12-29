@@ -51,6 +51,7 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Se
                 events,
                 wanted,
                 outcome: format!("Connected to {}", network.ssid),
+                joined: None,
             },
             changed,
             unkept,
@@ -298,7 +299,11 @@ impl Connection {
         }
     }
 
-    async fn connect_with_profile(&self, passphrase: Passphrase, cancel: &mut Cancel) -> Status {
+    async fn connect_with_profile(
+        &mut self,
+        passphrase: Passphrase,
+        cancel: &mut Cancel,
+    ) -> Status {
         let mut trial = None;
         // Only for a profile that the user has not asked for.
         let mut not_applied = None;
@@ -371,6 +376,7 @@ impl Connection {
             if self.applier.sets_ip() {
                 return self.leave_again(cannot_apply(self.unmanaged())).await;
             }
+            self.applier.joined = Some(self.network.clone());
             let (network, changed) = (&self.network, &self.changed);
             let used = self
                 .applier
@@ -479,10 +485,15 @@ impl Connection {
     async fn not_sent(&self, error: BackendError, cancel: &Cancel) -> Status {
         let is_canceled = matches!(error, BackendError::Canceled) && cancel.is_requested();
         if is_canceled && !self.unkept.is_closed() {
+            let connection = self.applier.require_connection().await;
+            if matches!(connection, Err(BackendError::ConnectionLost { .. })) {
+                return Ok(self.canceled());
+            }
             return self.leave_again(cannot_apply(error)).await;
         }
         // Quitting is no reason to disconnect.
         let failure = mode_not_set(self.applier.wanted.profile.dns_over_tls, &error);
-        Err(format!("{failure}. {}", self.connected()))
+        let outcome = self.applier.outcome_without_profile(false).await;
+        Err(format!("{failure}. {outcome}"))
     }
 }
