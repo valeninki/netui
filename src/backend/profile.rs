@@ -3,7 +3,11 @@
 //! That the helper has applied a profile only means that networkd has loaded it. The user is
 //! asked to keep it once networkd and resolved report the same settings.
 
-use std::{ffi::OsStr, net::Ipv4Addr, time::Duration};
+use std::{
+    ffi::OsStr,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use netui_helper::{DnsOverTlsMode, Link, Profile, store};
 use tokio::time::{Instant, sleep, timeout_at};
@@ -11,8 +15,8 @@ use tokio::time::{Instant, sleep, timeout_at};
 use super::{
     BackendError,
     bus::{Bus, within},
-    networkd::{LinkReader, NETWORKD},
-    resolved::{DnsLink, RESOLVED, ServerMemory, find_bypass},
+    networkd::{LinkReader, LinkSetup, NETWORKD},
+    resolved::{Difference, DnsLink, RESOLVED, ServerMemory, find_bypass},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -182,7 +186,66 @@ async fn difference(
             )));
         }
     }
-    resolved.difference(profile).await
+    let Some(different) = resolved.difference(profile).await? else {
+        return Ok(None);
+    };
+    let interface = link.interface().as_str();
+    Ok(Some(explain(interface, profile, &setup, &different)))
+}
+
+/// Why the DNS settings differ. If someone has set them with `resolvectl`, that is the reason,
+/// and it names the way back. networkd keeps such a setting until it is reverted, and it outranks
+/// every file. It is named only if networkd says that it comes from there, and that it is not what
+/// the profile has.
+fn explain(
+    interface: &str,
+    profile: &Profile,
+    setup: &LinkSetup,
+    different: &Difference,
+) -> String {
+    let servers = different.servers
+        && setup
+            .runtime_dns_servers
+            .as_ref()
+            .is_some_and(|runtime| !has_servers_of(runtime, profile));
+    let mode = setup.runtime_dns_over_tls.as_deref().filter(|runtime| {
+        different.mode.is_some() && *runtime != profile.dns_over_tls.resolved_mode()
+    });
+
+    let what = match (servers, mode) {
+        (false, None) => return different.first_text(),
+        (true, None) => "other DNS servers".to_owned(),
+        (false, Some(mode)) => format!("the DoT mode \"{mode}\""),
+        (true, Some(mode)) => format!("other DNS servers and the DoT mode \"{mode}\""),
+    };
+    let mut text = format!(
+        "{interface} has {what}, set with resolvectl. \
+         To undo that, run: resolvectl revert {interface}"
+    );
+    // What the setting does not explain stays.
+    if different.servers && !servers {
+        text = format!("{text}. {}", Difference::servers_text());
+    }
+    if let (Some(in_use), None) = (&different.mode, mode) {
+        text = format!("{text}. {}", Difference::mode_text(in_use));
+    }
+    text
+}
+
+/// Whether `servers` are those of `profile`, in any order.
+fn has_servers_of(servers: &[IpAddr], profile: &Profile) -> bool {
+    let mut wanted: Vec<IpAddr> = profile
+        .dns_servers
+        .as_slice()
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+    let mut servers = servers.to_vec();
+    for list in [&mut wanted, &mut servers] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    servers == wanted
 }
 
 async fn is_answered(bus: &Bus, interface: &str, gateway: Ipv4Addr, deadline: Instant) -> bool {
@@ -195,5 +258,129 @@ async fn is_answered(bus: &Bus, interface: &str, gateway: Ipv4Addr, deadline: In
             return false;
         }
         sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netui_helper::DnsServers;
+
+    use super::*;
+
+    fn profile(servers: &[&str], dns_over_tls: DnsOverTlsMode) -> Profile {
+        let servers = servers
+            .iter()
+            .map(|server| server.parse().expect("a server"));
+        Profile {
+            address: None,
+            dns_servers: DnsServers::new(servers.collect()).expect("servers"),
+            dns_over_tls,
+        }
+    }
+
+    fn runtime(servers: &[&str], mode: Option<&str>) -> LinkSetup {
+        let servers: Vec<IpAddr> = servers
+            .iter()
+            .map(|s| s.parse().expect("a server"))
+            .collect();
+        LinkSetup {
+            runtime_dns_servers: Some(servers).filter(|servers| !servers.is_empty()),
+            runtime_dns_over_tls: mode.map(Into::into),
+            ..LinkSetup::default()
+        }
+    }
+
+    const REVERT: &str = "To undo that, run: resolvectl revert wlan3";
+
+    #[test]
+    fn a_runtime_setting_that_differs_is_named_with_the_command() {
+        let profile = profile(&["9.9.9.9", "149.112.112.112"], DnsOverTlsMode::Strict);
+        // IPv6 and several servers, as `resolvectl dns wlan3 ...` sets them.
+        let setup = runtime(&["2620:fe::fe", "10.0.0.53"], Some("no"));
+        let both = Difference {
+            servers: true,
+            mode: Some("no".into()),
+        };
+
+        let text = explain("wlan3", &profile, &setup, &both);
+
+        assert_eq!(
+            text,
+            format!(
+                "wlan3 has other DNS servers and the DoT mode \"no\", set with resolvectl. \
+                 {REVERT}"
+            )
+        );
+    }
+
+    /// What `resolvectl` does not explain is still said, after the way back.
+    #[test]
+    fn what_a_runtime_setting_does_not_explain_stays() {
+        let profile = profile(&["9.9.9.9"], DnsOverTlsMode::Strict);
+        let setup = runtime(&["10.0.0.53"], None);
+        let both = Difference {
+            servers: true,
+            mode: Some("opportunistic".into()),
+        };
+
+        let text = explain("wlan3", &profile, &setup, &both);
+
+        assert_eq!(
+            text,
+            format!(
+                "wlan3 has other DNS servers, set with resolvectl. {REVERT}. \
+                 systemd-resolved uses the mode \"opportunistic\" instead"
+            )
+        );
+    }
+
+    /// Never a guess: without a runtime value that differs, the text is the old one.
+    #[test]
+    fn without_a_runtime_value_that_differs_the_text_is_the_old_one() {
+        let profile = profile(&["9.9.9.9", "149.112.112.112"], DnsOverTlsMode::Strict);
+        let servers = Difference {
+            servers: true,
+            mode: None,
+        };
+        let mode = Difference {
+            servers: false,
+            mode: Some("no".into()),
+        };
+        let cases = [
+            // Nothing is said to come from run time.
+            (
+                LinkSetup::default(),
+                &servers,
+                "systemd-resolved uses other DNS servers",
+            ),
+            // The same servers, in another order, so they are not the cause.
+            (
+                runtime(&["149.112.112.112", "9.9.9.9"], None),
+                &servers,
+                "systemd-resolved uses other DNS servers",
+            ),
+            // A runtime mode that does not explain the mode in use.
+            (
+                runtime(&[], Some("yes")),
+                &mode,
+                "systemd-resolved uses the mode \"no\" instead",
+            ),
+            // resolved has the mode of the profile, whatever networkd says.
+            (
+                runtime(&[], Some("no")),
+                &servers,
+                "systemd-resolved uses other DNS servers",
+            ),
+            // A runtime setting of the other field.
+            (
+                runtime(&["10.0.0.53"], None),
+                &mode,
+                "systemd-resolved uses the mode \"no\" instead",
+            ),
+        ];
+
+        for (setup, difference, expected) in cases {
+            assert_eq!(explain("wlan3", &profile, &setup, difference), expected);
+        }
     }
 }

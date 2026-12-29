@@ -61,6 +61,13 @@ pub struct LinkSetup {
     pub addresses: Vec<(Ipv4Addr, u8)>,
     /// The gateways of the default routes that are in use.
     pub gateways: Vec<Ipv4Addr>,
+    /// The DNS servers that someone has set at run time, for example with `resolvectl dns`. That
+    /// list outranks every file. `None` if there is none, and also if networkd does not say where
+    /// its servers come from (`ConfigSource`), or if the list is empty, which it leaves out.
+    pub runtime_dns_servers: Option<Vec<IpAddr>>,
+    /// The DNS-over-TLS mode that someone has set at run time, for example with `resolvectl
+    /// dnsovertls`, as networkd names it. `None` in the same cases.
+    pub runtime_dns_over_tls: Option<String>,
 }
 
 impl LinkSetup {
@@ -88,6 +95,20 @@ impl LinkSetup {
             let prefix = value.get(key)?.as_u64()?;
             u8::try_from(prefix).ok()
         };
+        // `DNS` and `DNSSettings` say for each entry where it comes from, and "runtime" is what
+        // was set over D-Bus. See `dns_append_json` and `dns_misc_append_json` in systemd.
+        let at_runtime = |key: &str| {
+            let all = description.get(key).and_then(serde_json::Value::as_array);
+            let is_runtime = |item: &&serde_json::Value| {
+                text(item, "ConfigSource").as_deref() == Some("runtime")
+            };
+            all.into_iter().flatten().filter(is_runtime)
+        };
+        let runtime_dns_servers: Vec<IpAddr> = at_runtime("DNS")
+            .filter_map(|item| text(item, "AddressString")?.parse().ok())
+            .collect();
+        let runtime_dns_over_tls =
+            at_runtime("DNSSettings").find_map(|item| text(item, "DNSOverTLS"));
 
         Ok(Self {
             file: text(&description, "NetworkFile").map(Into::into),
@@ -101,6 +122,8 @@ impl LinkSetup {
                 .filter(|item| prefix(item, "DestinationPrefixLength") == Some(0))
                 .filter_map(|item| ip(item, "GatewayString"))
                 .collect(),
+            runtime_dns_servers: Some(runtime_dns_servers).filter(|servers| !servers.is_empty()),
+            runtime_dns_over_tls,
         })
     }
 }
@@ -432,11 +455,70 @@ mod tests {
                 ssid: Some("home".into()),
                 addresses: vec![([192, 0, 2, 10].into(), 24)],
                 gateways: vec![[192, 0, 2, 1].into()],
+                runtime_dns_servers: None,
+                runtime_dns_over_tls: None,
             }
         );
         assert_eq!(
             LinkSetup::parse(r#"{"Name": "wlan0"}"#).expect("a description"),
             LinkSetup::default()
         );
+    }
+
+    /// Shortened from what networkd 262 says after `resolvectl dns` and `resolvectl dnsovertls`:
+    /// several servers, also an IPv6 one. It never mixes sources in `DNS`, which is no reason to
+    /// count on that.
+    #[test]
+    fn what_was_set_at_run_time_is_told_from_what_a_file_sets() {
+        let setup = LinkSetup::parse(
+            r#"{
+                "Name": "wlan0",
+                "DNS": [
+                    {"Family": 2, "AddressString": "10.0.0.53", "ConfigSource": "runtime"},
+                    {"Family": 10, "AddressString": "2620:fe::fe", "ConfigSource": "runtime"},
+                    {"Family": 2, "AddressString": "9.9.9.9", "ConfigSource": "static"}
+                ],
+                "DNSSettings": [
+                    {"LLMNR": "yes", "ConfigSource": "runtime"},
+                    {"DNSOverTLS": "opportunistic", "ConfigSource": "runtime"}
+                ]
+            }"#,
+        )
+        .expect("a description");
+
+        assert_eq!(
+            setup.runtime_dns_servers,
+            Some(vec![
+                "10.0.0.53".parse().unwrap(),
+                "2620:fe::fe".parse().unwrap()
+            ])
+        );
+        assert_eq!(setup.runtime_dns_over_tls.as_deref(), Some("opportunistic"));
+
+        let from_files = LinkSetup::parse(
+            r#"{
+                "DNS": [{"Family": 2, "AddressString": "9.9.9.9", "ConfigSource": "static"},
+                        {"Family": 2, "AddressString": "192.0.2.1", "ConfigSource": "DHCPv4"}],
+                "DNSSettings": [{"DNSOverTLS": "yes", "ConfigSource": "static"}]
+            }"#,
+        )
+        .expect("a description");
+        assert_eq!(from_files.runtime_dns_servers, None);
+        assert_eq!(from_files.runtime_dns_over_tls, None);
+    }
+
+    /// Older networkd versions do not say where a setting comes from.
+    #[test]
+    fn without_a_source_nothing_counts_as_set_at_run_time() {
+        let setup = LinkSetup::parse(
+            r#"{
+                "DNS": [{"Family": 2, "AddressString": "10.0.0.53"}],
+                "DNSSettings": [{"DNSOverTLS": "no"}]
+            }"#,
+        )
+        .expect("a description");
+
+        assert_eq!(setup.runtime_dns_servers, None);
+        assert_eq!(setup.runtime_dns_over_tls, None);
     }
 }

@@ -88,6 +88,10 @@ without the helper for Wi-Fi on a link that networkd does not manage. netui itse
 change there, also if you quit or it gets a signal before you answer. If it is killed, the next
 start of netui undoes it, unless you have logged out since. Forgetting the network resets the mode.
 
+DNS servers or a mode that you set with `resolvectl` on a link that networkd manages outrank every
+profile until you run `resolvectl revert <interface>`. If networkd reports such a setting as the reason,
+netui says so and names the command. It never runs it.
+
 D-Bus starts it when needed, and it asks polkit for an administrator before it changes
 anything. It needs `systemd-networkd`, `systemd-resolved` and polkit.
 

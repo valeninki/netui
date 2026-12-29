@@ -359,6 +359,35 @@ pub async fn find_bypass(
 /// The address family and the address of a DNS server.
 type Server = (i32, Vec<u8>);
 
+/// What of the DNS settings of a link is not that of a profile.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Difference {
+    /// The link has other DNS servers.
+    pub servers: bool,
+    /// The mode that the link has, if it is another one.
+    pub mode: Option<String>,
+}
+
+impl Difference {
+    pub fn servers_text() -> String {
+        format!("{RESOLVED} uses other DNS servers")
+    }
+
+    pub fn mode_text(in_use: &str) -> String {
+        let in_use = in_use.to_owned();
+        BackendError::OtherDnsOverTlsMode { in_use }.to_string()
+    }
+
+    /// The servers first, because they are checked first.
+    pub fn first_text(&self) -> String {
+        match &self.mode {
+            _ if self.servers => Self::servers_text(),
+            Some(in_use) => Self::mode_text(in_use),
+            None => String::new(),
+        }
+    }
+}
+
 /// Which DNS servers of a link resolved may have learned to use without TLS.
 ///
 /// resolved goes on with that for a server for as long as the link has it, also if the link
@@ -626,13 +655,14 @@ impl DnsLink {
     }
 
     /// How the DNS settings of the link differ from those in `profile`, if they do.
-    pub async fn difference(&self, profile: &Profile) -> Result<Option<String>, BackendError> {
+    pub async fn difference(&self, profile: &Profile) -> Result<Option<Difference>, BackendError> {
         let mut wanted: Vec<Server> = profile
             .dns_servers
             .as_slice()
             .iter()
             .map(|server| (AF_INET, server.octets().to_vec()))
             .collect();
+        let mut other_servers = false;
         if !wanted.is_empty() {
             // In any order. A server that is not in the profile could answer instead.
             let mut servers = self.servers().await?;
@@ -640,19 +670,26 @@ impl DnsLink {
                 list.sort_unstable();
                 list.dedup();
             }
-            if servers != wanted {
-                return Ok(Some(format!("{RESOLVED} uses other DNS servers")));
-            }
+            other_servers = servers != wanted;
         }
 
+        let mut other_mode = None;
         if profile.dns_over_tls != DnsOverTlsMode::Default {
-            let in_use = self.mode_in_use().await?;
-            if in_use != profile.dns_over_tls.resolved_mode() {
-                let error = BackendError::OtherDnsOverTlsMode { in_use };
-                return Ok(Some(error.to_string()));
+            match self.mode_in_use().await {
+                Ok(in_use) if in_use != profile.dns_over_tls.resolved_mode() => {
+                    other_mode = Some(in_use);
+                }
+                Ok(_) => {}
+                // The servers are reason enough.
+                Err(_) if other_servers => {}
+                Err(error) => return Err(error),
             }
         }
-        Ok(None)
+        let difference = Difference {
+            servers: other_servers,
+            mode: other_mode,
+        };
+        Ok((difference.servers || difference.mode.is_some()).then_some(difference))
     }
 
     async fn servers(&self) -> Result<Vec<Server>, BackendError> {

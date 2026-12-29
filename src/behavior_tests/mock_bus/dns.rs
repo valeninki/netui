@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use netui_helper::{InterfaceName, Link, Profile, Ssid, file, store};
+use netui_helper::{DnsOverTlsMode, InterfaceName, Link, Profile, Ssid, file, store};
 use serde_json::json;
 use zbus::{
     Connection, Message, ObjectPath, OwnedObjectPath, Variant, fdo::DBusProxy, message::Flags,
@@ -39,6 +39,10 @@ const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
 /// The user's own file.
 pub const OWN_FILE: &str = "/etc/systemd/network/20-wifi.network";
 const AF_INET: i32 = 2;
+
+/// A DNS server that someone sets with `resolvectl`, and one that is in the profile `EVERYTHING`.
+pub const OTHER_SERVER: &[Ipv4Addr] = &[Ipv4Addr::new(10, 0, 0, 53)];
+pub const PROFILE_SERVER: &[Ipv4Addr] = &[Ipv4Addr::new(9, 9, 9, 9)];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Polkit {
@@ -98,6 +102,13 @@ pub struct Setup {
     /// The mode of `wlan4`, if that has a DNS server.
     pub other_link: Option<&'static str>,
     pub resolv_conf: &'static str,
+    /// DNS servers that someone has set with `resolvectl dns`, which goes to networkd. They
+    /// replace all others of a link that networkd manages.
+    pub runtime_servers: Option<&'static [Ipv4Addr]>,
+    /// A mode that someone has set with `resolvectl dnsovertls`, which goes to networkd.
+    pub runtime_mode: Option<&'static str>,
+    /// Whether networkd says where each DNS server and mode comes from (`ConfigSource`).
+    pub says_sources: bool,
 }
 
 impl Default for Setup {
@@ -128,6 +139,9 @@ impl Default for Setup {
             delegates_claim_every_name: false,
             other_link: None,
             resolv_conf: "stub",
+            runtime_servers: None,
+            runtime_mode: None,
+            says_sources: true,
         }
     }
 }
@@ -214,11 +228,23 @@ impl State {
             None if self.is_managed() => "",
             None => self.mode.as_str(),
         };
+        // What networkd was told at run time outranks every file.
+        let runtime = self
+            .is_managed()
+            .then_some(self.setup.runtime_mode)
+            .flatten();
+        let mode = runtime.unwrap_or(mode);
         let own = profile.map_or(&[][..], |profile| profile.dns_servers.as_slice());
         let after = self.setup.servers_after;
         let has_lease =
             self.joined().is_some() && after.is_some_and(|after| self.started.elapsed() >= after);
-        let servers = if !own.is_empty() {
+        let runtime = self
+            .is_managed()
+            .then_some(self.setup.runtime_servers)
+            .flatten();
+        let servers = if let Some(runtime) = runtime {
+            runtime.to_vec()
+        } else if !own.is_empty() {
             own.to_vec()
         } else if has_lease || self.setup.static_server {
             vec![SERVER]
@@ -376,6 +402,7 @@ impl State {
                 "configured",
             ),
         };
+        self.describe_dns(&mut description, profile);
         if self.joined().is_some() {
             description["Addresses"] = json!([{
                 "Family": AF_INET, "AddressString": address.to_string(),
@@ -388,6 +415,60 @@ impl State {
             }]);
         }
         description.to_string()
+    }
+}
+
+impl State {
+    /// `DNS` and `DNSSettings` of a link that networkd manages, as in `dns_append_json` and
+    /// `dns_misc_append_json` of `networkd-json.c`. Everything that was set at run time is
+    /// `runtime`, and replaces the rest. A server list that is empty has no key.
+    fn describe_dns(&self, description: &mut serde_json::Value, profile: Option<&Profile>) {
+        let setup = &self.setup;
+        let with_source = |mut entry: serde_json::Value, source: &str| {
+            if setup.says_sources {
+                entry["ConfigSource"] = source.into();
+            }
+            entry
+        };
+
+        let (name, servers) = match (setup.runtime_servers, profile) {
+            (Some(servers), _) => ("runtime", servers.to_vec()),
+            (None, Some(profile)) if !profile.dns_servers.as_slice().is_empty() => {
+                ("static", profile.dns_servers.as_slice().to_vec())
+            }
+            _ => ("DHCPv4", self.servers()),
+        };
+        let servers: Vec<_> = servers
+            .iter()
+            .map(|server| {
+                let entry = json!({
+                    "Family": AF_INET,
+                    "Address": server.octets(),
+                    "AddressString": server.to_string(),
+                });
+                with_source(entry, name)
+            })
+            .collect();
+        if !servers.is_empty() {
+            description["DNS"] = servers.into();
+        }
+
+        // networkd lists other settings next to the mode.
+        let mut settings = vec![with_source(json!({"LLMNR": "yes"}), "static")];
+        match (
+            setup.runtime_mode,
+            profile.map(|profile| profile.dns_over_tls),
+        ) {
+            (Some(mode), _) => {
+                settings.push(with_source(json!({"DNSOverTLS": mode}), "runtime"));
+            }
+            (None, Some(mode)) if mode != DnsOverTlsMode::Default => {
+                let mode = json!({"DNSOverTLS": mode.resolved_mode()});
+                settings.push(with_source(mode, "static"));
+            }
+            _ => {}
+        }
+        description["DNSSettings"] = settings.into();
     }
 }
 

@@ -9,7 +9,7 @@ use netui_helper::{Profile, own_file::Directories, service};
 use super::{
     mock_bus::{
         PrivateBus,
-        dns::{OWN_FILE, Polkit, Setup},
+        dns::{OTHER_SERVER, OWN_FILE, PROFILE_SERVER, Polkit, Setup},
         helper::{Reply, Script},
         iwd::{Radio, network, network_path},
     },
@@ -1107,6 +1107,121 @@ async fn a_profile_that_is_not_in_use_is_undone_without_asking() {
         assert_eq!(session.status(), (shown.as_str(), true));
         assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
         assert_eq!(session.profile_of("home"), None);
+    }
+}
+
+const REVERT: &str = "To undo that, run: resolvectl revert wlan3";
+
+/// networkd keeps what `resolvectl` sets at run time, and it outranks the profile.
+#[tokio::test]
+async fn a_setting_of_resolvectl_is_named_as_the_reason() {
+    let default = Setup::default;
+    let cases = [
+        (
+            Setup {
+                runtime_servers: Some(OTHER_SERVER),
+                ..default()
+            },
+            EVERYTHING,
+            format!("wlan3 has other DNS servers, set with resolvectl. {REVERT}"),
+        ),
+        (
+            Setup {
+                runtime_mode: Some("opportunistic"),
+                ..default()
+            },
+            STRICT,
+            format!("wlan3 has the DoT mode \"opportunistic\", set with resolvectl. {REVERT}"),
+        ),
+        (
+            Setup {
+                runtime_servers: Some(OTHER_SERVER),
+                runtime_mode: Some("no"),
+                ..default()
+            },
+            EVERYTHING,
+            format!(
+                "wlan3 has other DNS servers and the DoT mode \"no\", set with resolvectl. \
+                 {REVERT}"
+            ),
+        ),
+        // networkd does not say where its settings come from.
+        (
+            Setup {
+                runtime_servers: Some(OTHER_SERVER),
+                says_sources: false,
+                ..default()
+            },
+            EVERYTHING,
+            "systemd-resolved uses other DNS servers".into(),
+        ),
+        (
+            Setup {
+                runtime_mode: Some("opportunistic"),
+                says_sources: false,
+                ..default()
+            },
+            STRICT,
+            "systemd-resolved uses the mode \"opportunistic\" instead".into(),
+        ),
+    ];
+
+    for (setup, settings, reason) in cases {
+        let mut session = Session::with_home(setup, Script::default(), settings).await;
+
+        session.connect("home").await;
+
+        let shown = format!("Error: Profile undone: {reason}. Connected to home");
+        assert_eq!(session.status(), (shown.as_str(), true));
+        assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+        assert_eq!(session.profile_of("home"), None);
+    }
+}
+
+/// A setting that agrees with the profile, or that the profile leaves alone, is no reason.
+#[tokio::test]
+async fn a_setting_of_resolvectl_that_does_not_contradict_the_profile_is_no_reason() {
+    let servers = Settings {
+        dns_over_tls: DnsOverTlsMode::Default,
+        ..EVERYTHING
+    };
+    let cases = [
+        // The same values.
+        (
+            Setup {
+                runtime_servers: Some(PROFILE_SERVER),
+                runtime_mode: Some("yes"),
+                ..Setup::default()
+            },
+            EVERYTHING,
+        ),
+        // The profile leaves them to the files.
+        (
+            Setup {
+                runtime_servers: Some(OTHER_SERVER),
+                ..Setup::default()
+            },
+            STRICT,
+        ),
+        (
+            Setup {
+                runtime_mode: Some("no"),
+                ..Setup::default()
+            },
+            servers,
+        ),
+    ];
+
+    for (setup, settings) in cases {
+        let mut session = Session::with_home(setup, Script::default(), settings).await;
+
+        let question = session.connect_until_asked("home").await;
+
+        assert_eq!(question.doubts, Vec::<String>::new());
+        session.press(KeyCode::Char('y'));
+        session.until_action_ends().await;
+        assert!(!session.app.status_is_error(), "{:?}", session.status());
+        assert_eq!(session.profile_of("home"), Some(settings.profile()));
     }
 }
 

@@ -10,7 +10,7 @@ use super::{
     list_networks,
     mock_bus::{
         PrivateBus,
-        dns::{Polkit, Setup},
+        dns::{OTHER_SERVER, PROFILE_SERVER, Polkit, Setup},
         helper::{Reply, Script},
         iwd::{network, network_path, station},
         wpa_supplicant::{Bss, MockWpaSupplicant},
@@ -166,6 +166,70 @@ async fn a_kept_profile_is_only_checked_when_it_is_saved_again() {
     let not_in_use = "Error: Profile not in use: systemd-networkd uses \
                       /etc/systemd/network/00-lan.network instead. Wi-Fi home";
     assert_eq!(session.status(), (not_in_use, true));
+}
+
+const REVERT: &str = "To undo that, run: resolvectl revert wlan3";
+
+#[tokio::test]
+async fn a_setting_of_resolvectl_is_named_as_the_reason() {
+    let setup = Setup {
+        runtime_servers: Some(OTHER_SERVER),
+        runtime_mode: Some("no"),
+        ..Setup::default()
+    };
+    let mut session = at_home(setup, Script::default()).await;
+
+    save(&mut session, EVERYTHING).await;
+
+    let undone = format!(
+        "Error: Profile undone: wlan3 has other DNS servers and the DoT mode \"no\", set with \
+         resolvectl. {REVERT}. {AS_BEFORE}"
+    );
+    assert_eq!(session.status(), (undone.as_str(), true));
+    assert_eq!(session.profile_of("home"), None);
+    assert_same_connection(&session);
+}
+
+#[tokio::test]
+async fn a_setting_of_resolvectl_that_came_later_is_named_for_a_kept_profile() {
+    let mut session = at_home(Setup::default(), Script::default()).await;
+    save_and_keep(&mut session, EVERYTHING).await;
+
+    session
+        .dns
+        .change(|setup| setup.runtime_mode = Some("opportunistic"));
+    save(&mut session, EVERYTHING).await;
+
+    let not_in_use = format!(
+        "Error: Profile not in use: wlan3 has the DoT mode \"opportunistic\", set with \
+         resolvectl. {REVERT}. Wi-Fi home"
+    );
+    assert_eq!(session.status(), (not_in_use.as_str(), true));
+    assert_eq!(session.profile_of("home"), Some(EVERYTHING.profile()));
+
+    // So it is applied again, and the same values are no problem.
+    session.dns.change(|setup| {
+        setup.runtime_mode = Some("yes");
+        setup.runtime_servers = Some(PROFILE_SERVER);
+    });
+    save_and_keep(&mut session, EVERYTHING).await;
+    assert_eq!(session.status(), (KEPT, false));
+    save(&mut session, EVERYTHING).await;
+    let in_use = KEPT.replace("kept", "in use");
+    assert_eq!(session.status(), (in_use.as_str(), false));
+}
+
+#[tokio::test]
+async fn a_setting_of_resolvectl_that_the_profile_leaves_alone_is_no_problem() {
+    let setup = Setup {
+        runtime_servers: Some(OTHER_SERVER),
+        ..Setup::default()
+    };
+    let mut session = at_home(setup, Script::default()).await;
+
+    let question = save_until_asked(&mut session, STRICT).await;
+
+    assert_eq!(question.doubts, Vec::<String>::new());
 }
 
 #[tokio::test]

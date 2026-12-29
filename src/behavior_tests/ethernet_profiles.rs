@@ -6,7 +6,7 @@ use netui_helper::Profile;
 
 use super::{
     mock_bus::{
-        dns::{Polkit, Setup},
+        dns::{OTHER_SERVER, Polkit, Setup},
         helper::{Reply, Script},
     },
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, soon},
@@ -141,6 +141,32 @@ async fn a_kept_profile_is_only_checked_when_it_is_saved_again() {
     session.dns.change(|setup| setup.earlier_file = None);
     save_and_keep(&mut session, EVERYTHING).await;
     assert_eq!(session.status(), (KEPT, false));
+}
+
+#[tokio::test]
+async fn a_setting_of_resolvectl_is_named_as_the_reason() {
+    let setup = Setup {
+        runtime_servers: Some(OTHER_SERVER),
+        ..Setup::default()
+    };
+    let mut session = Session::with_ethernet(setup, Script::default()).await;
+
+    save(&mut session, EVERYTHING).await;
+
+    let undone = "Error: Profile undone: eth0 has other DNS servers, set with resolvectl. \
+                  To undo that, run: resolvectl revert eth0. Ethernet eth0";
+    assert_eq!(session.status(), (undone, true));
+    assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
+    assert_eq!(profile(&session), None);
+
+    // Kept before, and checked again.
+    session.dns.change(|setup| setup.runtime_servers = None);
+    save_and_keep(&mut session, EVERYTHING).await;
+    session.dns.change(|setup| setup.runtime_mode = Some("no"));
+    save(&mut session, EVERYTHING).await;
+    let not_in_use = "Error: Profile not in use: eth0 has the DoT mode \"no\", set with \
+                      resolvectl. To undo that, run: resolvectl revert eth0. Ethernet eth0";
+    assert_eq!(session.status(), (not_in_use, true));
 }
 
 #[tokio::test]
