@@ -4,9 +4,8 @@ use netui_helper::{
     DnsOverTlsMode, DnsServers, InterfaceName, Invalid, Link, Profile, Ssid, StaticAddress,
 };
 use std::{borrow::Cow, net::IpAddr};
+use thiserror::Error;
 use zbus::OwnedObjectPath;
-
-use crate::backend::BackendError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -109,6 +108,22 @@ pub enum Ipv4Method {
     Static,
 }
 
+/// Why what was typed in the editor is no profile.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    #[error("IP address must include a CIDR prefix, for example 192.0.2.10/24")]
+    MissingPrefix,
+    #[error("IP address must be valid IPv4")]
+    Address,
+    #[error("Gateway must be valid IPv4")]
+    Gateway,
+    #[error("DNS server {0:?} must be valid IPv4")]
+    DnsServer(String),
+    /// The rules that the root helper applies as well.
+    #[error(transparent)]
+    Invalid(#[from] Invalid),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiConfig {
     pub ipv4_method: Ipv4Method,
@@ -156,25 +171,25 @@ impl WifiConfig {
         (config.profile().ok().as_ref() == Some(profile)).then_some(config)
     }
 
-    pub fn dns_server_list(&self) -> Result<Vec<std::net::Ipv4Addr>, BackendError> {
+    pub fn dns_server_list(&self) -> Result<Vec<std::net::Ipv4Addr>, ConfigError> {
         self.dns_servers
             .split(',')
             .map(str::trim)
             .filter(|server| !server.is_empty())
             .map(|server| {
-                server.parse().map_err(|_| {
-                    BackendError::Operation(format!("DNS server {server:?} must be valid IPv4"))
-                })
+                server
+                    .parse()
+                    .map_err(|_| ConfigError::DnsServer(server.into()))
             })
             .collect()
     }
 
-    pub fn validate(&self) -> Result<(), BackendError> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         self.profile().map(drop)
     }
 
     /// The profile that the typed text describes. The root helper applies the same rules.
-    pub fn profile(&self) -> Result<Profile, BackendError> {
+    pub fn profile(&self) -> Result<Profile, ConfigError> {
         let dns_servers = DnsServers::new(self.dns_server_list()?)?;
         let address = match self.ipv4_method {
             Ipv4Method::Dhcp => None,
@@ -188,20 +203,14 @@ impl WifiConfig {
         })
     }
 
-    fn static_address(&self) -> Result<StaticAddress, BackendError> {
-        let (address, prefix) = self.ip_address.split_once('/').ok_or_else(|| {
-            BackendError::Operation(
-                "IP address must include a CIDR prefix, for example 192.0.2.10/24".into(),
-            )
-        })?;
-        let address = address
-            .parse()
-            .map_err(|_| BackendError::Operation("IP address must be valid IPv4".into()))?;
+    fn static_address(&self) -> Result<StaticAddress, ConfigError> {
+        let (address, prefix) = self
+            .ip_address
+            .split_once('/')
+            .ok_or(ConfigError::MissingPrefix)?;
+        let address = address.parse().map_err(|_| ConfigError::Address)?;
         let prefix = prefix.parse().map_err(|_| Invalid::Prefix)?;
-        let gateway = self
-            .gateway
-            .parse()
-            .map_err(|_| BackendError::Operation("Gateway must be valid IPv4".into()))?;
+        let gateway = self.gateway.parse().map_err(|_| ConfigError::Gateway)?;
 
         Ok(StaticAddress::new(address, prefix, gateway)?)
     }

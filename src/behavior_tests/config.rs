@@ -66,7 +66,7 @@ fn each_static_field_has_its_own_error() {
     ] {
         assert_eq!(
             validation_error(&static_config(ip_address, gateway)),
-            format!("backend operation failed: {expected}"),
+            expected,
             "{ip_address:?} {gateway:?}"
         );
     }
@@ -98,7 +98,7 @@ fn values_that_the_helper_would_refuse_are_refused_in_the_editor() {
     ] {
         assert_eq!(
             validation_error(&static_config(ip_address, gateway)),
-            format!("backend operation failed: {expected}"),
+            expected,
             "{ip_address:?} {gateway:?}"
         );
     }
@@ -109,7 +109,7 @@ fn values_that_the_helper_would_refuse_are_refused_in_the_editor() {
     };
     assert_eq!(
         validation_error(&too_many),
-        "backend operation failed: At most 8 DNS servers are allowed"
+        "At most 8 DNS servers are allowed"
     );
 }
 

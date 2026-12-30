@@ -16,14 +16,15 @@ use zbus::OwnedObjectPath;
 
 use crate::{
     backend::{
-        BackendError,
         bus::{Bus, Cancel, CancelHandle},
         resolved::ChangedAdapters,
         stored,
         unkept::UnkeptModes,
     },
     event::{BackendEvent, KeepQuestion, Source, StoredProfile},
-    model::{ConfigTarget, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork},
+    model::{
+        ConfigError, ConfigTarget, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
+    },
     secret::Secret,
     text::sanitize,
 };
@@ -926,7 +927,7 @@ impl App {
         self.session_profile(&ConfigTarget::wifi(network))
     }
 
-    pub fn wanted_profile(&self, network: &WifiNetwork) -> Result<WantedProfile, BackendError> {
+    pub fn wanted_profile(&self, network: &WifiNetwork) -> Result<WantedProfile, ConfigError> {
         let target = ConfigTarget::wifi(network);
         let profile = self.wifi_config(network).profile()?;
         let is_chosen = self.session_profiles.contains_key(&target);

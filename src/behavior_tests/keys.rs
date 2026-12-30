@@ -495,7 +495,7 @@ fn an_invalid_profile_keeps_the_editor_open() {
     assert!(harness.app.status_is_error());
     assert_eq!(
         harness.app.status_message(),
-        "Error: backend operation failed: DNS server \"nope\" must be valid IPv4"
+        "Error: DNS server \"nope\" must be valid IPv4"
     );
     assert_eq!(
         harness.app.wifi_config(&secured("home", 80)).dns_servers,
