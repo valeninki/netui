@@ -273,7 +273,6 @@ async fn refresh<B: WatchedWifi>(
 
             match backend.scan().await {
                 Ok(()) => scan_active = true,
-                Err(error) if scan_in_progress(&error) => scan_active = true,
                 // The adapter has gone since the start of the round, which now says so.
                 Err(BackendError::NoStation) => continue,
                 Err(error) if error.is_timeout() => {
@@ -359,10 +358,6 @@ async fn refresh<B: WatchedWifi>(
             _ = actions_ended.changed() => {}
         }
     }
-}
-
-fn scan_in_progress(error: &BackendError) -> bool {
-    matches!(error, BackendError::Operation(message) if message.contains("InProgress"))
 }
 
 async fn send_log(sender: &mpsc::Sender<BackendEvent>, message: &str) -> bool {

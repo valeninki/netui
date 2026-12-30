@@ -28,6 +28,7 @@ use crate::{
 
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";
 const PASSWORD_AGENT_PATH: &str = "/org/netui/IwdPasswordAgent";
+const IN_PROGRESS: &str = "net.connman.iwd.InProgress";
 const STATION_INTERFACE: &str = "net.connman.iwd.Station";
 const DEVICE_INTERFACE: &str = "net.connman.iwd.Device";
 const KNOWN_NETWORK_INTERFACE: &str = "net.connman.iwd.KnownNetwork";
@@ -727,7 +728,11 @@ impl WifiBackend for IwdBackend {
 
         for path in station_paths {
             let station = self.station_proxy(&path).await?;
-            station.scan().await.map_err(dbus_error)?;
+            match station.scan().await.map_err(dbus_error) {
+                // It scans already, or is connecting. The other adapters are not asked.
+                Err(BackendError::Reply { name, .. }) if name == IN_PROGRESS => return Ok(()),
+                result => result?,
+            }
         }
 
         Ok(())

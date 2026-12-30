@@ -228,6 +228,22 @@ async fn any_other_error_of_iwd_is_a_failure() {
     .await;
 }
 
+/// For iwd only the name of an error says that it scans already.
+#[tokio::test]
+async fn an_error_of_iwd_with_in_progress_in_its_text_only_is_a_failure() {
+    iwd_reports(
+        "disconnected",
+        |iwd| iwd.fail("Scan", "InProgress"),
+        &[
+            "scanning: true",
+            "WifiScan: Wi-Fi scan request failed: backend operation failed: net.connman.iwd.Failed: InProgress",
+            "1 networks, 0 actions",
+            "scanning: false",
+        ],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_service_that_does_not_answer_ends_the_round() {
     let wifi = |service: &str| format!("Wifi: timed out: {service} did not answer");

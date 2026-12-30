@@ -249,11 +249,15 @@ impl WifiBackend for WpaSupplicantBackend {
         for path in interfaces {
             let mut args = HashMap::new();
             args.insert("Type", Variant::from("active"));
-            self.interface_proxy(path)
-                .await?
-                .scan(args)
-                .await
-                .map_err(dbus_error)?;
+            let interface = self.interface_proxy(path).await?;
+            match interface.scan(args).await.map_err(dbus_error) {
+                // It scans already. Nobody has checked in its source which name the error has
+                // then, so this looks for the word.
+                Err(BackendError::Reply { text, .. }) if text.contains("InProgress") => {
+                    return Ok(());
+                }
+                result => result?,
+            }
         }
 
         Ok(())

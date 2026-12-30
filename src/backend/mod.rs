@@ -73,6 +73,9 @@ pub enum BackendError {
     NoStation,
     #[error("backend operation failed: {0}")]
     Operation(String),
+    /// A service answered with an error. `text` is what to tell the user, and starts with `name`.
+    #[error("backend operation failed: {text}")]
+    Reply { name: String, text: String },
     #[error("timed out: {0}")]
     Timeout(String),
     #[error("{0}")]
@@ -175,6 +178,7 @@ impl From<&str> for Passphrase {
 
 #[async_trait]
 pub trait WifiBackend: Send + Sync {
+    /// Asks for a scan. It is no error if the service scans already.
     async fn scan(&self) -> Result<(), BackendError>;
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError>;
     /// Joins `network`. If the user cancels, or it takes too long, the service is told to
@@ -453,7 +457,16 @@ pub(crate) fn call_error(service: &str, error: impl Into<zbus::Error>) -> Backen
         zbus::Error::InputOutput(error) if error.kind() == io::ErrorKind::TimedOut => {
             BackendError::no_answer(service)
         }
-        error => BackendError::Operation(bus_error::text(&error)),
+        error => {
+            let text = bus_error::text(&error);
+            match bus_error::reply(&error) {
+                Some((name, _)) => BackendError::Reply {
+                    name: name.to_string(),
+                    text,
+                },
+                None => BackendError::Operation(text),
+            }
+        }
     }
 }
 
