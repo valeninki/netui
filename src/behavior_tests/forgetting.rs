@@ -23,8 +23,7 @@ use super::{
     unkept::{GLOBAL, OFF, someone_sets, unmanaged},
 };
 use crate::{
-    app::{App, BackendEvent},
-    handle_terminal_event, start_connection, start_forgetting,
+    app::App, event::BackendEvent, handle_terminal_event, start_connection, start_forgetting,
 };
 
 const REMOVED: (&str, bool) = ("Network home forgotten, profile removed", false);

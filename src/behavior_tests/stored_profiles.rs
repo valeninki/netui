@@ -27,9 +27,12 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, listed},
 };
 use crate::{
-    app::{App, BackendEvent, ConfigTarget},
-    backend::{DnsOverTlsMode, Ipv4Method, WifiConfig},
-    handle_terminal_event, start_backends,
+    app::App,
+    backend::DnsOverTlsMode,
+    event::BackendEvent,
+    handle_terminal_event,
+    model::{ConfigTarget, Ipv4Method, WifiConfig},
+    start_backends,
 };
 
 const SERVERS: Settings = Settings {

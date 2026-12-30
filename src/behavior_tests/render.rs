@@ -7,8 +7,8 @@ use ratatui::{Terminal, backend::TestBackend, layout::Position, style::Color};
 
 use super::{Harness, connected, ethernet, interface, known, loopback, open, secured};
 use crate::{
-    app::{BackendEvent, Source},
-    backend::{NetworkInterface, OperationalState, WifiSecurity},
+    event::{BackendEvent, Source},
+    model::{NetworkInterface, OperationalState, WifiSecurity},
     render,
 };
 

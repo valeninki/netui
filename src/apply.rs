@@ -22,9 +22,9 @@ use netui_helper::{DnsOverTlsMode, Link, Profile, store};
 use tokio::{fs, sync::mpsc, task::AbortHandle, time::sleep};
 
 use crate::{
-    app::{App, BackendEvent, ConfigTarget, KeepQuestion, WantedProfile},
+    app::{App, WantedProfile},
     backend::{
-        BackendError, WifiNetwork,
+        BackendError,
         bus::{Bus, Cancel},
         helper::{Client, NotApplied, Trial},
         is_on_another_network,
@@ -35,6 +35,8 @@ use crate::{
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory, require_mode},
         unkept::{ModeTrial, UnkeptModes, forget_leftover},
     },
+    event::{BackendEvent, KeepQuestion},
+    model::{ConfigTarget, WifiNetwork},
 };
 
 /// How often to look whether something has changed.

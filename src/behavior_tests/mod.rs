@@ -40,12 +40,13 @@ use tokio::runtime::{Builder, Runtime};
 use zbus::OwnedObjectPath;
 
 use crate::{
-    app::{App, BackendEvent},
-    backend::{
-        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, WifiService,
-        bus::Bus,
-    },
+    app::App,
+    backend::bus::Bus,
+    event::BackendEvent,
     handle_terminal_event,
+    model::{
+        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, WifiService,
+    },
 };
 
 /// An `App` that can be driven by key presses without reaching any system service.

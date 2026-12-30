@@ -28,12 +28,13 @@ use super::{
     session::{DEFAULTS, STRICT, Session, Settings, TIMEOUTS, listed, soon},
 };
 use crate::{
-    app::{App, BackendEvent, InputMode},
+    app::{App, InputMode},
     backend::{
         DnsOverTlsMode,
         bus::{Bus, Timeouts},
     },
     connect::undo_leftovers,
+    event::BackendEvent,
     handle_terminal_event, run_app, start_connection, terminal,
 };
 

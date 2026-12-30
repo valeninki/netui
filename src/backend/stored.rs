@@ -8,8 +8,11 @@ use std::{fs, io, path::Path};
 use netui_helper::{Link, Profile, store};
 use tokio::sync::mpsc;
 
-use super::{WifiConfig, bus::Bus, kept::KeptMode, resolved::LinkMode};
-use crate::app::{BackendEvent, ConfigTarget, StoredProfile};
+use super::{bus::Bus, kept::KeptMode, resolved::LinkMode};
+use crate::{
+    event::{BackendEvent, StoredProfile},
+    model::{ConfigTarget, WifiConfig},
+};
 
 /// Reads the profiles in the background, so that the first screen does not wait for the disk.
 pub fn spawn(bus: Bus, events: mpsc::Sender<BackendEvent>) {

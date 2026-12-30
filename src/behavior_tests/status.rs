@@ -10,8 +10,9 @@ use netui_helper::Profile;
 
 use super::{Harness, connected, ethernet, known, open, secured};
 use crate::{
-    app::{BackendEvent, NEWS_DURATION, SelectedNetworkAction, Source},
-    backend::Ipv4Method,
+    app::{NEWS_DURATION, SelectedNetworkAction},
+    event::{BackendEvent, Source},
+    model::Ipv4Method,
     secret::Secret,
 };
 

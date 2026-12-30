@@ -4,8 +4,10 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{Harness, connected, ethernet, known, loopback, open, secured};
 use crate::{
-    app::{ActivePane, BackendEvent, ConfigField, ConfigTarget, InputMode},
-    backend::{DnsOverTlsMode, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
+    app::{ActivePane, ConfigField, InputMode},
+    backend::DnsOverTlsMode,
+    event::BackendEvent,
+    model::{ConfigTarget, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
 };
 
 fn prompt_for(network: WifiNetwork) -> InputMode {

@@ -14,10 +14,11 @@ use super::mock_bus::{
 use crate::{
     app::App,
     backend::{
-        OperationalState, WifiBackend,
+        WifiBackend,
         bus::{Cancel, Timeouts},
         detect_wifi_backend, initiate_connection,
     },
+    model::OperationalState,
     start_backends,
 };
 

@@ -9,13 +9,13 @@ use netui_helper::{DnsOverTlsMode, Link, Profile};
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::{
-    app::{App, BackendEvent},
+    app::App,
     apply::{
         Applier, Removal, Status, cannot_apply, dns_pending_message, finished, links_with_profile,
         mode_not_set, remove_profile, undo_failed,
     },
     backend::{
-        BackendError, Passphrase, WifiNetwork, WifiService,
+        BackendError, Passphrase,
         bus::{Bus, Cancel},
         disconnect_network, forget_network, has_saved_namesake,
         helper::NotApplied,
@@ -26,6 +26,8 @@ use crate::{
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory},
         unkept::{UnkeptModes, forget_leftover, is_on_trial, leftovers},
     },
+    event::BackendEvent,
+    model::{WifiNetwork, WifiService},
     secret::Secret,
 };
 

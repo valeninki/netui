@@ -21,14 +21,17 @@ use super::{
     secured,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, ConfirmAction, InputMode, Source},
+    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, ConfirmAction, InputMode},
     backend::{
-        ActiveWifiBackend, BackendError, WifiBackend, WifiNetwork,
+        ActiveWifiBackend, BackendError, WifiBackend,
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, forget_network, initiate_connection, networkd,
         require_profile_support, spawn_wifi_listener,
     },
-    handle_terminal_event, run_app, start_backends,
+    event::{BackendEvent, Source},
+    handle_terminal_event,
+    model::WifiNetwork,
+    run_app, start_backends,
 };
 
 /// Longer than anything here should take, so that a test fails instead of hanging.

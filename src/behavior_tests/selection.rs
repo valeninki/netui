@@ -4,8 +4,9 @@ use crossterm::event::KeyCode;
 
 use super::{Harness, connected, ethernet, interface, known, loopback, open, secured};
 use crate::{
-    app::{BackendEvent, ConfigTarget, InputMode},
-    backend::WifiNetwork,
+    app::InputMode,
+    event::BackendEvent,
+    model::{ConfigTarget, WifiNetwork},
 };
 
 fn ssids(harness: &Harness) -> Vec<&str> {

@@ -18,13 +18,16 @@ use super::{
     },
 };
 use crate::{
-    app::{App, BackendEvent, ConfigField, InputMode, KeepQuestion},
+    app::{App, ConfigField, InputMode},
     backend::{
-        DnsOverTlsMode, Ipv4Method, NetworkInterface, WifiBackend, WifiNetwork,
+        DnsOverTlsMode, WifiBackend,
         bus::{Bus, Timeouts},
         detect_wifi_backend, stored,
     },
-    handle_terminal_event, render, start_connection, start_disconnection, start_forgetting,
+    event::{BackendEvent, KeepQuestion},
+    handle_terminal_event,
+    model::{Ipv4Method, NetworkInterface, WifiNetwork},
+    render, start_connection, start_disconnection, start_forgetting,
 };
 
 pub const TIMEOUTS: Timeouts = Timeouts {

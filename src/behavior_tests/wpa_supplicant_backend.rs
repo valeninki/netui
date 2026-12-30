@@ -8,9 +8,8 @@ use super::mock_bus::{
 };
 use crate::{
     app::{App, InputMode, SelectedNetworkAction},
-    backend::{
-        WifiBackend, WifiNetwork, WifiSecurity, bus::Bus, wpa_supplicant::WpaSupplicantBackend,
-    },
+    backend::{WifiBackend, bus::Bus, wpa_supplicant::WpaSupplicantBackend},
+    model::{WifiNetwork, WifiSecurity},
 };
 
 type Interfaces = Vec<(Vec<Bss>, Vec<(&'static str, &'static str)>)>;

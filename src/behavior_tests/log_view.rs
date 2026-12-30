@@ -14,8 +14,9 @@ use super::{
     secured,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, Source},
+    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, InputMode},
     backend::{WifiBackend, bus::Timeouts, detect_wifi_backend, spawn_wifi_listener},
+    event::{BackendEvent, Source},
     handle_terminal_event, render,
 };
 

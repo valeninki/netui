@@ -8,8 +8,9 @@ use ratatui::{Terminal, backend::TestBackend};
 use tokio::sync::mpsc;
 
 use crate::{
-    app::{App, BackendEvent, KeepQuestion, NEWS_DURATION},
+    app::{App, NEWS_DURATION},
     backend::bus::Bus,
+    event::{BackendEvent, KeepQuestion},
     run_app, runtime,
 };
 

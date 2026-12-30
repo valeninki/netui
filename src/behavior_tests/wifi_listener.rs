@@ -15,12 +15,13 @@ use super::mock_bus::{
     wpa_supplicant::{Bss, MockWpaSupplicant},
 };
 use crate::{
-    app::{BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent},
+    app::BACKEND_EVENT_CHANNEL_CAPACITY,
     backend::{
         WifiBackend,
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, spawn_wifi_listener,
     },
+    event::BackendEvent,
 };
 
 /// A listener whose events are read as short texts.

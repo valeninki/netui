@@ -4,6 +4,8 @@ mod backend;
 #[cfg(test)]
 mod behavior_tests;
 mod connect;
+mod event;
+mod model;
 mod secret;
 #[cfg(test)]
 #[path = "../netui-helper/src/strategies.rs"]
@@ -20,17 +22,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::{
-    ActivePane, App, ConfigField, ConfigTarget, ConfirmAction, InputMode, KeepQuestion,
-    SelectedNetworkAction,
-};
+use app::{ActivePane, App, ConfigField, ConfirmAction, InputMode, SelectedNetworkAction};
 use apply::start_applying;
-use backend::{
-    DnsOverTlsMode, OperationalState, WifiNetwork, WifiSecurity, bus::Bus, networkd,
-    spawn_wifi_listener, stored,
-};
+use backend::{DnsOverTlsMode, bus::Bus, networkd, spawn_wifi_listener, stored};
 use connect::{start_connection, start_disconnection, start_forgetting, undo_leftovers};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self as crossterm_event, Event, KeyCode, KeyEventKind, KeyModifiers};
+use event::KeepQuestion;
+use model::{ConfigTarget, OperationalState, WifiNetwork, WifiSecurity};
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
@@ -277,8 +275,8 @@ fn start_backends(app: &App) {
 /// The next event that is already there, without waiting for one.
 fn next_terminal_event(input: &Input) -> io::Result<Option<Event>> {
     input.end_if_gone()?;
-    if event::poll(Duration::ZERO)? {
-        event::read().map(Some)
+    if crossterm_event::poll(Duration::ZERO)? {
+        crossterm_event::read().map(Some)
     } else {
         Ok(None)
     }
@@ -839,7 +837,7 @@ fn render_config_input(frame: &mut Frame, app: &App, content_area: Rect) {
 
     let modal_area = modal_area(content_area, 76, 9);
     let config = app.edit_config();
-    let is_dhcp = config.ipv4_method == backend::Ipv4Method::Dhcp;
+    let is_dhcp = config.ipv4_method == model::Ipv4Method::Dhcp;
     let unless_dhcp = |value| if is_dhcp { "DHCP (disabled)" } else { value };
     let fields = [
         (ConfigField::Method, ipv4_method_label(config.ipv4_method)),
@@ -916,10 +914,10 @@ fn config_field_line(
     ])
 }
 
-fn ipv4_method_label(method: backend::Ipv4Method) -> &'static str {
+fn ipv4_method_label(method: model::Ipv4Method) -> &'static str {
     match method {
-        backend::Ipv4Method::Dhcp => "DHCP",
-        backend::Ipv4Method::Static => "Static",
+        model::Ipv4Method::Dhcp => "DHCP",
+        model::Ipv4Method::Static => "Static",
     }
 }
 

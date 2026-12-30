@@ -24,10 +24,13 @@ use zbus::{
     names::OwnedUniqueName,
 };
 
-use crate::app::{BackendEvent, Source};
+use crate::{
+    event::{BackendEvent, Source},
+    model::WifiService,
+};
 
 use super::{
-    ActiveWifiBackend, BackendError, WifiBackend, WifiService,
+    ActiveWifiBackend, BackendError, WifiBackend,
     bus::{BUS, Bus, within},
     call_error, send_failure,
     signals::{Changes, note_changes},

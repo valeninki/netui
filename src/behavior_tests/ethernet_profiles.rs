@@ -12,9 +12,11 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, soon},
 };
 use crate::{
-    app::{App, BackendEvent, KeepQuestion},
-    backend::{DnsOverTlsMode, Ipv4Method},
+    app::App,
+    backend::DnsOverTlsMode,
+    event::{BackendEvent, KeepQuestion},
     handle_terminal_event,
+    model::Ipv4Method,
 };
 
 const APPLY: &str = "Apply eth0";

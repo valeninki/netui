@@ -15,7 +15,7 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, soon},
     unkept::{GLOBAL, OFF, someone_sets, start_netui, unmanaged, wait_for},
 };
-use crate::app::BackendEvent;
+use crate::event::BackendEvent;
 
 const RESET: (&str, bool) = ("Connected to cafe, DoT reset to default on wlan3", false);
 const FILE: &str = "markers/kept-dot-wlan3";

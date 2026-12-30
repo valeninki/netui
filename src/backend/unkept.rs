@@ -26,12 +26,13 @@ use serde_json::{Value, json};
 use zbus::OwnedObjectPath;
 
 use super::{
-    BackendError, DnsOverTlsMode, WifiNetwork,
+    BackendError, DnsOverTlsMode,
     bus::Bus,
     is_on_another_network,
     kept::{KeptMode, parse_ssid},
     resolved::{Changed, ChangedAdapters, DnsLink, LinkMode, RESOLVED},
 };
+use crate::model::WifiNetwork;
 
 /// The marker of a link has this and the name of the interface as its name.
 const PREFIX: &str = "unkept-dot-";

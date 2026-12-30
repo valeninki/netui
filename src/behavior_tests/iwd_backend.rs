@@ -15,13 +15,15 @@ use super::mock_bus::{
     wait_for_event,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, InputMode, SelectedNetworkAction},
+    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, InputMode, SelectedNetworkAction},
     backend::{
-        BackendError, NetworkObjects, WifiBackend, WifiNetwork, WifiSecurity, WifiService,
+        BackendError, WifiBackend,
         bus::{Bus, Cancel, Timeouts},
         iwd::IwdBackend,
         spawn_wifi_listener,
     },
+    event::BackendEvent,
+    model::{NetworkObjects, WifiNetwork, WifiSecurity, WifiService},
 };
 
 /// The bus is returned first so that it is dropped last.

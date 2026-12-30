@@ -17,8 +17,9 @@ use super::{
     session::{EVERYTHING, Session, TIMEOUTS},
 };
 use crate::{
-    app::{App, BackendEvent, InputMode},
+    app::{App, InputMode},
     backend::bus::Timeouts,
+    event::BackendEvent,
 };
 
 const CANCELED: &str = "net.connman.iwd.Agent.Error.Canceled";

@@ -4,8 +4,9 @@ use crossterm::event::KeyCode;
 
 use super::{Harness, connected, ethernet, known, open, secured, test_path};
 use crate::{
-    app::{BackendEvent, ConfirmAction, InputMode},
-    backend::WifiNetwork,
+    app::{ConfirmAction, InputMode},
+    event::BackendEvent,
+    model::WifiNetwork,
 };
 
 fn asking(action: ConfirmAction, network: WifiNetwork) -> InputMode {

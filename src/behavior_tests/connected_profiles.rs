@@ -19,7 +19,8 @@ use super::{
     unkept::{GLOBAL, OFF, someone_sets, unmanaged},
 };
 use crate::{
-    app::{App, BackendEvent, InputMode, KeepQuestion},
+    app::{App, InputMode},
+    event::{BackendEvent, KeepQuestion},
     handle_terminal_event,
 };
 

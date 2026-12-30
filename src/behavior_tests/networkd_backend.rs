@@ -13,12 +13,14 @@ use super::{
     },
 };
 use crate::{
-    app::{BACKEND_EVENT_CHANNEL_CAPACITY, BackendEvent, Source},
+    app::BACKEND_EVENT_CHANNEL_CAPACITY,
     backend::{
-        NetworkInterface, NetworkdManager, OperationalState,
+        NetworkdManager,
         bus::{Bus, Timeouts},
         networkd::{NetworkdDbus, spawn_listener},
     },
+    event::{BackendEvent, Source},
+    model::{NetworkInterface, OperationalState},
 };
 
 /// The bus is returned first so that it is dropped last.

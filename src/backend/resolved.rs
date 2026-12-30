@@ -40,13 +40,14 @@ use zbus::{
 };
 
 use super::{
-    ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, NO_REPLY, WifiNetwork,
+    ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, DnsOverTlsMode, NO_REPLY,
     bus::{Bus, Timeouts, within},
     dbus_service_error,
     kept::KeptMode,
     no_polkit_agent,
     signals::name_owner,
 };
+use crate::model::WifiNetwork;
 
 pub(super) const RESOLVED: &str = "systemd-resolved";
 const RESOLVED_NAME: &str = "org.freedesktop.resolve1";

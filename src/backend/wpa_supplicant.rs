@@ -9,14 +9,14 @@ use zbus::{
 };
 
 use super::{
-    BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
-    WifiService, add_network,
+    BackendError, NetworkRows, Passphrase, WifiBackend, add_network,
     bus::Cancel,
     call_error, generic_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
     unless_gone,
     wifi_listener::{WatchedWifi, WifiState},
 };
+use crate::model::{NetworkObjects, WifiNetwork, WifiSecurity, WifiService};
 
 const WPA_SUPPLICANT_PATH: &str = "/fi/w1/wpa_supplicant1";
 const MANAGER_INTERFACE: &str = "fi.w1.wpa_supplicant1";
@@ -492,7 +492,7 @@ mod tests {
 
     use super::{configured_ssid, key_management_security, wpa_security};
     use crate::{
-        backend::WifiSecurity,
+        model::WifiSecurity,
         strategies::{config, text},
     };
 

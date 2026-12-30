@@ -4,6 +4,7 @@ Terminal network manager in Rust, for systemd-networkd, systemd-resolved and iwd
 
 ## Layout
 - `src/main.rs`: terminal, keys, drawing. `src/app.rs`: state and rules.
+- `src/model.rs`: networks, links, editor settings, targets. `src/event.rs`: what is sent to the app.
 - `src/connect.rs`: joining a network. `src/apply.rs`: trying, checking and keeping a profile.
 - `src/backend/`: D-Bus access. `kept.rs` and `unkept.rs` hold what has to be undone.
 - `src/behavior_tests/`: tests against mock services on a private bus (`mock_bus/`).

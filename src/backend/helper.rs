@@ -10,7 +10,7 @@ use netui_helper::{DnsOverTlsMode, Link, Profile, bus_error, service::STOPPING};
 use tokio::sync::mpsc;
 use zbus::{Connection, proxy};
 
-use crate::app::BackendEvent;
+use crate::event::BackendEvent;
 
 use super::{
     ACCESS_DENIED, AUTHORIZATION_REQUIRED, BackendError, NO_REPLY,

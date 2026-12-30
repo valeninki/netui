@@ -6,8 +6,9 @@ use crossterm::event::KeyCode;
 
 use super::{Harness, connected, ethernet, known, secured};
 use crate::{
-    app::BackendEvent,
-    backend::{DnsOverTlsMode, Ipv4Method, WifiConfig},
+    backend::DnsOverTlsMode,
+    event::BackendEvent,
+    model::{Ipv4Method, WifiConfig},
 };
 
 fn static_config(ip_address: &str, gateway: &str) -> WifiConfig {

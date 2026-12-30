@@ -16,12 +16,13 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, TIMEOUTS, soon},
 };
 use crate::{
-    app::{BackendEvent, InputMode},
+    app::InputMode,
     backend::{
         BackendError, DnsOverTlsMode,
         bus::Cancel,
         helper::{Client, Trial},
     },
+    event::BackendEvent,
     handle_terminal_event,
 };
 
@@ -1425,7 +1426,7 @@ async fn netui_and_the_real_helper_understand_each_other() {
     });
 
     let (events, mut received) = tokio::sync::mpsc::channel(8);
-    let target = crate::app::ConfigTarget::Wifi {
+    let target = crate::model::ConfigTarget::Wifi {
         interface: "wlan3".into(),
         ssid: b"home".to_vec(),
     };

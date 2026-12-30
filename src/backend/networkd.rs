@@ -18,13 +18,15 @@ use zbus::{
     proxy,
 };
 
-use crate::app::{BackendEvent, Source};
-
 use super::{
-    BackendError, NetworkInterface, NetworkdManager, OperationalState,
+    BackendError, NetworkdManager,
     bus::{BUS, Bus, within},
     call_error, dbus_service_error, send_failure,
     signals::{Changes, name_owner, note_changes, signals_from, subscribe},
+};
+use crate::{
+    event::{BackendEvent, Source},
+    model::{NetworkInterface, OperationalState},
 };
 
 pub const NETWORKD: &str = "systemd-networkd";

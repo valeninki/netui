@@ -18,8 +18,9 @@ use super::{
     unkept::someone_sets,
 };
 use crate::{
-    app::{App, BackendEvent},
+    app::App,
     backend::{DnsOverTlsMode, bus::Bus},
+    event::BackendEvent,
 };
 
 const OFF: Settings = Settings {

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::{Harness, known, secured};
-use crate::app::BackendEvent;
+use crate::event::BackendEvent;
 
 /// Longer than what the field has room for at first, so that it has to grow.
 const LENGTH: usize = 200;

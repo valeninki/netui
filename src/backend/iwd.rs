@@ -12,16 +12,18 @@ use zbus::{
     proxy::CacheProperties,
 };
 
-use crate::{app::BackendEvent, secret::Secret};
-
 use super::{
-    BackendError, NetworkObjects, NetworkRows, Passphrase, WifiBackend, WifiNetwork, WifiSecurity,
-    WifiService, add_network,
+    BackendError, NetworkRows, Passphrase, WifiBackend, add_network,
     bus::{Cancel, Timeouts, within},
     call_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
     unless_gone,
     wifi_listener::{WatchedWifi, WifiState},
+};
+use crate::{
+    event::BackendEvent,
+    model::{NetworkObjects, WifiNetwork, WifiSecurity, WifiService},
+    secret::Secret,
 };
 
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";
