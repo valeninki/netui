@@ -40,6 +40,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+use terminal::Input;
 use text::sanitize;
 use tokio::{
     runtime::{self, Runtime},
@@ -223,7 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A crash must not write a passphrase to disk. A size limit of 0 (`RLIMIT_CORE`) is not
     // enough: the kernel ignores it if core dumps go to a program, such as systemd-coredump.
     let core_dumps_off = set_dumpable_behavior(DumpableBehavior::NotDumpable);
-    runtime()?.block_on(run(core_dumps_off))
+    runtime()?.block_on(run(Bus::default(), core_dumps_off))
 }
 
 /// Two threads are enough: netui mostly waits. The default is one per core, and the allocator keeps
@@ -235,8 +236,8 @@ fn runtime() -> io::Result<Runtime> {
         .build()
 }
 
-async fn run(core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error>> {
-    let mut app = App::new(Bus::default());
+async fn run(bus: Bus, core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new(bus);
     if let Err(error) = core_dumps_off {
         app.add_log(format!(
             "Error: core dumps not turned off, so a crash can write a passphrase to disk: {error}"
@@ -246,9 +247,10 @@ async fn run(core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error
     let undo = move || unkept.undo_at_once(&bus);
     terminal::handle_panics_and_signals(undo.clone())?;
     let (_restore_guard, mut terminal) = terminal::enter()?;
+    let input = Input::open()?;
     undo_leftovers(&mut app);
     start_backends(&app);
-    let result = run_app(&mut terminal, app, next_terminal_event).await;
+    let result = run_app(&mut terminal, app, || next_terminal_event(&input)).await;
     let restore_result = terminal::restore();
 
     let last_words = match &result {
@@ -273,7 +275,8 @@ fn start_backends(app: &App) {
 }
 
 /// The next event that is already there, without waiting for one.
-fn next_terminal_event() -> io::Result<Option<Event>> {
+fn next_terminal_event(input: &Input) -> io::Result<Option<Event>> {
+    input.end_if_gone()?;
     if event::poll(Duration::ZERO)? {
         event::read().map(Some)
     } else {

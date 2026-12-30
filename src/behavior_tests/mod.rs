@@ -11,6 +11,7 @@ mod dns_over_tls;
 mod drawing;
 mod ethernet_profiles;
 mod forgetting;
+mod hangup;
 mod iwd_backend;
 mod kept;
 mod keys;

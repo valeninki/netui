@@ -15,7 +15,7 @@ crossterm = "0.28"
 futures-util = "0.3"
 netui-helper = { path = "netui-helper" }
 ratatui = "0.29"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["event", "process"] }
 serde = "1"
 serde_json = "1"
 signal-hook = "0.3"
@@ -30,7 +30,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 # The Unicode tables that `sanitize` is checked against. proptest needs it anyway.
 regex-syntax = "0.8"
 # For the terminal of a netui in another process, and the time that it has computed.
-rustix = { version = "1", features = ["pty", "time"] }
+rustix = { version = "1", features = ["pty", "termios", "time"] }
 # For the dbus-broker of the tests.
 zbus = { version = "6.11", default-features = false, features = ["p2p"] }
 

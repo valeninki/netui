@@ -36,15 +36,21 @@ fn main_in_a_process_of_its_own() {
     fs::read_to_string("/proc/net/arp").expect("the file that netui checks a gateway with");
 }
 
+/// A new terminal: the side that shows it, and the side for netui.
+pub fn open_terminal() -> (File, File) {
+    // Not to become the terminal of the test itself, which netui must not touch.
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let screen = File::from(openpt(flags).expect("a terminal"));
+    unlockpt(&screen).expect("a terminal");
+    let terminal = File::from(ioctl_tiocgptpeer(&screen, flags).expect("a terminal"));
+    (screen, terminal)
+}
+
 #[tokio::test]
 async fn netui_cannot_leave_a_core_dump() {
     let private = PrivateBus::start();
     let (address, directory) = private.location();
-    // Not to become the terminal of the test itself, which netui must not touch.
-    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    let mut screen = File::from(openpt(flags).expect("a terminal"));
-    unlockpt(&screen).expect("a terminal");
-    let terminal = File::from(ioctl_tiocgptpeer(&screen, flags).expect("a terminal"));
+    let (mut screen, terminal) = open_terminal();
     let netui = Command::new(std::env::current_exe().expect("the test program"))
         .args(["behavior_tests::core_dumps::main_in_a_process_of_its_own"])
         .args(["--exact", "--ignored", "--nocapture"])

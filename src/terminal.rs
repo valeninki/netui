@@ -1,7 +1,9 @@
 //! Terminal setup, and putting the terminal back however netui ends.
 
 use std::{
-    io::{self, Write},
+    fs::File,
+    io::{self, IsTerminal, Write},
+    os::fd::{AsFd, OwnedFd},
     panic, process,
     sync::{
         Arc,
@@ -17,10 +19,11 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
-    low_level::emulate_default_handler,
+    low_level::{emulate_default_handler, raise},
 };
 
 use crate::text::sanitize;
@@ -142,6 +145,47 @@ pub fn enter() -> io::Result<(RestoreGuard, Tui)> {
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
 
     Ok((guard, terminal))
+}
+
+/// The terminal that crossterm reads keys from.
+pub struct Input(OwnedFd);
+
+impl Input {
+    /// Chooses it as crossterm does.
+    pub fn open() -> io::Result<Self> {
+        let stdin = io::stdin();
+        let file = if stdin.is_terminal() {
+            stdin.as_fd().try_clone_to_owned()?
+        } else {
+            File::options()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")?
+                .into()
+        };
+        Ok(Self(file))
+    }
+
+    /// Ends netui as SIGHUP does if the terminal is gone, and does not return then. crossterm would
+    /// read forever, and the kernel only sends SIGHUP if it was the controlling terminal. If it
+    /// does, there are two signals, and [`handle_panics_and_signals`] ignores the second.
+    pub fn end_if_gone(&self) -> io::Result<()> {
+        if self.is_gone() {
+            raise(SIGHUP)?;
+            loop {
+                thread::park();
+            }
+        }
+        Ok(())
+    }
+
+    fn is_gone(&self) -> bool {
+        // The kernel always reports a hangup, whatever is asked for.
+        let mut input = [PollFd::new(&self.0, PollFlags::empty())];
+        // An error says nothing about the terminal, so it must not end netui.
+        poll(&mut input, Some(&Timespec::default())).is_ok()
+            && input[0].revents().contains(PollFlags::HUP)
+    }
 }
 
 /// Undoes [`enter`]. Safe to call twice, or after only a part of it.
