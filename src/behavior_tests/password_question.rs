@@ -30,7 +30,7 @@ fn home() -> String {
 }
 
 fn prompt_is_open(app: &App) -> bool {
-    matches!(app.input_mode(), InputMode::Input { network } if network.ssid == "home")
+    matches!(app.input_mode(), InputMode::Input { network, .. } if network.ssid == "home")
 }
 
 fn assert_closed_and_wiped(app: &App) {

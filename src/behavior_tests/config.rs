@@ -217,6 +217,7 @@ fn an_ethernet_profile_is_applied_at_once_and_not_shown_before_it_is_kept() {
     harness.apply(BackendEvent::ActionCompleted(Err("not applied".into())));
     harness.press(KeyCode::Char('e'));
 
+    assert!(harness.app.is_editing_config());
     assert_eq!(harness.app.edit_config(), &WifiConfig::default());
 }
 

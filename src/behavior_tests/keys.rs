@@ -8,10 +8,16 @@ use crate::{
     backend::DnsOverTlsMode,
     event::BackendEvent,
     model::{ConfigTarget, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
+    secret::Secret,
 };
 
+/// Nothing typed yet, and not a question of the running action.
 fn prompt_for(network: WifiNetwork) -> InputMode {
-    InputMode::Input { network }
+    InputMode::Input {
+        network,
+        typed: Secret::default(),
+        answer: None,
+    }
 }
 
 fn editing(harness: &Harness) -> Option<(ConfigTarget, ConfigField)> {
@@ -185,6 +191,26 @@ fn enter_in_the_password_prompt_starts_one_connection() {
     assert_eq!(harness.app.status_message(), "Connecting to home...");
     assert!(harness.app.is_busy());
     assert_eq!(harness.spawned(), 1);
+}
+
+/// Only a question of the running action takes the passphrase while it runs.
+#[test]
+fn enter_in_the_password_prompt_waits_for_a_running_action() {
+    let mut harness = Harness::with_networks(vec![secured("home", 80)]);
+    harness.press(KeyCode::Enter);
+    harness.type_text("secret");
+    let _running = harness
+        .app
+        .begin_backend_action()
+        .expect("nothing runs yet");
+
+    harness.press(KeyCode::Enter);
+
+    assert!(matches!(harness.app.input_mode(), InputMode::Input { .. }));
+    assert_eq!(harness.app.input_buffer(), "secret");
+    assert_eq!(harness.app.status_message(), "Please wait...");
+    assert!(!harness.app.action_asks_for_password());
+    assert_eq!(harness.spawned(), 0);
 }
 
 #[test]

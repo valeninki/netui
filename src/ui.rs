@@ -206,7 +206,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         InputMode::Confirm { action, network } => {
             render_confirmation(frame, *action, network, content_area);
         }
-        InputMode::Keep { question } => {
+        InputMode::Keep { question, .. } => {
             render_keep_question(frame, question, Instant::now(), content_area);
         }
         InputMode::Edit { .. } => render_config_input(frame, app, content_area),
@@ -336,7 +336,7 @@ fn key_hint_width(bindings: &[KeyHint]) -> usize {
 }
 
 fn render_password_input(frame: &mut Frame, app: &App, content_area: Rect) {
-    let InputMode::Input { network } = app.input_mode() else {
+    let InputMode::Input { network, .. } = app.input_mode() else {
         return;
     };
 

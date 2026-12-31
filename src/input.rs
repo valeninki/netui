@@ -27,10 +27,7 @@ pub fn handle_terminal_event(app: &mut App, event: Event) {
         if matches!(app.input_mode(), InputMode::Input { .. }) {
             match key.code {
                 KeyCode::Esc => app.cancel_password_input(),
-                // Always possible, because the action that asks is what makes netui busy.
-                KeyCode::Enter if app.action_asks_for_password() => app.answer_password_question(),
-                KeyCode::Enter if app.is_busy() => app.show_wait_message(),
-                KeyCode::Enter => submit_connection(app),
+                KeyCode::Enter => submit_password(app),
                 KeyCode::Backspace => app.delete_input_character(),
                 KeyCode::Char(character) => app.push_input_character(character),
                 _ => {}
@@ -140,7 +137,8 @@ fn start_network_action(app: &mut App, action: Option<SelectedNetworkAction>) {
     }
 }
 
-fn submit_connection(app: &mut App) {
+/// Starts a connection, unless the passphrase was for the running action.
+fn submit_password(app: &mut App) {
     let Some((network, password)) = app.submit_password() else {
         return;
     };

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -78,7 +79,21 @@ fn is_forgotten(target: &ConfigTarget, ssid: &[u8], interface: &Option<String>) 
             .is_none_or(|only| target.interface() == only)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Takes the answer to a question of the running action. Dropping it refuses the question.
+#[derive(Debug)]
+pub struct Answer<T>(mpsc::Sender<T>);
+
+/// Two are the same if they answer the same question.
+impl<T> PartialEq for Answer<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl<T> Eq for Answer<T> {}
+
+/// A dialog holds what it needs, so that closing it wipes what was typed and refuses its question.
+#[derive(Debug, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
     /// Asking for the passphrase of the network that was selected, whatever the list shows
@@ -86,6 +101,9 @@ pub enum InputMode {
     /// connecting has asked, see [`BackendEvent::AskPassword`].
     Input {
         network: WifiNetwork,
+        typed: Secret,
+        /// Takes the passphrase if the running action has asked for it.
+        answer: Option<Answer<Secret>>,
     },
     /// Asking before `action` is done to `network`, as it was when the question was asked.
     /// Closes by itself if a refresh shows that this is no longer true.
@@ -96,11 +114,13 @@ pub enum InputMode {
     Edit {
         target: ConfigTarget,
         field: ConfigField,
+        config: WifiConfig,
     },
     /// Asking whether to keep a profile that is already in use. The action that asks closes
     /// this if nobody answers.
     Keep {
         question: KeepQuestion,
+        answer: Answer<bool>,
     },
     /// The log view. `scroll` counts the screen rows below the last one shown, so that 0
     /// follows the newest entry.
@@ -247,10 +267,6 @@ pub struct App {
     changed_adapters: ChangedAdapters,
     unkept_modes: UnkeptModes,
     input_mode: InputMode,
-    input_buffer: Secret,
-    /// Takes the passphrase if the running action has asked for it.
-    password_answer: Option<mpsc::Sender<Secret>>,
-    edit_config: WifiConfig,
     /// What the editor shows. For Ethernet and the network that is connected, only what was kept,
     /// or may have been, see [`BackendEvent::ProfileUnconfirmed`].
     session_profiles: HashMap<ConfigTarget, WifiConfig>,
@@ -265,8 +281,6 @@ pub struct App {
     /// The profiles were read while an action was running, so they are read again when it has
     /// ended. They show a change on trial then, and only the outcome of the action counts.
     must_read_again: bool,
-    /// Takes the answer to the question of [`InputMode::Keep`].
-    keep_answer: Option<mpsc::Sender<bool>>,
     /// Quit as soon as the running action has ended.
     is_quitting: bool,
     should_quit: bool,
@@ -307,15 +321,11 @@ impl App {
             changed_adapters: ChangedAdapters::default(),
             unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
-            input_buffer: Secret::default(),
-            password_answer: None,
-            edit_config: WifiConfig::default(),
             session_profiles: HashMap::new(),
             saved_profile: None,
             kept_profiles: HashMap::new(),
             touched: Some(Touched::default()),
             must_read_again: false,
-            keep_answer: None,
             is_quitting: false,
             should_quit: false,
             last_words: None,
@@ -416,9 +426,11 @@ impl App {
                 }
                 self.notify(format!("iwd asks for the password of {}", network.ssid));
                 // At most the log can be open, as for `KeepProfile`.
-                self.input_buffer = Secret::for_typing();
-                self.input_mode = InputMode::Input { network };
-                self.password_answer = Some(answer);
+                self.input_mode = InputMode::Input {
+                    network,
+                    typed: Secret::for_typing(),
+                    answer: Some(Answer(answer)),
+                };
             }
             BackendEvent::KeepProfile { question, answer } => {
                 self.notify(format!(
@@ -426,8 +438,10 @@ impl App {
                     question.settings, question.interface
                 ));
                 // At most the log can be open. Everything else waits for the action to end.
-                self.input_mode = InputMode::Keep { question };
-                self.keep_answer = Some(answer);
+                self.input_mode = InputMode::Keep {
+                    question,
+                    answer: Answer(answer),
+                };
             }
             BackendEvent::ProfileKept { target, profile } => {
                 self.touch(&target);
@@ -676,9 +690,12 @@ impl App {
             });
         }
 
-        self.input_buffer = Secret::for_typing();
         self.notify(format!("Enter password for {}", network.ssid));
-        self.input_mode = InputMode::Input { network };
+        self.input_mode = InputMode::Input {
+            network,
+            typed: Secret::for_typing(),
+            answer: None,
+        };
         None
     }
 
@@ -694,15 +711,19 @@ impl App {
         &self.input_mode
     }
 
+    /// What was typed into the prompt. Empty if none is open.
     pub fn input_buffer(&self) -> &str {
-        self.input_buffer.expose()
+        match &self.input_mode {
+            InputMode::Input { typed, .. } => typed.expose(),
+            _ => "",
+        }
     }
 
     pub fn push_input_character(&mut self, character: char) {
-        match &self.input_mode {
-            InputMode::Input { .. } => self.input_buffer.push(character),
-            InputMode::Edit { field, .. } => {
-                if let Some(value) = self.edit_value_mut(*field) {
+        match &mut self.input_mode {
+            InputMode::Input { typed, .. } => typed.push(character),
+            InputMode::Edit { field, config, .. } => {
+                if let Some(value) = edit_value_mut(config, *field) {
                     value.push(character);
                 }
             }
@@ -714,12 +735,12 @@ impl App {
     }
 
     pub fn delete_input_character(&mut self) {
-        match &self.input_mode {
-            InputMode::Input { .. } => {
-                self.input_buffer.pop();
+        match &mut self.input_mode {
+            InputMode::Input { typed, .. } => {
+                typed.pop();
             }
-            InputMode::Edit { field, .. } => {
-                if let Some(value) = self.edit_value_mut(*field) {
+            InputMode::Edit { field, config, .. } => {
+                if let Some(value) = edit_value_mut(config, *field) {
                     value.pop();
                 }
             }
@@ -730,43 +751,52 @@ impl App {
         }
     }
 
+    /// Enter in the prompt. If the running action has asked, this gives it the passphrase, and it
+    /// goes on connecting. Otherwise it returns the network to connect to, with the passphrase.
     pub fn submit_password(&mut self) -> Option<(WifiNetwork, Secret)> {
-        let InputMode::Input { network } = &self.input_mode else {
+        let InputMode::Input { typed, answer, .. } = &self.input_mode else {
             return None;
         };
-        let network = network.clone();
-        let password = std::mem::take(&mut self.input_buffer);
+        if answer.is_some() && typed.expose().is_empty() {
+            // The prompt opens by itself, so this can be an Enter from before. iwd would refuse
+            // an empty one, and then not ask again next time.
+            self.notify("The password is empty");
+            return None;
+        }
+        // Always possible if the action has asked, because that is what makes netui busy.
+        if answer.is_none() && self.is_busy() {
+            self.show_wait_message();
+            return None;
+        }
+        let InputMode::Input {
+            network,
+            typed,
+            answer,
+        } = std::mem::replace(&mut self.input_mode, InputMode::Normal)
+        else {
+            return None;
+        };
 
         self.notify(format!("Connecting to {}...", network.ssid));
-        self.input_mode = InputMode::Normal;
-
-        Some((network, password))
+        match answer {
+            Some(answer) => {
+                // Nobody takes it if the time is already over. It is wiped then as well.
+                let _ = answer.0.try_send(typed);
+                None
+            }
+            None => Some((network, typed)),
+        }
     }
 
     /// Whether the open prompt is a question of the running action.
     pub fn action_asks_for_password(&self) -> bool {
-        self.password_answer.is_some()
-    }
-
-    /// Gives the typed passphrase to the running action, which then goes on connecting.
-    pub fn answer_password_question(&mut self) {
-        let Some(answer) = &self.password_answer else {
-            return;
-        };
-        if self.input_buffer.expose().is_empty() {
-            // The prompt opens by itself, so this can be an Enter from before. iwd would refuse
-            // an empty one, and then not ask again next time.
-            self.notify("The password is empty");
-            return;
-        }
-        // Nobody takes it if the time is already over. It is wiped then as well.
-        let _ = answer.try_send(std::mem::take(&mut self.input_buffer));
-        self.password_answer = None;
-        if let InputMode::Input { network } =
-            std::mem::replace(&mut self.input_mode, InputMode::Normal)
-        {
-            self.notify(format!("Connecting to {}...", network.ssid));
-        }
+        matches!(
+            &self.input_mode,
+            InputMode::Input {
+                answer: Some(_),
+                ..
+            }
+        )
     }
 
     /// Closes the prompt and wipes what was typed. If the running action has asked, this cancels
@@ -779,7 +809,6 @@ impl App {
             self.cancel_action();
             self.close_password_question();
         } else {
-            self.input_buffer = Secret::default();
             self.input_mode = InputMode::Normal;
             self.notify("Connection canceled");
         }
@@ -787,8 +816,7 @@ impl App {
 
     /// Closes the prompt if the running action has asked, and wipes what was typed.
     fn close_password_question(&mut self) {
-        if self.password_answer.take().is_some() {
-            self.input_buffer = Secret::default();
+        if self.action_asks_for_password() {
             self.input_mode = InputMode::Normal;
         }
     }
@@ -856,11 +884,12 @@ impl App {
         if !matches!(self.input_mode, InputMode::Keep { .. }) {
             return;
         }
-        if let Some(answer) = self.keep_answer.take() {
+        if let InputMode::Keep { answer, .. } =
+            std::mem::replace(&mut self.input_mode, InputMode::Normal)
+        {
             // Nobody takes it if the time is already over.
-            let _ = answer.try_send(keep);
+            let _ = answer.0.try_send(keep);
         }
-        self.input_mode = InputMode::Normal;
         self.notify(if keep {
             "Keeping the profile..."
         } else {
@@ -869,7 +898,6 @@ impl App {
     }
 
     fn close_keep_question(&mut self) {
-        self.keep_answer = None;
         if matches!(self.input_mode, InputMode::Keep { .. }) {
             self.input_mode = InputMode::Normal;
         }
@@ -911,8 +939,8 @@ impl App {
             return None;
         }
 
-        self.edit_config = self.session_profile(&target);
         self.input_mode = InputMode::Edit {
+            config: self.session_profile(&target),
             target: target.clone(),
             field: ConfigField::Method,
         };
@@ -997,12 +1025,27 @@ impl App {
         }
     }
 
+    /// What the editor holds. The defaults if it is closed.
     pub fn edit_config(&self) -> &WifiConfig {
-        &self.edit_config
+        static CLOSED: LazyLock<WifiConfig> = LazyLock::new(WifiConfig::default);
+        match &self.input_mode {
+            InputMode::Edit { config, .. } => config,
+            _ => &CLOSED,
+        }
+    }
+
+    fn edit_config_mut(&mut self) -> Option<&mut WifiConfig> {
+        match &mut self.input_mode {
+            InputMode::Edit { config, .. } => Some(config),
+            _ => None,
+        }
     }
 
     pub fn toggle_edit_method(&mut self) {
-        self.edit_config.ipv4_method = match self.edit_config.ipv4_method {
+        let Some(config) = self.edit_config_mut() else {
+            return;
+        };
+        config.ipv4_method = match config.ipv4_method {
             Ipv4Method::Dhcp => Ipv4Method::Static,
             Ipv4Method::Static => Ipv4Method::Dhcp,
         };
@@ -1011,7 +1054,10 @@ impl App {
     pub fn cycle_edit_dot_mode(&mut self, backwards: bool) {
         use crate::backend::DnsOverTlsMode;
 
-        self.edit_config.dns_over_tls = match (self.edit_config.dns_over_tls, backwards) {
+        let Some(config) = self.edit_config_mut() else {
+            return;
+        };
+        config.dns_over_tls = match (config.dns_over_tls, backwards) {
             (DnsOverTlsMode::Default, false) | (DnsOverTlsMode::Strict, true) => {
                 DnsOverTlsMode::Off
             }
@@ -1025,14 +1071,14 @@ impl App {
     }
 
     pub fn next_config_field(&mut self) {
-        if let InputMode::Edit { field, .. } = &mut self.input_mode {
-            *field = next_config_field(*field, self.edit_config.ipv4_method);
+        if let InputMode::Edit { field, config, .. } = &mut self.input_mode {
+            *field = next_config_field(*field, config.ipv4_method);
         }
     }
 
     pub fn previous_config_field(&mut self) {
-        if let InputMode::Edit { field, .. } = &mut self.input_mode {
-            *field = previous_config_field(*field, self.edit_config.ipv4_method);
+        if let InputMode::Edit { field, config, .. } = &mut self.input_mode {
+            *field = previous_config_field(*field, config.ipv4_method);
         }
     }
 
@@ -1045,12 +1091,12 @@ impl App {
     /// Whether the profile was accepted. For Ethernet and the network that is connected, it still
     /// has to be applied, see [`Self::profile_to_apply`].
     pub fn submit_config(&mut self) -> bool {
-        let InputMode::Edit { target, .. } = &self.input_mode else {
+        let InputMode::Edit { target, config, .. } = &self.input_mode else {
             return false;
         };
 
         let target = target.clone();
-        let mut config = self.edit_config.clone();
+        let mut config = config.clone();
         config.ip_address = config.ip_address.trim().to_owned();
         config.gateway = config.gateway.trim().to_owned();
         config.dns_servers = config.dns_servers.trim().to_owned();
@@ -1086,7 +1132,6 @@ impl App {
     pub fn cancel_config_edit(&mut self) {
         if matches!(&self.input_mode, InputMode::Edit { .. }) {
             self.input_mode = InputMode::Normal;
-            self.edit_config = WifiConfig::default();
             self.notify("Profile editing canceled");
         }
     }
@@ -1168,7 +1213,7 @@ impl App {
     /// has to be in here too, or it would only change with the next event.
     pub fn shown_by_clock(&self, now: Instant) -> (bool, Option<u64>) {
         let countdown = match &self.input_mode {
-            InputMode::Keep { question } => Some(question.seconds_left(now)),
+            InputMode::Keep { question, .. } => Some(question.seconds_left(now)),
             _ => None,
         };
         (self.shows_scan(now), countdown)
@@ -1412,14 +1457,14 @@ impl App {
             WifiConfig::default()
         }
     }
+}
 
-    fn edit_value_mut(&mut self, field: ConfigField) -> Option<&mut String> {
-        match field {
-            ConfigField::IpAddress => Some(&mut self.edit_config.ip_address),
-            ConfigField::Gateway => Some(&mut self.edit_config.gateway),
-            ConfigField::Dns => Some(&mut self.edit_config.dns_servers),
-            ConfigField::Method | ConfigField::DnsOverTls => None,
-        }
+fn edit_value_mut(config: &mut WifiConfig, field: ConfigField) -> Option<&mut String> {
+    match field {
+        ConfigField::IpAddress => Some(&mut config.ip_address),
+        ConfigField::Gateway => Some(&mut config.gateway),
+        ConfigField::Dns => Some(&mut config.dns_servers),
+        ConfigField::Method | ConfigField::DnsOverTls => None,
     }
 }
 
@@ -1471,13 +1516,24 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ConfigField};
+    use tokio::sync::mpsc;
+
+    use super::{Answer, App, ConfigField};
     use crate::{
         backend::{DnsOverTlsMode, bus::Bus},
         behavior_tests::{known, list_networks, open},
         event::{BackendEvent, Source},
         model::{ConfigTarget, Ipv4Method, WifiConfig},
     };
+
+    #[test]
+    fn answers_are_the_same_only_for_one_question() {
+        let (sender, _answers) = mpsc::channel::<bool>(1);
+        let (other, _others) = mpsc::channel::<bool>(1);
+
+        assert_eq!(Answer(sender.clone()), Answer(sender.clone()));
+        assert_ne!(Answer(sender), Answer(other));
+    }
 
     #[test]
     fn accepts_dhcp_and_static_profile_configurations() {

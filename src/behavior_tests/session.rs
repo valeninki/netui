@@ -358,7 +358,7 @@ impl Session {
         })
         .await;
         match self.app.input_mode() {
-            InputMode::Keep { question } => question.clone(),
+            InputMode::Keep { question, .. } => question.clone(),
             mode => panic!("no question: {mode:?}"),
         }
     }
