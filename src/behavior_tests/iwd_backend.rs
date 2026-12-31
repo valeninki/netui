@@ -1,9 +1,16 @@
 //! `IwdBackend` against the mock iwd on a private bus: list, connect, disconnect, forget.
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use netui_helper::bus_error;
 use tokio::sync::{mpsc, watch};
+use zbus::{
+    OwnedObjectPath,
+    fdo::{IntrospectableProxy, ObjectManagerProxy, PropertiesProxy},
+};
 
 use super::list_networks;
 use super::mock_bus::{
@@ -740,4 +747,214 @@ async fn each_adapter_has_its_own_connection() {
         let connected = backend.connected_ssid(interface).await.unwrap();
         assert_eq!(connected, ssid.map(Into::into), "{interface}");
     }
+}
+
+/// What one round of the Wi-Fi listener asks of iwd when it starts a scan: the state, the scan
+/// and the list.
+async fn calls_of_one_refresh(
+    stations: Vec<Station>,
+    out_of_range: Vec<(&'static str, &'static str)>,
+) -> usize {
+    let (_bus, iwd, backend) = start(stations, out_of_range).await;
+    let before = iwd.call_count();
+    backend.state().await.unwrap();
+    backend.scan().await.unwrap();
+    backend.get_networks().await.unwrap();
+    iwd.call_count() - before
+}
+
+/// Names that live as long as the mock needs them.
+fn names(prefix: &str, count: usize) -> Vec<&'static str> {
+    let name = |index| &*String::leak(format!("{prefix}{index}"));
+    (0..count).map(name).collect()
+}
+
+#[tokio::test]
+async fn f4_one_refresh_reads_every_network_and_every_saved_one_on_its_own() {
+    let in_range = || {
+        let networks = names("net", 40).into_iter();
+        vec![station(
+            3,
+            networks.map(|ssid| network(ssid, "psk", -5000)).collect(),
+        )]
+    };
+    let away = names("away", 20).into_iter().map(|ssid| (ssid, "psk"));
+
+    // Today's numbers (F4 in DESIGN.md), which reading all objects at once is to bring down.
+    assert_eq!(calls_of_one_refresh(in_range(), Vec::new()).await, 176);
+    assert_eq!(calls_of_one_refresh(in_range(), away.collect()).await, 256);
+}
+
+/// Each object that introspection finds from `/`, with the interfaces it lists. A node without
+/// any is only on the way to others.
+async fn introspected(
+    connection: &zbus::Connection,
+    owner: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut objects = BTreeMap::new();
+    let mut paths = vec!["/".to_owned()];
+    while let Some(path) = paths.pop() {
+        let xml = IntrospectableProxy::builder(connection)
+            .destination(owner)
+            .path(path.as_str())
+            .build()
+            .await
+            .unwrap()
+            .introspect()
+            .await
+            .unwrap();
+        let named = |tag: &str| {
+            let tag = format!("<{tag} name=\"");
+            let names = xml.split(tag.as_str()).skip(1);
+            names
+                .map(|rest| rest.split('"').next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let parent = path.trim_end_matches('/');
+        paths.extend(
+            named("node")
+                .iter()
+                .map(|child| format!("{parent}/{child}")),
+        );
+        let mut interfaces: BTreeSet<String> = named("interface").into_iter().collect();
+        interfaces.remove("org.freedesktop.DBus.Introspectable");
+        if !interfaces.is_empty() {
+            objects.insert(path, interfaces);
+        }
+    }
+    objects
+}
+
+#[tokio::test]
+async fn f4_iwd_lists_all_its_objects_at_once_as_the_single_calls_report_them() {
+    let (bus, iwd, _) = start(
+        vec![
+            station(
+                3,
+                vec![
+                    network("home", "psk", -4000).connected(),
+                    network("cafe", "open", -6400),
+                ],
+            ),
+            station(
+                4,
+                vec![
+                    network("home", "psk", -5000),
+                    network("old", "wep", -7000).known(),
+                ],
+            ),
+        ],
+        vec![("away", "psk"), ("campus", "8021x")],
+    )
+    .await;
+    let connection = bus.connect().await;
+    let owner = iwd.owner().to_string();
+
+    let managed = ObjectManagerProxy::builder(&connection)
+        .destination(owner.as_str())
+        .path("/")
+        .build()
+        .await
+        .unwrap()
+        .get_managed_objects()
+        .await
+        .unwrap();
+
+    // The objects of ell's `collect_objects`: each one below `/` that has an interface, `/` too.
+    let listed: BTreeMap<String, BTreeSet<String>> = managed
+        .iter()
+        .map(|(path, interfaces)| {
+            let names = interfaces.keys().map(|name| name.to_string()).collect();
+            (path.to_string(), names)
+        })
+        .collect();
+    assert_eq!(listed, introspected(&connection, &owner).await);
+    let mut expected = vec![
+        "/".to_owned(),
+        "/net/connman/iwd".to_owned(),
+        "/net/connman/iwd/0".to_owned(),
+        station_path(3),
+        station_path(4),
+        network_path(3, "home", "psk"),
+        network_path(3, "cafe", "open"),
+        network_path(4, "home", "psk"),
+        network_path(4, "old", "wep"),
+    ];
+    for (ssid, kind) in [
+        ("home", "psk"),
+        ("old", "wep"),
+        ("away", "psk"),
+        ("campus", "8021x"),
+    ] {
+        expected.push(known_path(ssid, kind));
+    }
+    expected.sort();
+    assert_eq!(listed.keys().cloned().collect::<Vec<_>>(), expected);
+    // iwd adds `Properties` to each object itself, and ell `ObjectManager` to `/`.
+    let interfaces = |path: &str| {
+        let names = listed[path].iter().map(String::as_str);
+        names
+            .filter(|name| *name != "org.freedesktop.DBus.Properties")
+            .collect::<Vec<_>>()
+    };
+    for (path, names) in &listed {
+        let properties = names.contains("org.freedesktop.DBus.Properties");
+        assert_eq!(properties, path != "/", "{path}");
+    }
+    assert_eq!(interfaces("/"), ["org.freedesktop.DBus.ObjectManager"]);
+    assert_eq!(
+        interfaces("/net/connman/iwd"),
+        ["net.connman.iwd.AgentManager", "net.connman.iwd.Daemon"]
+    );
+    assert_eq!(
+        interfaces("/net/connman/iwd/0"),
+        ["net.connman.iwd.Adapter"]
+    );
+    assert_eq!(
+        interfaces(&station_path(4)),
+        ["net.connman.iwd.Device", "net.connman.iwd.Station"]
+    );
+    assert_eq!(
+        interfaces(&network_path(4, "old", "wep")),
+        ["net.connman.iwd.Network"]
+    );
+    assert_eq!(
+        interfaces(&known_path("away", "psk")),
+        ["net.connman.iwd.KnownNetwork"]
+    );
+
+    for (path, interfaces) in &managed {
+        let properties = PropertiesProxy::builder(&connection)
+            .destination(owner.as_str())
+            .path(path)
+            .build()
+            .await
+            .unwrap();
+        for (interface, values) in interfaces {
+            let all = properties.get_all(interface.as_ref()).await.unwrap();
+            assert_eq!(&all, values, "{path} {interface}");
+            for (name, value) in values {
+                let single = properties.get(interface.as_ref(), name).await.unwrap();
+                assert_eq!(&single, value, "{path} {interface} {name}");
+            }
+        }
+    }
+
+    // What a refresh reads, in one reply. A getter that declines leaves its property out.
+    let properties = |path: String, interface: &str| {
+        let (_, interfaces) = managed.iter().find(|(p, _)| p.as_str() == path).unwrap();
+        let (_, values) = interfaces
+            .iter()
+            .find(|(i, _)| i.as_str() == interface)
+            .unwrap();
+        values
+    };
+    let network = |path| properties(path, "net.connman.iwd.Network");
+    let profile = network(network_path(4, "old", "wep"))["KnownNetwork"].try_clone();
+    let profile = OwnedObjectPath::try_from(profile.unwrap()).unwrap();
+    assert_eq!(profile.as_str(), known_path("old", "wep"));
+    assert!(!network(network_path(3, "cafe", "open")).contains_key("KnownNetwork"));
+    let station = |index| properties(station_path(index), "net.connman.iwd.Station");
+    assert!(station(3).contains_key("ConnectedNetwork"));
+    assert!(!station(4).contains_key("ConnectedNetwork"));
 }

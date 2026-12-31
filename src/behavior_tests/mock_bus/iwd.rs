@@ -2,11 +2,11 @@
 //!
 //! Interfaces, signatures, object paths and error names follow iwd's `src/` (`station.c`,
 //! `network.c`, `knownnetworks.c`, `agent.c`, `dbus.c`). Replies that come from the D-Bus
-//! layer (introspection, properties, unknown methods) follow ell 0.83
+//! layer (introspection, properties, `GetManagedObjects`, unknown methods) follow ell 0.83
 //! `ell/dbus-service.c`, the library iwd is built on.
 //!
-//! Left out because netui never touches it: the methods of `ObjectManager`, BSS objects, the
-//! `Adapter` members, and those of `Device` except `Name`.
+//! Left out because netui never touches it: BSS objects, `StationDiagnostic`, the `Adapter`
+//! members, and those of `Device` except `Name`.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -161,6 +161,8 @@ struct State {
     ask_again: BTreeSet<String>,
     /// Every call that changes something, in order.
     calls: Vec<String>,
+    /// How many calls have arrived, of any kind, answered or not.
+    received: usize,
     /// Each passphrase an agent returned, with the network it was asked for.
     passphrases: Vec<(String, String)>,
     /// Calls that iwd never answers: a method name, or a property name for `Get`.
@@ -209,21 +211,25 @@ impl State {
         paths
     }
 
+    /// In the order iwd adds them. It adds `Properties` itself, to each object but `/`, where
+    /// `l_dbus_object_manager_enable` puts `ObjectManager`.
     fn interfaces(&self, path: &str) -> Vec<&'static str> {
-        if path == ROOT {
-            vec![DAEMON, AGENT_MANAGER]
+        if path == "/" {
+            vec![OBJECT_MANAGER]
+        } else if path == ROOT {
+            vec![DAEMON, PROPERTIES, AGENT_MANAGER]
         } else if path == format!("{ROOT}/0") {
-            vec!["net.connman.iwd.Adapter"]
+            vec!["net.connman.iwd.Adapter", PROPERTIES]
         } else if self.stations.iter().any(|station| station.path() == path) {
-            vec![DEVICE, STATION]
+            vec![DEVICE, PROPERTIES, STATION]
         } else if self.find_network(path).is_some() {
-            vec![NETWORK]
+            vec![NETWORK, PROPERTIES]
         } else if self
             .known
             .iter()
             .any(|k| known_path(k.ssid, k.kind) == path)
         {
-            vec![KNOWN_NETWORK]
+            vec![KNOWN_NETWORK, PROPERTIES]
         } else {
             Vec::new()
         }
@@ -315,6 +321,22 @@ impl State {
         properties
     }
 
+    /// The reply to `GetManagedObjects` on `/`: each object below it that has an interface, `/`
+    /// too, with the properties of each interface (`collect_objects` in ell). Nodes in between,
+    /// such as `/net`, have none and are left out.
+    fn managed_objects(&self) -> HashMap<OwnedObjectPath, Interfaces> {
+        let paths = ["/".to_owned()].into_iter().chain(self.object_paths());
+        paths
+            .map(|path| {
+                let interfaces = self.interfaces(&path).into_iter();
+                let interfaces = interfaces
+                    .map(|interface| (interface, self.properties(&path, interface)))
+                    .collect();
+                (owned(path), interfaces)
+            })
+            .collect()
+    }
+
     /// iwd's order: the connected network, then saved ones, then the rest, each group by
     /// signal (`network_rank_update` in `network.c`, simplified).
     fn ordered_networks(&self, station: &Station) -> Vec<(OwnedObjectPath, i16)> {
@@ -336,6 +358,9 @@ impl State {
             .collect()
     }
 }
+
+/// The interfaces of one object, each with its properties.
+type Interfaces = HashMap<&'static str, HashMap<String, Variant<'static>>>;
 
 fn owned(path: String) -> OwnedObjectPath {
     OwnedObjectPath::try_from(path).expect("valid object path")
@@ -444,6 +469,11 @@ impl RunningIwd {
 
     pub fn calls(&self) -> Vec<String> {
         self.mock.lock().calls.clone()
+    }
+
+    /// How many calls have arrived so far, of any kind.
+    pub fn call_count(&self) -> usize {
+        self.mock.lock().received
     }
 
     pub fn passphrases(&self) -> Vec<(String, String)> {
@@ -659,6 +689,7 @@ impl MockIwd {
 
     async fn dispatch(self, connection: Connection, call: Message) -> zbus::Result<()> {
         let header = call.header();
+        self.lock().received += 1;
         // `handle` replies itself unless it fails.
         match self.handle(&connection, &header, &call).await {
             Ok(()) => Ok(()),
@@ -736,6 +767,10 @@ impl MockIwd {
                 };
                 self.answer(&name, connection.reply(header, &(networks,)))
                     .await
+            }
+            (OBJECT_MANAGER, "GetManagedObjects") if no_arguments => {
+                let objects = self.lock().managed_objects();
+                self.answer(&name, connection.reply(header, &objects)).await
             }
             (DAEMON, "GetInfo") if no_arguments => {
                 // `daemon_get_info` in `main.c`.
