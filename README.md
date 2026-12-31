@@ -8,6 +8,9 @@ A lightweight, keyboard-driven Terminal User Interface (TUI) network manager bui
 
 ![netui screenshot](assets/netui.png)
 
+> **Note:** netui has not yet been tested on real Wi-Fi hardware, with `wpa_supplicant` on real
+> hardware, or with `dist/install.sh` on another distribution.
+
 ## Core Architecture
 
 `netui` keeps each responsibility small and explicit:
