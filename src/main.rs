@@ -289,7 +289,11 @@ async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     mut app: App,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
-) -> io::Result<Option<String>> {
+) -> Result<Option<String>, Box<dyn Error>>
+where
+    // Each backend has its own. That of the tests cannot fail, so it is no `io::Error`.
+    B::Error: 'static,
+{
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut is_outdated = true;

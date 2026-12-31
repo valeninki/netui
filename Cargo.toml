@@ -12,10 +12,11 @@ default-members = [".", "netui-helper"]
 
 [dependencies]
 async-trait = "0.1"
-crossterm = "0.28"
+crossterm = "0.29"
 futures-util = "0.3"
 netui-helper = { path = "netui-helper" }
-ratatui = "0.29"
+# The default features add macros that netui does not use, and many more crates to Cargo.lock.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rustix = { version = "1", features = ["event", "process"] }
 serde = "1"
 serde_json = "1"

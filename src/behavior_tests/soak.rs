@@ -25,7 +25,7 @@ use std::{
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
-    backend::{Backend, CrosstermBackend, WindowSize},
+    backend::{Backend, ClearType, CrosstermBackend, WindowSize},
     buffer::Cell,
     layout::{Position, Rect, Size},
 };
@@ -210,6 +210,8 @@ struct Screen {
 }
 
 impl Backend for Screen {
+    type Error = io::Error;
+
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
@@ -239,6 +241,10 @@ impl Backend for Screen {
 
     fn clear(&mut self) -> io::Result<()> {
         self.terminal.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.terminal.clear_region(clear_type)
     }
 
     fn size(&self) -> io::Result<Size> {
