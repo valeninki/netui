@@ -569,6 +569,20 @@ pkgs.testers.runNixOSTest {
             self.wait_screen(shows)
             self.pid = machine.succeed("pgrep -n -x netui").strip()
 
+        def connections(self, screen):
+            """The left pane. The right one has the links of networkd, and calls wlan0 [Wi-Fi] too."""
+            rows = [line.split("││")[0] for line in screen.splitlines() if "││" in line]
+            assert rows, f"no panes:\n{screen}"
+            return "\n".join(rows)
+
+        def wait_not_on_screen(self, text, timeout):
+            for _ in range(timeout):
+                screen = self.screen()
+                if text not in screen:
+                    return
+                machine.sleep(1)
+            raise Exception(f"still {text!r}:\n{screen}")
+
         def press_when_idle(self, key):
             """While netui scans, it only says that it is busy (B13)."""
             for _ in range(60):
@@ -1062,9 +1076,16 @@ pkgs.testers.runNixOSTest {
             wait_address("wlan0", r"192\.168\.1\.1[0-9][0-9]/24")
 
         join()
+        # Where networkd lists it.
+        netui.wait_screen("[Wi-Fi]  wlan0")
         machine.succeed("systemctl stop iwd")
         netui.wait_screen("Error: iwd is not running")
-        assert "[Wi-Fi]" not in netui.screen()
+        # The error and the empty list come together.
+        screen = netui.screen()
+        assert "[Wi-Fi]" not in netui.connections(screen), screen
+        # iwd removes wlan0 when it stops, but netui hears that from networkd, before or after the
+        # error. Without the signal, it would only notice after up to 30 seconds.
+        netui.wait_not_on_screen("[Wi-Fi]  wlan0", timeout=10)
         machine.succeed("systemctl start iwd")
         join()
         netui.quit()
