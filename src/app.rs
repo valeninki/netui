@@ -1,6 +1,3 @@
-//! UI renderers must use `Color::Reset` or named ANSI 16-color variants only.
-//! Do not use `Color::Rgb`, `Color::Indexed`, or hardcoded RGB/hex color values.
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},

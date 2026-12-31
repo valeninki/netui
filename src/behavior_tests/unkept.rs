@@ -33,9 +33,9 @@ use crate::{
         DnsOverTlsMode,
         bus::{Bus, Timeouts},
     },
-    connect::undo_leftovers,
+    connect::{start_connection, undo_leftovers},
     event::BackendEvent,
-    handle_terminal_event, run_app, start_connection, terminal,
+    handle_terminal_event, run_app, terminal,
 };
 
 pub const OFF: Settings = Settings {

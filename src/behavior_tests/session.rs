@@ -24,10 +24,11 @@ use crate::{
         bus::{Bus, Timeouts},
         detect_wifi_backend, stored,
     },
+    connect::{start_connection, start_disconnection, start_forgetting},
     event::{BackendEvent, KeepQuestion},
     handle_terminal_event,
     model::{Ipv4Method, NetworkInterface, WifiNetwork},
-    render, start_connection, start_disconnection, start_forgetting,
+    render,
 };
 
 pub const TIMEOUTS: Timeouts = Timeouts {
