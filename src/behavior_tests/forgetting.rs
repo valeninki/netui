@@ -264,7 +264,7 @@ async fn a_network_that_iwd_is_about_to_remove_is_not_another_one() {
 #[tokio::test]
 async fn the_profile_stays_if_netui_cannot_tell_whether_another_network_has_the_name() {
     let mut session = with_profile().await;
-    session.iwd.fail("Name", "Cannot read");
+    session.iwd.fail("GetManagedObjects", "Cannot read");
 
     session.forget("home").await;
 
@@ -276,11 +276,14 @@ async fn the_profile_stays_if_netui_cannot_tell_whether_another_network_has_the_
     assert_eq!(shown(&mut session), EVERYTHING.profile());
 
     let mut session = with_profile().await;
-    session.iwd.silence("Name");
+    session.iwd.silence("GetManagedObjects");
     session.start_forgetting("home");
     soon("netui reads the names", || {
         let calls = session.iwd.calls();
-        calls.iter().any(|call| call.starts_with("Name"))
+        let forgotten = calls.iter().skip_while(|call| !call.starts_with("Forget"));
+        forgotten
+            .skip(1)
+            .any(|call| call.starts_with("GetManagedObjects"))
     })
     .await;
     session.press(KeyCode::Esc);

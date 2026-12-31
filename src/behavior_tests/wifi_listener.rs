@@ -212,7 +212,7 @@ async fn without_an_adapter_iwd_is_off_and_wpa_supplicant_fails_to_scan() {
 async fn any_other_error_of_iwd_is_a_failure() {
     iwd_reports(
         "disconnected",
-        |iwd| iwd.fail("Introspect", "Permission denied"),
+        |iwd| iwd.fail("GetManagedObjects", "Permission denied"),
         &["Wifi: backend operation failed: net.connman.iwd.Failed: Permission denied"],
     )
     .await;
@@ -252,7 +252,12 @@ async fn a_service_that_does_not_answer_ends_the_round() {
 
     let failure = wifi("iwd");
     let round = [&*failure, "scanning: false"];
-    iwd_reports("disconnected", |iwd| iwd.silence("Introspect"), &round).await;
+    iwd_reports(
+        "disconnected",
+        |iwd| iwd.silence("GetManagedObjects"),
+        &round,
+    )
+    .await;
     let round = [
         "scanning: true",
         "WifiScan works",

@@ -170,6 +170,49 @@ async fn lists_the_networks_of_every_station() {
     );
 }
 
+/// Of two rows that are as good as each other, the adapter first by path stays, in every
+/// refresh.
+#[tokio::test]
+async fn of_two_equal_rows_the_same_adapter_wins_each_time() {
+    let home = || vec![network("home", "psk", -5000)];
+    let stations = vec![station(4, home()), station(3, home())];
+    let (_bus, _iwd, backend) = start(stations, Vec::new()).await;
+
+    for _ in 0..8 {
+        let rows = backend.get_networks().await.unwrap();
+        assert_eq!(rows, [row(3, "home", 83, WifiSecurity::WpaPersonal)]);
+    }
+}
+
+#[tokio::test]
+async fn an_adapter_that_refuses_its_list_is_an_error() {
+    let stations = vec![station(3, vec![network("home", "psk", -5000)])];
+    let (_bus, iwd, backend) = start(stations, Vec::new()).await;
+    iwd.fail("GetOrderedNetworks", "Permission denied");
+
+    let error = backend.get_networks().await.unwrap_err().to_string();
+    let refused = "backend operation failed: net.connman.iwd.Failed: Permission denied";
+    assert_eq!(error, refused);
+}
+
+#[tokio::test]
+async fn an_adapter_that_goes_while_the_list_is_read_is_left_out() {
+    let stations = vec![
+        station(3, vec![network("home", "psk", -5000)]),
+        station(4, vec![network("cafe", "open", -5000)]),
+    ];
+    let (_bus, iwd, backend) = start(stations, Vec::new()).await;
+    // iwd lists both adapters, and answers after one of them has gone.
+    iwd.delay("GetManagedObjects", Duration::from_millis(300));
+
+    let unplug = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        iwd.unplug(3).await;
+    };
+    let (rows, ()) = tokio::join!(backend.get_networks(), unplug);
+    assert_eq!(rows.unwrap(), [row(4, "cafe", 83, WifiSecurity::Open)]);
+}
+
 #[tokio::test]
 async fn connects_to_a_saved_network_without_asking_for_a_passphrase() {
     let (_bus, iwd, backend) = start(
@@ -770,7 +813,7 @@ fn names(prefix: &str, count: usize) -> Vec<&'static str> {
 }
 
 #[tokio::test]
-async fn f4_one_refresh_reads_every_network_and_every_saved_one_on_its_own() {
+async fn f4_one_refresh_needs_as_many_calls_whatever_iwd_lists() {
     let in_range = || {
         let networks = names("net", 40).into_iter();
         vec![station(
@@ -780,9 +823,10 @@ async fn f4_one_refresh_reads_every_network_and_every_saved_one_on_its_own() {
     };
     let away = names("away", 20).into_iter().map(|ssid| (ssid, "psk"));
 
-    // Today's numbers (F4 in DESIGN.md), which reading all objects at once is to bring down.
-    assert_eq!(calls_of_one_refresh(in_range(), Vec::new()).await, 176);
-    assert_eq!(calls_of_one_refresh(in_range(), away.collect()).await, 256);
+    // Each part reads all objects at once. Then scanning and listing need one call more each,
+    // where there were 176 and 256 before (F4 in DESIGN.md).
+    assert_eq!(calls_of_one_refresh(in_range(), Vec::new()).await, 5);
+    assert_eq!(calls_of_one_refresh(in_range(), away.collect()).await, 5);
 }
 
 /// Each object that introspection finds from `/`, with the interfaces it lists. A node without

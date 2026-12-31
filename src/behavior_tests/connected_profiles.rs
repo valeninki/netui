@@ -776,7 +776,7 @@ async fn undoing_does_not_set_the_mode_of_a_network_that_the_adapter_has_left() 
 #[tokio::test]
 async fn undoing_does_not_depend_on_an_answer_of_iwd() {
     let mut session = moved_away(false).await;
-    session.iwd.silence("Introspect");
+    session.iwd.silence("GetManagedObjects");
     answer(&mut session, KeyCode::Char('n')).await;
     assert_eq!(session.status().0, "Profile undone. Wi-Fi home");
     assert_eq!(session.dns.mode_in_use(), "no");
@@ -802,7 +802,7 @@ async fn a_netui_that_ends_does_not_set_that_mode_either() {
             iwd_joins(&session, "cafe").await;
         }
         if is_silent {
-            session.iwd.silence("Introspect");
+            session.iwd.silence("GetManagedObjects");
         }
         let marker = session.private.read(MARKER);
         let (unkept, bus) = (session.app.unkept_modes(), session.app.bus());
@@ -844,7 +844,7 @@ impl Unclear {
             Self::NotListed => session.iwd.unplug(3).await,
             Self::Refused => session.iwd.fail("ConnectedNetwork", "Operation failed"),
             Self::Silent => {
-                for name in ["Introspect", "Connected"] {
+                for name in ["GetManagedObjects", "Connected"] {
                     session.iwd.silence(name);
                 }
             }

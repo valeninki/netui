@@ -299,14 +299,7 @@ async fn networkd_that_does_not_answer_is_an_error() {
 /// show an empty list, or a saved network as an unsaved one.
 #[tokio::test]
 async fn a_list_that_could_not_be_read_in_full_is_an_error() {
-    for call in [
-        "Introspect",
-        "GetOrderedNetworks",
-        "Name",
-        "Type",
-        "Connected",
-        "KnownNetwork",
-    ] {
+    for call in ["GetManagedObjects", "GetOrderedNetworks"] {
         let (_private, iwd, bus) = start(vec![
             network("home", "psk", -4000).known(),
             network("work", "psk", -5000),
@@ -333,8 +326,8 @@ async fn a_slow_iwd_still_gets_its_networks_listed() {
     ])
     .await;
     let backend = backend(&bus).await;
-    for call in ["GetOrderedNetworks", "Name", "Type", "KnownNetwork"] {
-        iwd.delay(call, millis(150));
+    for call in ["GetManagedObjects", "GetOrderedNetworks"] {
+        iwd.delay(call, millis(300));
     }
 
     let started = Instant::now();
@@ -660,7 +653,7 @@ async fn a_slow_list_does_not_bring_back_what_an_action_has_changed() {
     let bus = private.bus(Timeouts::default());
     let mut session = Session::start(&bus).await;
     // Read last, after `Connected`.
-    iwd.delay("KnownNetwork", millis(500));
+    iwd.delay("GetOrderedNetworks", millis(500));
     let listener = spawn_wifi_listener(
         bus.clone(),
         session.app.backend_event_sender(),

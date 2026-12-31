@@ -6,7 +6,9 @@ use serde::{Serialize, Serializer};
 use tokio::sync::{mpsc, oneshot};
 use zbus::{
     Connection, DBusError, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Signature, Type,
-    Variant, interface,
+    Variant,
+    fdo::ManagedObjects,
+    interface,
     names::{BusName, OwnedUniqueName},
     proxy,
     proxy::CacheProperties,
@@ -29,8 +31,12 @@ use crate::{
 const IWD_ROOT_PATH: &str = "/net/connman/iwd";
 const PASSWORD_AGENT_PATH: &str = "/org/netui/IwdPasswordAgent";
 const IN_PROGRESS: &str = "net.connman.iwd.InProgress";
+/// ell's answer for an object it does not have (`process_message` in `dbus.c`), for example one
+/// that has gone since iwd listed it.
+const NOT_FOUND: &str = "org.freedesktop.DBus.Error.NotFound";
 const STATION_INTERFACE: &str = "net.connman.iwd.Station";
 const DEVICE_INTERFACE: &str = "net.connman.iwd.Device";
+const NETWORK_INTERFACE: &str = "net.connman.iwd.Network";
 const KNOWN_NETWORK_INTERFACE: &str = "net.connman.iwd.KnownNetwork";
 const INTERFACES_ADDED: &str = "InterfacesAdded";
 const INTERFACES_REMOVED: &str = "InterfacesRemoved";
@@ -73,15 +79,8 @@ trait IwdNetwork {
     #[zbus(property)]
     fn name(&self) -> zbus::Result<String>;
 
-    #[zbus(property, name = "Type")]
-    fn network_type(&self) -> zbus::Result<String>;
-
     #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
-
-    /// Reading this fails if the network is not saved.
-    #[zbus(property, name = "KnownNetwork")]
-    fn known_network(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[proxy(
@@ -90,9 +89,6 @@ trait IwdNetwork {
 )]
 trait IwdKnownNetwork {
     fn forget(&self) -> zbus::Result<()>;
-
-    #[zbus(property)]
-    fn name(&self) -> zbus::Result<String>;
 }
 
 #[proxy(
@@ -113,12 +109,88 @@ trait IwdAgentManager {
     fn unregister_agent(&self, path: OwnedObjectPath) -> zbus::Result<()>;
 }
 
+/// iwd enables it at `/` (`main.c`), and ell answers for it.
 #[proxy(
-    interface = "org.freedesktop.DBus.Introspectable",
-    default_service = "net.connman.iwd"
+    interface = "org.freedesktop.DBus.ObjectManager",
+    default_service = "net.connman.iwd",
+    default_path = "/"
 )]
-trait Introspectable {
-    fn introspect(&self) -> zbus::Result<String>;
+trait IwdObjectManager {
+    fn get_managed_objects(&self) -> zbus::Result<ManagedObjects>;
+}
+
+/// Every object of iwd, with the properties of each of its interfaces, as of one moment. It
+/// also lists objects and interfaces that netui does not use, such as access points.
+struct Objects(ManagedObjects);
+
+impl Objects {
+    /// The objects that have `interface`, by path.
+    fn with(&self, interface: &str) -> Vec<&OwnedObjectPath> {
+        let mut paths: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(_, interfaces)| interfaces.contains_key(interface))
+            .map(|(path, _)| path)
+            .collect();
+        paths.sort_by_key(|path| path.as_str());
+        paths
+    }
+
+    /// `None` if the object, its interface or the property is not listed. A value of another
+    /// type is an error.
+    fn property<T>(
+        &self,
+        path: &OwnedObjectPath,
+        interface: &str,
+        name: &str,
+    ) -> Result<Option<T>, BackendError>
+    where
+        T: TryFrom<OwnedVariant, Error = zbus::Error>,
+    {
+        let value = self
+            .0
+            .get(path)
+            .and_then(|interfaces| interfaces.get(interface))
+            .and_then(|properties| properties.get(name));
+        value
+            .map(|value| T::try_from(value.clone()))
+            .transpose()
+            .map_err(dbus_error)
+    }
+
+    /// Whether iwd has saved a network named `ssid`, other than `forgotten`.
+    fn has_saved(
+        &self,
+        ssid: &[u8],
+        forgotten: Option<&OwnedObjectPath>,
+    ) -> Result<bool, BackendError> {
+        for path in self.with(KNOWN_NETWORK_INTERFACE) {
+            if forgotten == Some(path) {
+                continue;
+            }
+            let name = self.property::<String>(path, KNOWN_NETWORK_INTERFACE, "Name")?;
+            let Some(name) = name else {
+                return Err(BackendError::Operation(format!(
+                    "iwd lists the saved network {} without a name",
+                    path.as_str()
+                )));
+            };
+            if name.as_bytes() == ssid {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether one of the stations scans.
+    fn scanning(&self) -> Result<bool, BackendError> {
+        for station in self.with(STATION_INTERFACE) {
+            if self.property(station, STATION_INTERFACE, "Scanning")? == Some(true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, DBusError)]
@@ -254,47 +326,17 @@ impl IwdBackend {
         }
     }
 
-    async fn station_paths(&self) -> Result<Vec<String>, BackendError> {
-        let root = self.introspect(IWD_ROOT_PATH).await?;
-        let mut stations = Vec::new();
-
-        // Walk root -> adapter -> device.
-        for adapter in child_nodes(&root) {
-            let adapter_path = format!("{IWD_ROOT_PATH}/{adapter}");
-            let Some(adapter_xml) = unless_gone(self.introspect(&adapter_path).await)? else {
-                continue;
-            };
-
-            if exposes_interface(&adapter_xml, STATION_INTERFACE) {
-                stations.push(adapter_path);
-                continue;
-            }
-
-            for device in child_nodes(&adapter_xml) {
-                let device_path = format!("{adapter_path}/{device}");
-                let Some(device_xml) = unless_gone(self.introspect(&device_path).await)? else {
-                    continue;
-                };
-
-                if exposes_interface(&device_xml, STATION_INTERFACE) {
-                    stations.push(device_path);
-                }
-            }
-        }
-
-        Ok(stations)
-    }
-
-    async fn introspect(&self, path: &str) -> Result<String, BackendError> {
-        IntrospectableProxy::builder(&self.connection)
+    /// Everything that iwd lists, with one call.
+    async fn objects(&self) -> Result<Objects, BackendError> {
+        let objects = IwdObjectManagerProxy::builder(&self.connection)
             .destination(&self.service)
-            .path(path)
             .build()
             .await
             .map_err(dbus_error)?
-            .introspect()
+            .get_managed_objects()
             .await
-            .map_err(dbus_error)
+            .map_err(dbus_error)?;
+        Ok(Objects(objects))
     }
 
     async fn station_proxy<'a>(
@@ -613,13 +655,14 @@ impl IwdBackend {
 #[async_trait]
 impl WifiBackend for IwdBackend {
     async fn scan(&self) -> Result<(), BackendError> {
-        let station_paths = self.station_paths().await?;
+        let objects = self.objects().await?;
+        let station_paths = objects.with(STATION_INTERFACE);
         if station_paths.is_empty() {
             return Err(BackendError::NoStation);
         }
 
         for path in station_paths {
-            let station = self.station_proxy(&path).await?;
+            let station = self.station_proxy(path).await?;
             match station.scan().await.map_err(dbus_error) {
                 // It scans already, or is connecting. The other adapters are not asked.
                 Err(BackendError::Reply { name, .. }) if name == IN_PROGRESS => return Ok(()),
@@ -632,29 +675,29 @@ impl WifiBackend for IwdBackend {
 
     async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError> {
         let mut rows = NetworkRows::new();
+        let objects = self.objects().await?;
 
-        for station_path in self.station_paths().await? {
-            let adapter = OwnedObjectPath::try_from(station_path).map_err(dbus_error)?;
-            let Some(interface) = unless_gone(self.device_name(&adapter).await)? else {
+        for adapter in objects.with(STATION_INTERFACE) {
+            let Some(interface) = objects.property::<String>(adapter, DEVICE_INTERFACE, "Name")?
+            else {
                 continue;
             };
-            let station = self.station_proxy(&adapter).await?;
+            let station = self.station_proxy(adapter).await?;
             let ordered_networks = station.get_ordered_networks().await.map_err(dbus_error);
-            let Some(ordered_networks) = unless_gone(ordered_networks)? else {
-                continue;
+            let ordered_networks = match ordered_networks {
+                Err(BackendError::Reply { name, .. }) if name == NOT_FOUND => continue,
+                result => result?,
             };
             for (path, signal) in ordered_networks {
-                let network = self.network_proxy(path.clone()).await?;
-                let read = async {
-                    let ssid = network.name().await?;
-                    let network_type = network.network_type().await?;
-                    Ok((ssid, network_type, network.connected().await?))
-                };
-                let read = read.await.map_err(|error: zbus::Error| dbus_error(error));
-                let Some((ssid, network_type, connected)) = unless_gone(read)? else {
+                // A network that iwd has found since it listed its objects comes next time.
+                let (Some(ssid), Some(network_type), Some(connected)) = (
+                    objects.property::<String>(&path, NETWORK_INTERFACE, "Name")?,
+                    objects.property::<String>(&path, NETWORK_INTERFACE, "Type")?,
+                    objects.property(&path, NETWORK_INTERFACE, "Connected")?,
+                ) else {
                     continue;
                 };
-                let profile = unless_gone(network.known_network().await.map_err(dbus_error))?;
+                let profile = objects.property(&path, NETWORK_INTERFACE, "KnownNetwork")?;
                 let security = iwd_security(&network_type);
 
                 add_network(
@@ -724,37 +767,21 @@ impl WifiBackend for IwdBackend {
     }
 
     /// Whether iwd has saved another network with the name of `network`, in range or not. Fails if
-    /// one of them cannot be read. `network` itself does not count: iwd still lists it for a
-    /// moment after forgetting it.
+    /// iwd cannot list them, or lists one without its name. `network` itself does not count: iwd
+    /// still lists it for a moment after forgetting it.
     async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
-        let root = self.introspect(IWD_ROOT_PATH).await?;
-        for child in child_nodes(&root) {
-            let path = format!("{IWD_ROOT_PATH}/{child}");
-            let forgotten = network.objects.profile.as_ref();
-            if forgotten.is_some_and(|forgotten| forgotten.as_str() == path) {
-                continue;
-            }
-            let xml = self.introspect(&path).await?;
-            if !exposes_interface(&xml, KNOWN_NETWORK_INTERFACE) {
-                continue;
-            }
-            let path = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
-            let known = self.known_network_proxy(path).await?;
-            if known.name().await.map_err(dbus_error)?.as_bytes() == network.ssid_bytes {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let objects = self.objects().await?;
+        objects.has_saved(&network.ssid_bytes, network.objects.profile.as_ref())
     }
 
     /// The adapter that has the name `interface`. `None` if iwd does not list it, for example
     /// because it is switched off.
     async fn adapter(&self, interface: &str) -> Result<Option<OwnedObjectPath>, BackendError> {
-        for path in self.station_paths().await? {
-            let adapter = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
-            let name = unless_gone(self.device_name(&adapter).await)?;
+        let objects = self.objects().await?;
+        for adapter in objects.with(STATION_INTERFACE) {
+            let name = objects.property::<String>(adapter, DEVICE_INTERFACE, "Name")?;
             if name.as_deref() == Some(interface) {
-                return Ok(Some(adapter));
+                return Ok(Some(adapter.clone()));
             }
         }
         Ok(None)
@@ -793,19 +820,20 @@ impl WifiBackend for IwdBackend {
     }
 
     async fn state(&self) -> Result<WifiState, BackendError> {
-        if self.station_paths().await?.is_empty() {
+        let objects = self.objects().await?;
+        if objects.with(STATION_INTERFACE).is_empty() {
             return Ok(WifiState::Off);
         }
         Ok(WifiState::On {
             // iwd has just answered, so not knowing this is no reason to stop.
-            scanning: self.is_scan_running().await.unwrap_or(false),
+            scanning: objects.scanning().unwrap_or(false),
         })
     }
 
     async fn is_scan_running(&self) -> Result<bool, BackendError> {
-        for station_path in self.station_paths().await? {
+        for station_path in self.objects().await?.with(STATION_INTERFACE) {
             if self
-                .station_proxy(&station_path)
+                .station_proxy(station_path)
                 .await?
                 .scanning()
                 .await
@@ -850,21 +878,6 @@ fn agent_path() -> Result<OwnedObjectPath, BackendError> {
     OwnedObjectPath::try_from(PASSWORD_AGENT_PATH).map_err(dbus_error)
 }
 
-fn child_nodes(xml: &str) -> Vec<&str> {
-    const PREFIX: &str = "<node name=\"";
-
-    xml.match_indices(PREFIX)
-        .filter_map(|(offset, _)| {
-            let remainder = &xml[offset + PREFIX.len()..];
-            remainder.find('"').map(|end| &remainder[..end])
-        })
-        .collect()
-}
-
-fn exposes_interface(xml: &str, interface: &str) -> bool {
-    xml.contains(&format!("<interface name=\"{interface}\""))
-}
-
 fn iwd_signal_to_percentage(signal: i16) -> u8 {
     let percentage = (i32::from(signal) + 10_000) * 100 / 6_000;
     percentage.clamp(0, 100) as u8
@@ -901,35 +914,135 @@ fn may_change_the_list(signal: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use std::collections::HashMap;
 
-    use super::child_nodes;
-    use crate::strategies::{config, edited, text};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant, names::OwnedInterfaceName};
 
-    proptest! {
-        #![proptest_config(config())]
+    use super::{
+        BackendError, DEVICE_INTERFACE, KNOWN_NETWORK_INTERFACE, NETWORK_INTERFACE, Objects,
+        STATION_INTERFACE,
+    };
 
-        #[test]
-        fn every_child_is_found(names in prop::collection::vec("[A-Za-z0-9_]{0,8}", 0..=6)) {
-            let children: String =
-                names.iter().map(|name| format!("  <node name=\"{name}\"/>\n")).collect();
-            let xml = format!(
-                "<node>\n<interface name=\"net.connman.iwd.Station\">\n\
-                 <property name=\"State\" type=\"s\"/>\n</interface>\n{children}</node>\n"
-            );
-            prop_assert_eq!(child_nodes(&xml), names);
-        }
+    fn path(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path).unwrap()
+    }
 
-        #[test]
-        fn any_xml_can_be_read(
-            xml in prop_oneof![
-                text(40),
-                edited("<node><node name=\"a\"/><node name=\"\u{e9}\"/></node>".into()),
+    fn value(value: impl Into<Variant<'static>>) -> OwnedVariant {
+        value.into().try_into().unwrap()
+    }
+
+    /// Objects as iwd lists them, with some that netui does not use: an access point, and a
+    /// station with diagnostics.
+    fn objects() -> Objects {
+        let interface = |name: &str, properties: Vec<(&str, OwnedVariant)>| {
+            let properties = properties.into_iter();
+            let properties = properties
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect();
+            (OwnedInterfaceName::try_from(name).unwrap(), properties)
+        };
+        let station = |name: &'static str, scanning: bool| {
+            HashMap::from([
+                interface(DEVICE_INTERFACE, vec![("Name", value(name))]),
+                interface(STATION_INTERFACE, vec![("Scanning", value(scanning))]),
+                interface("net.connman.iwd.StationDiagnostic", Vec::new()),
+                interface("org.freedesktop.DBus.Properties", Vec::new()),
+            ])
+        };
+        let network = HashMap::from([interface(
+            NETWORK_INTERFACE,
+            vec![
+                ("Name", value("home")),
+                ("Connected", value("yes")),
+                (
+                    "ExtendedServiceSet",
+                    value(vec![path("/net/connman/iwd/0/4/686f6d65_psk/1")]),
+                ),
             ],
-        ) {
-            for child in child_nodes(&xml) {
-                prop_assert!(xml.contains(child) && !child.contains('"'));
-            }
-        }
+        )]);
+        let access_point = HashMap::from([interface(
+            "net.connman.iwd.BasicServiceSet",
+            vec![("Address", value("02:00:00:00:00:01"))],
+        )]);
+
+        Objects(HashMap::from([
+            (path("/net/connman/iwd/0/4"), station("wlan4", false)),
+            (path("/net/connman/iwd/0/3"), station("wlan3", true)),
+            (path("/net/connman/iwd/0/4/686f6d65_psk"), network),
+            (path("/net/connman/iwd/0/4/686f6d65_psk/1"), access_point),
+        ]))
+    }
+
+    #[test]
+    fn only_the_objects_with_an_interface_are_found_by_it_in_order() {
+        let objects = objects();
+        let stations = objects.with(STATION_INTERFACE);
+        assert_eq!(
+            stations,
+            [&path("/net/connman/iwd/0/3"), &path("/net/connman/iwd/0/4")]
+        );
+        assert_eq!(
+            objects.with("net.connman.iwd.Adapter"),
+            Vec::<&OwnedObjectPath>::new()
+        );
+        assert!(objects.scanning().unwrap());
+    }
+
+    #[test]
+    fn what_is_not_listed_is_not_there_and_a_wrong_type_is_an_error() {
+        let objects = objects();
+        let network = path("/net/connman/iwd/0/4/686f6d65_psk");
+        let read = |path: &OwnedObjectPath, interface, name| {
+            objects.property::<String>(path, interface, name).unwrap()
+        };
+
+        assert_eq!(
+            read(&network, NETWORK_INTERFACE, "Name").as_deref(),
+            Some("home")
+        );
+        assert_eq!(read(&network, NETWORK_INTERFACE, "KnownNetwork"), None);
+        assert_eq!(read(&network, DEVICE_INTERFACE, "Name"), None);
+        assert_eq!(
+            read(&path("/net/connman/iwd/0/5"), DEVICE_INTERFACE, "Name"),
+            None
+        );
+        let connected = objects.property::<bool>(&network, NETWORK_INTERFACE, "Connected");
+        assert!(
+            matches!(connected, Err(BackendError::Operation(_))),
+            "{connected:?}"
+        );
+    }
+
+    fn known(
+        name: Option<&'static str>,
+    ) -> HashMap<OwnedInterfaceName, HashMap<String, OwnedVariant>> {
+        let properties = name.map(|name| ("Name".to_owned(), value(name)));
+        let interface = OwnedInterfaceName::try_from(KNOWN_NETWORK_INTERFACE).unwrap();
+        HashMap::from([(interface, properties.into_iter().collect())])
+    }
+
+    #[test]
+    fn a_saved_network_counts_by_its_name_and_one_without_a_name_is_an_error() {
+        let mut objects = objects();
+        let home = path("/net/connman/iwd/686f6d65_psk");
+        objects.0.insert(home.clone(), known(Some("home")));
+        assert!(objects.has_saved(b"home", None).unwrap());
+        assert!(!objects.has_saved(b"home", Some(&home)).unwrap());
+        assert!(!objects.has_saved(b"cafe", None).unwrap());
+
+        objects
+            .0
+            .insert(path("/net/connman/iwd/00_psk"), known(None));
+        let error = objects.has_saved(b"cafe", None).unwrap_err().to_string();
+        let unnamed = "backend operation failed: iwd lists the saved network \
+                       /net/connman/iwd/00_psk without a name";
+        assert_eq!(error, unnamed);
+    }
+
+    #[test]
+    fn no_station_that_scans_is_no_scan() {
+        let mut objects = objects();
+        objects.0.remove(&path("/net/connman/iwd/0/3"));
+        assert!(!objects.scanning().unwrap());
     }
 }
