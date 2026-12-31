@@ -3,7 +3,8 @@
 Terminal network manager in Rust, for systemd-networkd, systemd-resolved and iwd.
 
 ## Layout
-- `src/main.rs`: start and event loop. `src/app.rs`: state and rules.
+- `src/main.rs`: start and event loop. `src/app/`: state and rules. `profiles.rs` holds what was saved
+  and kept, `status.rs` the footer and the log.
 - `src/input.rs`: keys. `src/ui.rs`: drawing. `src/terminal.rs`: the terminal.
 - `src/model.rs`: networks, links, editor settings, targets. `src/event.rs`: what is sent to the app.
 - `src/connect.rs`: joining a network. `src/apply.rs`: trying, checking and keeping a profile.

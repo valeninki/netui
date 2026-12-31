@@ -1,10 +1,13 @@
+mod profiles;
+mod status;
+
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
-use netui_helper::{InterfaceName, Profile};
+use netui_helper::InterfaceName;
 use ratatui::widgets::ListState;
 use tokio::{
     sync::{mpsc, watch},
@@ -19,65 +22,24 @@ use crate::{
         stored,
         unkept::UnkeptModes,
     },
-    event::{BackendEvent, KeepQuestion, Source, StoredProfile},
+    event::{BackendEvent, KeepQuestion, Source},
     model::{
         ConfigError, ConfigTarget, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
     },
     secret::Secret,
-    text::sanitize,
 };
+
+use self::{
+    profiles::{Profiles, SavedProfile},
+    status::StatusLine,
+};
+
+pub use self::profiles::WantedProfile;
 
 pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
-/// The oldest entries are dropped beyond this.
-const LOG_CAPACITY: usize = 200;
-
 /// How long a message keeps the footer from showing a scan. Long enough to read it.
 pub const NEWS_DURATION: Duration = Duration::from_secs(5);
-
-impl Source {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Wifi => "Wi-Fi",
-            Self::WifiScan => "Wi-Fi scan",
-            Self::Networkd => "networkd",
-        }
-    }
-}
-
-/// Something the footer can say.
-#[derive(Debug)]
-struct Status {
-    text: String,
-    is_error: bool,
-    /// Higher for what appeared later.
-    order: u64,
-    since: Instant,
-}
-
-/// What the user has done before the profiles on disk were read.
-#[derive(Debug, Default)]
-struct Touched {
-    targets: HashSet<ConfigTarget>,
-    /// Networks that were forgotten, on one adapter or on all.
-    forgotten: Vec<(Vec<u8>, Option<String>)>,
-}
-
-impl Touched {
-    fn has(&self, target: &ConfigTarget) -> bool {
-        self.targets.contains(target)
-            || (self.forgotten.iter())
-                .any(|(ssid, interface)| is_forgotten(target, ssid, interface))
-    }
-}
-
-/// Whether `target` is for a network that was forgotten on `interface`, or on every adapter.
-fn is_forgotten(target: &ConfigTarget, ssid: &[u8], interface: &Option<String>) -> bool {
-    matches!(target, ConfigTarget::Wifi { ssid: name, .. } if name == ssid)
-        && interface
-            .as_ref()
-            .is_none_or(|only| target.interface() == only)
-}
 
 /// Takes the answer to a question of the running action. Dropping it refuses the question.
 #[derive(Debug)]
@@ -129,31 +91,6 @@ pub enum InputMode {
     },
 }
 
-/// What a link has to use, on Wi-Fi while it is connected to one network.
-#[derive(Debug, Clone)]
-pub struct WantedProfile {
-    pub target: ConfigTarget,
-    pub profile: Profile,
-    /// The network that stays connected while its profile is applied at once. `None` on Ethernet,
-    /// and for a network that netui joins.
-    pub connected: Option<WifiNetwork>,
-    /// The one that was kept before, if netui knows it.
-    pub kept: Option<Profile>,
-    /// Whether it has to be applied and kept first.
-    pub is_changed: bool,
-    /// Nobody has saved anything for the network, and an undo has failed or may have. So it is not
-    /// known what the link uses, and netui leaves it alone.
-    pub is_uncertain: bool,
-    /// The user has saved the default settings, but netui does not know what was kept before it
-    /// was started, if that was a mode or a profile that it could not read. So it has to look
-    /// whether `is_changed` is true.
-    pub may_replace: bool,
-    /// Whether the user has saved it. Otherwise it is netui's own choice for the network.
-    pub is_chosen: bool,
-    /// If nothing was saved for this adapter: another one with settings for this network.
-    pub elsewhere: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
     Disconnect,
@@ -198,14 +135,6 @@ impl ConfigField {
             Self::DnsOverTls => "DoT mode",
         }
     }
-}
-
-/// What the user has saved for a link that uses it at once.
-struct SavedProfile {
-    target: ConfigTarget,
-    config: WifiConfig,
-    /// See [`WantedProfile::connected`].
-    connected: Option<WifiNetwork>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -267,17 +196,8 @@ pub struct App {
     changed_adapters: ChangedAdapters,
     unkept_modes: UnkeptModes,
     input_mode: InputMode,
-    /// What the editor shows. For Ethernet and the network that is connected, only what was kept,
-    /// or may have been, see [`BackendEvent::ProfileUnconfirmed`].
-    session_profiles: HashMap<ConfigTarget, WifiConfig>,
-    /// It becomes a session profile if it is kept, and is dropped when the action ends, so that the
-    /// editor never shows a profile that was refused or undone.
-    saved_profile: Option<SavedProfile>,
-    /// See [`BackendEvent::ProfileKept`]. Without an entry, none was kept in this session, or it is
-    /// removed again.
-    kept_profiles: HashMap<ConfigTarget, Option<Profile>>,
-    /// Until the profiles on disk are read.
-    touched: Option<Touched>,
+    /// What was saved and kept.
+    profiles: Profiles,
     /// The profiles were read while an action was running, so they are read again when it has
     /// ended. They show a change on trial then, and only the outcome of the action counts.
     must_read_again: bool,
@@ -286,16 +206,10 @@ pub struct App {
     should_quit: bool,
     /// What the user has to know after netui has ended.
     last_words: Option<String>,
-    /// The result of the last action or key press.
-    notice: Option<Status>,
-    /// The error of each source that is failing.
-    failures: HashMap<Source, Status>,
-    /// Puts `notice` and `failures` in the order they appeared.
-    statuses: u64,
+    status: StatusLine,
     /// Whether a backend has told anything yet.
     reported: bool,
     wifi_off: bool,
-    logs: VecDeque<String>,
 }
 
 impl App {
@@ -321,20 +235,14 @@ impl App {
             changed_adapters: ChangedAdapters::default(),
             unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
-            session_profiles: HashMap::new(),
-            saved_profile: None,
-            kept_profiles: HashMap::new(),
-            touched: Some(Touched::default()),
+            profiles: Profiles::default(),
             must_read_again: false,
             is_quitting: false,
             should_quit: false,
             last_words: None,
-            notice: None,
-            failures: HashMap::new(),
-            statuses: 0,
+            status: StatusLine::default(),
             reported: false,
             wifi_off: false,
-            logs: VecDeque::new(),
         }
     }
 
@@ -374,7 +282,7 @@ impl App {
                 // not hide why something failed.
                 if !self.wifi_off {
                     self.wifi_off = true;
-                    self.notice.take_if(|notice| !notice.is_error);
+                    self.status.drop_notice_unless_error();
                     self.add_log("[Wi-Fi] turned off".into());
                 }
             }
@@ -382,9 +290,9 @@ impl App {
                 self.clear_wifi_networks();
                 self.wifi_off = false;
                 // It does not work again. It only no longer matters.
-                self.failures.remove(&Source::WifiScan);
+                self.status.drop_failure(Source::WifiScan);
                 if let Some(service) = stopped {
-                    self.notice.take_if(|notice| !notice.is_error);
+                    self.status.drop_notice_unless_error();
                     self.fail(Source::Wifi, format!("{service} is not running"));
                 }
             }
@@ -443,57 +351,29 @@ impl App {
                     answer: Answer(answer),
                 };
             }
-            BackendEvent::ProfileKept { target, profile } => {
-                self.touch(&target);
-                if profile.is_some()
-                    && let Some(saved) = self.saved_profile.take_if(|saved| saved.target == target)
-                {
-                    self.session_profiles.insert(target.clone(), saved.config);
-                }
-                self.kept_profiles.insert(target, profile);
-            }
-            BackendEvent::ProfileRemoved { target } => {
-                self.touch(&target);
-                self.kept_profiles.remove(&target);
-            }
+            BackendEvent::ProfileKept { target, profile } => self.profiles.keep(target, profile),
+            BackendEvent::ProfileRemoved { target } => self.profiles.remove(&target),
             BackendEvent::ProfilesRead { .. } if self.running_action.is_some() => {
-                self.must_read_again = self.touched.is_some();
+                self.must_read_again = self.profiles.is_unread();
             }
-            BackendEvent::ProfilesRead { found, notes } => self.read_profiles(found, notes),
+            BackendEvent::ProfilesRead { found, notes } => {
+                for note in self.profiles.read(found, notes) {
+                    self.add_log(note);
+                }
+            }
             BackendEvent::NetworkForgotten {
                 ssid,
                 interface,
                 uncertain,
-            } => {
-                if let Some(touched) = &mut self.touched {
-                    touched.forgotten.push((ssid.clone(), interface.clone()));
-                }
-                let is_gone = |target: &ConfigTarget| is_forgotten(target, &ssid, &interface);
-                self.session_profiles.retain(|target, _| !is_gone(target));
-                self.kept_profiles.retain(|target, _| !is_gone(target));
-                for interface in uncertain {
-                    let ssid = ssid.clone();
-                    self.kept_profiles
-                        .insert(ConfigTarget::Wifi { interface, ssid }, None);
-                }
-            }
-            BackendEvent::ProfileUnconfirmed { target } => {
-                self.touch(&target);
-                if let Some(saved) = self
-                    .saved_profile
-                    .take_if(|saved| saved.target == target && saved.connected.is_some())
-                {
-                    self.session_profiles.insert(target.clone(), saved.config);
-                }
-                self.kept_profiles.insert(target, None);
-            }
+            } => self.profiles.forget(ssid, interface, uncertain),
+            BackendEvent::ProfileUnconfirmed { target } => self.profiles.unconfirm(target),
             BackendEvent::ActionCompleted(result) => {
                 self.close_questions();
                 self.running_action = None;
                 if std::mem::take(&mut self.must_read_again) {
                     stored::spawn(self.bus.clone(), self.backend_event_tx.clone());
                 }
-                self.saved_profile = None;
+                self.profiles.drop_unkept();
                 self.actions_ended.send_modify(|ended| *ended += 1);
 
                 match result {
@@ -515,11 +395,7 @@ impl App {
             BackendEvent::DnsOverTlsSet { pending, result } => match result {
                 Ok(status) => {
                     self.add_log(format!("[DNS] {status}"));
-                    if self
-                        .notice
-                        .as_ref()
-                        .is_some_and(|notice| notice.text == pending)
-                    {
+                    if self.status.is_notice(&pending) {
                         self.notify(status);
                     }
                 }
@@ -534,46 +410,21 @@ impl App {
         }
     }
 
-    fn status(&mut self, text: String, is_error: bool) -> Status {
-        self.statuses += 1;
-        Status {
-            text,
-            is_error,
-            order: self.statuses,
-            since: Instant::now(),
-        }
-    }
-
     fn notify(&mut self, message: impl Into<String>) {
-        self.notice = Some(self.status(message.into(), false));
+        self.status.notify(message);
     }
 
     fn notify_error(&mut self, message: String) {
-        self.notice = Some(self.status(message, true));
+        self.status.notify_error(message);
     }
 
-    /// An error that only repeats is neither logged nor shown again, so that it does not
-    /// keep replacing what has happened since.
     fn fail(&mut self, source: Source, error: String) {
         self.reported = true;
-        let message = format!("Error: {error}");
-        if self
-            .failures
-            .get(&source)
-            .is_some_and(|failure| failure.text == message)
-        {
-            return;
-        }
-
-        self.add_log(format!("[{}] {message}", source.label()));
-        let failure = self.status(message, true);
-        self.failures.insert(source, failure);
+        self.status.fail(source, error);
     }
 
     fn recover(&mut self, source: Source) {
-        if self.failures.remove(&source).is_some() {
-            self.add_log(format!("[{}] working again", source.label()));
-        }
+        self.status.recover(source);
     }
 
     pub fn wifi_networks(&self) -> &[WifiNetwork] {
@@ -940,7 +791,7 @@ impl App {
         }
 
         self.input_mode = InputMode::Edit {
-            config: self.session_profile(&target),
+            config: self.profiles.config(&target),
             target: target.clone(),
             field: ConfigField::Method,
         };
@@ -948,63 +799,18 @@ impl App {
         Some(target)
     }
 
+    #[cfg(test)]
     pub fn wifi_config(&self, network: &WifiNetwork) -> WifiConfig {
-        self.session_profile(&ConfigTarget::wifi(network))
+        self.profiles.config(&ConfigTarget::wifi(network))
     }
 
     pub fn wanted_profile(&self, network: &WifiNetwork) -> Result<WantedProfile, ConfigError> {
-        let target = ConfigTarget::wifi(network);
-        let profile = self.wifi_config(network).profile()?;
-        let is_chosen = self.session_profiles.contains_key(&target);
-        Ok(WantedProfile {
-            elsewhere: (!is_chosen)
-                .then(|| self.adapter_with_settings(network))
-                .flatten(),
-            ..self.wanted(target, profile, is_chosen)
-        })
+        self.profiles.wanted_for(network)
     }
 
     /// What [`Self::submit_config`] has left to be applied at once, if anything.
     pub fn profile_to_apply(&self) -> Option<WantedProfile> {
-        let saved = self.saved_profile.as_ref()?;
-        let profile = saved.config.profile().ok()?;
-        Some(WantedProfile {
-            connected: saved.connected.clone(),
-            ..self.wanted(saved.target.clone(), profile, true)
-        })
-    }
-
-    fn wanted(&self, target: ConfigTarget, profile: Profile, is_chosen: bool) -> WantedProfile {
-        let kept = self.kept_profiles.get(&target);
-        let is_uncertain =
-            !is_chosen && matches!(kept, Some(None)) && profile == Profile::default();
-        WantedProfile {
-            is_uncertain,
-            may_replace: is_chosen && kept.is_none() && profile == Profile::default(),
-            is_changed: match kept {
-                Some(kept) => !is_uncertain && kept.as_ref() != Some(&profile),
-                None => profile != Profile::default(),
-            },
-            kept: kept.cloned().flatten(),
-            connected: None,
-            elsewhere: None,
-            is_chosen,
-            profile,
-            target,
-        }
-    }
-
-    /// An adapter other than that of `network` with settings for a network of that name.
-    fn adapter_with_settings(&self, network: &WifiNetwork) -> Option<String> {
-        self.session_profiles.iter().find_map(|(target, config)| {
-            let ConfigTarget::Wifi { interface, ssid } = target else {
-                return None;
-            };
-            let is_other = *ssid == network.ssid_bytes
-                && *interface != network.objects.interface
-                && config.profile().ok()? != Profile::default();
-            is_other.then(|| interface.clone())
-        })
+        self.profiles.to_apply()
     }
 
     pub fn is_editing_config(&self) -> bool {
@@ -1111,8 +917,7 @@ impl App {
         if connected.is_none() && matches!(target, ConfigTarget::Wifi { .. }) {
             // Begins with what a narrow footer must not cut off.
             let message = "Profile saved, not in use until you connect again";
-            self.touch(&target);
-            self.session_profiles.insert(target, config);
+            self.profiles.save(target, config);
             self.notify(message);
             self.add_log(message.into());
         } else {
@@ -1120,7 +925,7 @@ impl App {
                 "Applying the profile of {}...",
                 target.display_name()
             ));
-            self.saved_profile = Some(SavedProfile {
+            self.profiles.save_once_kept(SavedProfile {
                 target,
                 config,
                 connected,
@@ -1136,17 +941,9 @@ impl App {
         }
     }
 
-    /// The newest of the last notice and the errors that still hold.
-    fn shown_status(&self) -> Option<&Status> {
-        self.notice
-            .iter()
-            .chain(self.failures.values())
-            .max_by_key(|status| status.order)
-    }
-
     /// May hold raw SSIDs and D-Bus errors. Sanitize it before drawing it.
     pub fn status_message(&self) -> &str {
-        match self.shown_status() {
+        match self.status.shown() {
             Some(status) => &status.text,
             None if self.wifi_off => "Wi-Fi turned off",
             None if self.reported => "Ready",
@@ -1155,20 +952,16 @@ impl App {
     }
 
     pub fn status_is_error(&self) -> bool {
-        self.shown_status().is_some_and(|status| status.is_error)
+        self.status.shown().is_some_and(|status| status.is_error)
     }
 
-    /// Logs exist only to be read, so they are stored sanitized.
     pub fn add_log(&mut self, message: String) {
-        self.logs.push_back(sanitize(&message));
-        if self.logs.len() > LOG_CAPACITY {
-            self.logs.pop_front();
-        }
+        self.status.add_log(message);
     }
 
     /// Oldest first.
     pub fn logs(&self) -> impl Iterator<Item = &str> {
-        self.logs.iter().map(String::as_str)
+        self.status.logs()
     }
 
     pub fn open_log(&mut self) {
@@ -1203,7 +996,7 @@ impl App {
     /// long as it runs.
     pub fn shows_scan(&self, now: Instant) -> bool {
         self.wifi_scanning
-            && self.shown_status().is_none_or(|status| {
+            && self.status.shown().is_none_or(|status| {
                 !self.is_busy() && now.saturating_duration_since(status.since) >= NEWS_DURATION
             })
     }
@@ -1405,58 +1198,6 @@ impl App {
                 interface: interface.name.clone(),
             })
     }
-
-    /// Remembers that the user has done something for `target`, which the profiles on disk must
-    /// not overwrite. Only until they are read.
-    fn touch(&mut self, target: &ConfigTarget) {
-        if let Some(touched) = &mut self.touched {
-            touched.targets.insert(target.clone());
-        }
-    }
-
-    /// Takes the profiles that were kept before netui was started, unless the user has done
-    /// something for the same target since. Only the first time.
-    fn read_profiles(&mut self, found: Vec<StoredProfile>, notes: Vec<String>) {
-        let Some(touched) = self.touched.take() else {
-            return;
-        };
-        for note in notes {
-            self.add_log(note);
-        }
-        for StoredProfile {
-            target,
-            profile,
-            config,
-        } in found
-        {
-            if touched.has(&target) {
-                continue;
-            }
-            self.session_profiles.insert(target.clone(), config);
-            self.kept_profiles.insert(target, Some(profile));
-        }
-    }
-
-    fn session_profile(&self, target: &ConfigTarget) -> WifiConfig {
-        self.session_profiles
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| match target {
-                ConfigTarget::Wifi { .. } => self.default_wifi_config(&target.display_name()),
-                ConfigTarget::Ethernet { .. } => WifiConfig::default(),
-            })
-    }
-
-    fn default_wifi_config(&self, ssid: &str) -> WifiConfig {
-        if ssid.eq_ignore_ascii_case("eduroam") {
-            WifiConfig {
-                dns_over_tls: crate::backend::DnsOverTlsMode::Off,
-                ..WifiConfig::default()
-            }
-        } else {
-            WifiConfig::default()
-        }
-    }
 }
 
 fn edit_value_mut(config: &mut WifiConfig, field: ConfigField) -> Option<&mut String> {
@@ -1653,7 +1394,10 @@ mod tests {
 
         let error = format!("Error: {SHOWN}");
         let failure = format!("[networkd] {error}");
-        assert_eq!(app.logs, [SHOWN, &error, &failure, SHOWN]);
+        assert_eq!(
+            app.logs().collect::<Vec<_>>(),
+            [SHOWN, &error, &failure, SHOWN]
+        );
     }
 
     #[test]
