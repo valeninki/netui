@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "netui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "crossterm",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "netui-helper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "libc",
