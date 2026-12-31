@@ -20,7 +20,7 @@ use super::{
 use crate::{
     app::{App, ConfigField, InputMode},
     backend::{
-        DnsOverTlsMode, WifiBackend,
+        DnsOverTlsMode,
         bus::{Bus, Timeouts},
         detect_wifi_backend, stored,
     },

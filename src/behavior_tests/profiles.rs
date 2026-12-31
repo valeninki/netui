@@ -12,6 +12,7 @@ use super::{
         dns::{OTHER_SERVER, OWN_FILE, PROFILE_SERVER, Polkit, Setup},
         helper::{Reply, Script},
         iwd::{Radio, network, network_path},
+        wpa_supplicant::{Bss, MockWpaSupplicant},
     },
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, TIMEOUTS, soon},
 };
@@ -22,6 +23,7 @@ use crate::{
         bus::Cancel,
         helper::{Client, Trial},
     },
+    connect::start_connection,
     event::BackendEvent,
     handle_terminal_event,
 };
@@ -630,6 +632,41 @@ async fn netui_does_not_connect_without_the_profile_of_the_user() {
         let footer = session.footer(80);
         assert!(footer.contains("Profile not applied"), "{footer}");
     }
+}
+
+/// Also with a profile, which is looked at before the network is joined.
+#[tokio::test]
+async fn a_profile_is_not_tried_for_a_row_of_iwd_once_only_wpa_supplicant_runs() {
+    let session = with_everything(Script::default()).await;
+    let home = session.network("home");
+    let Session {
+        mut app,
+        iwd,
+        private,
+        ..
+    } = session;
+    iwd.stop().await;
+    let bss = Bss {
+        ssid: b"home",
+        signal: -40,
+        key_mgmt: &["wpa-psk"],
+    };
+    let _wpa_supplicant = MockWpaSupplicant::start(&private, vec![(vec![bss], vec![])]).await;
+
+    start_connection(&mut app, home, None);
+    loop {
+        let event = tokio::time::timeout(TIMEOUTS.join, app.recv_backend_event());
+        let event = event.await.expect("the action ends").expect("event");
+        let is_done = matches!(event, BackendEvent::ActionCompleted(_));
+        app.apply_backend_event(event);
+        if is_done {
+            break;
+        }
+    }
+
+    let shown = "Error: Not connected: backend operation is not available: this network was \
+                 listed by iwd, but netui uses wpa_supplicant now";
+    assert_eq!(app.status_message(), shown);
 }
 
 /// The next helper undoes it, but netui cannot see that.

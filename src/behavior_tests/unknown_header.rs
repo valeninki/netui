@@ -14,7 +14,6 @@ use super::mock_bus::{
 use crate::{
     app::App,
     backend::{
-        WifiBackend,
         bus::{Cancel, Timeouts},
         detect_wifi_backend, initiate_connection,
     },

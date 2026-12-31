@@ -18,7 +18,7 @@ use super::{
     call_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
     unless_gone,
-    wifi_listener::{WatchedWifi, WifiState},
+    wifi_listener::WifiState,
 };
 use crate::{
     event::BackendEvent,
@@ -587,58 +587,6 @@ impl IwdBackend {
         Ok(unless_gone(connected)?.unwrap_or(false))
     }
 
-    /// The name of the network that the adapter `interface` is connected to. `None` if there is
-    /// none, but also if iwd does not list the adapter or refuses to say.
-    pub async fn connected_ssid(&self, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        let Some(adapter) = self.adapter(interface).await? else {
-            return Ok(None);
-        };
-        let station = self.station_proxy(&adapter).await?;
-        let network = station.connected_network().await.map_err(dbus_error);
-        let Some(network) = unless_gone(network)? else {
-            return Ok(None);
-        };
-        let ssid = self.network_proxy(network).await?.name().await;
-        Ok(unless_gone(ssid.map_err(dbus_error))?.map(String::into_bytes))
-    }
-
-    /// The adapter that has the name `interface`. `None` if iwd does not list it, for example
-    /// because it is switched off.
-    pub async fn adapter(&self, interface: &str) -> Result<Option<OwnedObjectPath>, BackendError> {
-        for path in self.station_paths().await? {
-            let adapter = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
-            let name = unless_gone(self.device_name(&adapter).await)?;
-            if name.as_deref() == Some(interface) {
-                return Ok(Some(adapter));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Whether iwd has saved another network with the name of `network`, in range or not. Fails if
-    /// one of them cannot be read. `network` itself does not count: iwd still lists it for a
-    /// moment after forgetting it.
-    pub async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
-        let root = self.introspect(IWD_ROOT_PATH).await?;
-        for child in child_nodes(&root) {
-            let path = format!("{IWD_ROOT_PATH}/{child}");
-            let forgotten = network.objects.profile.as_ref();
-            if forgotten.is_some_and(|forgotten| forgotten.as_str() == path) {
-                continue;
-            }
-            let xml = self.introspect(&path).await?;
-            if !exposes_interface(&xml, KNOWN_NETWORK_INTERFACE) {
-                continue;
-            }
-            let path = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
-            let known = self.known_network_proxy(path).await?;
-            if known.name().await.map_err(dbus_error)?.as_bytes() == network.ssid_bytes {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Fails if iwd sets addresses, routes and DNS servers itself, or does not say whether it
     /// does. Together with a profile, the link would have both. netui never changes that setting.
     pub async fn require_no_own_addresses(&self) -> Result<(), BackendError> {
@@ -659,62 +607,6 @@ impl IwdBackend {
                 "iwd does not say whether it sets addresses itself".into(),
             )),
         }
-    }
-}
-
-#[async_trait]
-impl WatchedWifi for IwdBackend {
-    async fn state(&self) -> Result<WifiState, BackendError> {
-        if self.station_paths().await?.is_empty() {
-            return Ok(WifiState::Off);
-        }
-        Ok(WifiState::On {
-            // iwd has just answered, so not knowing this is no reason to stop.
-            scanning: self.is_scan_running().await.unwrap_or(false),
-        })
-    }
-
-    async fn is_scan_running(&self) -> Result<bool, BackendError> {
-        for station_path in self.station_paths().await? {
-            if self
-                .station_proxy(&station_path)
-                .await?
-                .scanning()
-                .await
-                .map_err(dbus_error)?
-            {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
-    async fn changes(&self) -> Result<Changes, BackendError> {
-        let mut rules = Vec::new();
-        // Of every adapter, also one that comes later.
-        for interface in [STATION_INTERFACE, DEVICE_INTERFACE] {
-            rules.push(
-                signals_from(&self.service)
-                    .path_namespace(IWD_ROOT_PATH)
-                    .interface("org.freedesktop.DBus.Properties")
-                    .member("PropertiesChanged")
-                    .add_arg(interface)
-                    .build(),
-            );
-        }
-        for member in [INTERFACES_ADDED, INTERFACES_REMOVED] {
-            rules.push(
-                signals_from(&self.service)
-                    .path("/")
-                    .interface("org.freedesktop.DBus.ObjectManager")
-                    .member(member)
-                    .build(),
-            );
-        }
-        subscribe(&self.connection, rules, may_change_the_list)
-            .await
-            .map_err(dbus_error)
     }
 }
 
@@ -827,6 +719,128 @@ impl WifiBackend for IwdBackend {
         self.known_network_proxy(profile.clone())
             .await?
             .forget()
+            .await
+            .map_err(dbus_error)
+    }
+
+    /// Whether iwd has saved another network with the name of `network`, in range or not. Fails if
+    /// one of them cannot be read. `network` itself does not count: iwd still lists it for a
+    /// moment after forgetting it.
+    async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
+        let root = self.introspect(IWD_ROOT_PATH).await?;
+        for child in child_nodes(&root) {
+            let path = format!("{IWD_ROOT_PATH}/{child}");
+            let forgotten = network.objects.profile.as_ref();
+            if forgotten.is_some_and(|forgotten| forgotten.as_str() == path) {
+                continue;
+            }
+            let xml = self.introspect(&path).await?;
+            if !exposes_interface(&xml, KNOWN_NETWORK_INTERFACE) {
+                continue;
+            }
+            let path = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
+            let known = self.known_network_proxy(path).await?;
+            if known.name().await.map_err(dbus_error)?.as_bytes() == network.ssid_bytes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The adapter that has the name `interface`. `None` if iwd does not list it, for example
+    /// because it is switched off.
+    async fn adapter(&self, interface: &str) -> Result<Option<OwnedObjectPath>, BackendError> {
+        for path in self.station_paths().await? {
+            let adapter = OwnedObjectPath::try_from(path).map_err(dbus_error)?;
+            let name = unless_gone(self.device_name(&adapter).await)?;
+            if name.as_deref() == Some(interface) {
+                return Ok(Some(adapter));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn require_profile_support(&self, sets_ip: bool) -> Result<(), BackendError> {
+        if sets_ip {
+            return self.require_no_own_addresses().await;
+        }
+        Ok(())
+    }
+
+    async fn require_connection(&self, network: &WifiNetwork) -> Result<(), BackendError> {
+        if self.is_connected(network).await? {
+            return Ok(());
+        }
+        Err(BackendError::ConnectionLost {
+            interface: network.objects.interface.clone(),
+            ssid: network.ssid.clone(),
+        })
+    }
+
+    /// The name of the network that the adapter `interface` is connected to. `None` if there is
+    /// none, but also if iwd does not list the adapter or refuses to say.
+    async fn connected_ssid(&self, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        let Some(adapter) = self.adapter(interface).await? else {
+            return Ok(None);
+        };
+        let station = self.station_proxy(&adapter).await?;
+        let network = station.connected_network().await.map_err(dbus_error);
+        let Some(network) = unless_gone(network)? else {
+            return Ok(None);
+        };
+        let ssid = self.network_proxy(network).await?.name().await;
+        Ok(unless_gone(ssid.map_err(dbus_error))?.map(String::into_bytes))
+    }
+
+    async fn state(&self) -> Result<WifiState, BackendError> {
+        if self.station_paths().await?.is_empty() {
+            return Ok(WifiState::Off);
+        }
+        Ok(WifiState::On {
+            // iwd has just answered, so not knowing this is no reason to stop.
+            scanning: self.is_scan_running().await.unwrap_or(false),
+        })
+    }
+
+    async fn is_scan_running(&self) -> Result<bool, BackendError> {
+        for station_path in self.station_paths().await? {
+            if self
+                .station_proxy(&station_path)
+                .await?
+                .scanning()
+                .await
+                .map_err(dbus_error)?
+            {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    async fn changes(&self) -> Result<Changes, BackendError> {
+        let mut rules = Vec::new();
+        // Of every adapter, also one that comes later.
+        for interface in [STATION_INTERFACE, DEVICE_INTERFACE] {
+            rules.push(
+                signals_from(&self.service)
+                    .path_namespace(IWD_ROOT_PATH)
+                    .interface("org.freedesktop.DBus.Properties")
+                    .member("PropertiesChanged")
+                    .add_arg(interface)
+                    .build(),
+            );
+        }
+        for member in [INTERFACES_ADDED, INTERFACES_REMOVED] {
+            rules.push(
+                signals_from(&self.service)
+                    .path("/")
+                    .interface("org.freedesktop.DBus.ObjectManager")
+                    .member(member)
+                    .build(),
+            );
+        }
+        subscribe(&self.connection, rules, may_change_the_list)
             .await
             .map_err(dbus_error)
     }

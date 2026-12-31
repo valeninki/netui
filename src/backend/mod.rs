@@ -24,7 +24,7 @@ use zbus::{
 
 use crate::{
     event::{BackendEvent, Source},
-    model::{NetworkId, NetworkInterface, WifiNetwork, WifiService},
+    model::{NetworkId, WifiNetwork, WifiService},
     secret::Secret,
 };
 
@@ -32,7 +32,8 @@ pub use netui_helper::DnsOverTlsMode;
 pub use wifi_listener::spawn as spawn_wifi_listener;
 
 use bus::{BUS, Bus, Cancel, Timeouts};
-use signals::name_owner;
+use signals::{Changes, name_owner};
+use wifi_listener::WifiState;
 
 const AUTHORIZATION_REQUIRED: &str = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired";
 const ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
@@ -176,6 +177,7 @@ impl From<&str> for Passphrase {
     }
 }
 
+/// What netui needs from a Wi-Fi service. Everything in which the two differ is behind it.
 #[async_trait]
 pub trait WifiBackend: Send + Sync {
     /// Asks for a scan. It is no error if the service scans already.
@@ -191,11 +193,22 @@ pub trait WifiBackend: Send + Sync {
     ) -> Result<(), BackendError>;
     async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
     async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError>;
-}
-
-#[async_trait]
-pub trait NetworkdManager: Send + Sync {
-    async fn get_interfaces(&self) -> Result<Vec<NetworkInterface>, BackendError>;
+    /// Whether another network with the name of `network` is still saved.
+    async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError>;
+    /// The adapter of iwd that has the name `interface`, if there is one.
+    async fn adapter(&self, interface: &str) -> Result<Option<OwnedObjectPath>, BackendError>;
+    /// See [`require_profile_support`].
+    async fn require_profile_support(&self, sets_ip: bool) -> Result<(), BackendError>;
+    /// See [`require_connection`].
+    async fn require_connection(&self, network: &WifiNetwork) -> Result<(), BackendError>;
+    /// The name of the network that `interface` is connected to, as it was broadcast. `None`
+    /// does not mean that it has left one.
+    async fn connected_ssid(&self, interface: &str) -> Result<Option<Vec<u8>>, BackendError>;
+    /// An error ends the listener's round, and the user is told.
+    async fn state(&self) -> Result<WifiState, BackendError>;
+    async fn is_scan_running(&self) -> Result<bool, BackendError>;
+    /// Covers everything from the moment that this returns, also adapters that come later.
+    async fn changes(&self) -> Result<Changes, BackendError>;
 }
 
 impl WifiService {
@@ -214,24 +227,18 @@ impl WifiService {
             Self::WpaSupplicant => "fi.w1.wpa_supplicant1",
         })
     }
-}
 
-pub enum ActiveWifiBackend {
-    Iwd(iwd::IwdBackend),
-    WpaSupplicant(wpa_supplicant::WpaSupplicantBackend),
-}
-
-impl ActiveWifiBackend {
-    fn new(
-        service: WifiService,
+    /// The backend for the service that has the connection `owner`.
+    fn backend(
+        self,
         owner: OwnedUniqueName,
         connection: Connection,
         timeouts: Timeouts,
-    ) -> Self {
-        match service {
-            WifiService::Iwd => Self::Iwd(iwd::IwdBackend::new(connection, owner, timeouts)),
-            WifiService::WpaSupplicant => {
-                Self::WpaSupplicant(wpa_supplicant::WpaSupplicantBackend::new(connection, owner))
+    ) -> Box<dyn WifiBackend> {
+        match self {
+            Self::Iwd => Box::new(iwd::IwdBackend::new(connection, owner, timeouts)),
+            Self::WpaSupplicant => {
+                Box::new(wpa_supplicant::WpaSupplicantBackend::new(connection, owner))
             }
         }
     }
@@ -252,7 +259,7 @@ pub async fn initiate_connection(
         ..
     } = bus.timeouts;
     let backend = cancel
-        .before(running_wifi_backend(bus, join + stop + call))
+        .before(wifi_backend_for(bus, network, join + stop + call))
         .await?;
 
     backend
@@ -268,7 +275,7 @@ pub async fn disconnect_network(
     cancel: &mut Cancel,
 ) -> Result<(), BackendError> {
     let disconnect = async {
-        running_wifi_backend(bus, bus.timeouts.call)
+        wifi_backend_for(bus, network, bus.timeouts.call)
             .await?
             .disconnect_network(network)
             .await
@@ -282,7 +289,7 @@ pub async fn forget_network(
     cancel: &mut Cancel,
 ) -> Result<(), BackendError> {
     let forget = async {
-        running_wifi_backend(bus, bus.timeouts.call)
+        wifi_backend_for(bus, network, bus.timeouts.call)
             .await?
             .forget_network(network)
             .await
@@ -293,53 +300,40 @@ pub async fn forget_network(
 /// Whether another network with the name of `network` is still saved, for example one with another
 /// security type. The two would share their profile, see [`crate::model::ConfigTarget`].
 pub async fn has_saved_namesake(bus: &Bus, network: &WifiNetwork) -> Result<bool, BackendError> {
-    match running_wifi_backend(bus, bus.timeouts.call).await? {
-        ActiveWifiBackend::Iwd(backend) => backend.has_saved_namesake(network).await,
-        ActiveWifiBackend::WpaSupplicant(backend) => backend.has_saved_namesake(network).await,
-    }
+    wifi_backend_for(bus, network, bus.timeouts.call)
+        .await?
+        .has_saved_namesake(network)
+        .await
 }
 
 /// The adapter of iwd that has the name `interface`.
 pub async fn iwd_adapter(bus: &Bus, interface: &str) -> Result<OwnedObjectPath, BackendError> {
-    let adapter = match running_wifi_backend(bus, bus.timeouts.call).await? {
-        ActiveWifiBackend::Iwd(backend) => backend.adapter(interface).await?,
-        ActiveWifiBackend::WpaSupplicant(_) => None,
-    };
-    adapter.ok_or_else(|| {
+    let backend = running_wifi_backend(bus, bus.timeouts.call).await?;
+    backend.adapter(interface).await?.ok_or_else(|| {
         BackendError::Unavailable(format!("iwd does not list the adapter {interface}"))
     })
 }
 
 /// Fails if the running Wi-Fi service cannot be used with a profile, so that nobody has to type
 /// a password for nothing. `sets_ip` is whether the profile has an address or DNS servers.
-pub async fn require_profile_support(bus: &Bus, sets_ip: bool) -> Result<(), BackendError> {
-    match running_wifi_backend(bus, bus.timeouts.call).await? {
-        ActiveWifiBackend::Iwd(backend) if sets_ip => backend.require_no_own_addresses().await,
-        ActiveWifiBackend::Iwd(_) => Ok(()),
-        ActiveWifiBackend::WpaSupplicant(_) => Err(wpa_supplicant::cannot_connect()),
-    }
+pub async fn require_profile_support(
+    bus: &Bus,
+    network: &WifiNetwork,
+    sets_ip: bool,
+) -> Result<(), BackendError> {
+    wifi_backend_for(bus, network, bus.timeouts.call)
+        .await?
+        .require_profile_support(sets_ip)
+        .await
 }
 
 /// Fails unless the adapter of `network` is connected to it right now. It can leave at any time,
 /// and join another network by itself.
 pub async fn require_connection(bus: &Bus, network: &WifiNetwork) -> Result<(), BackendError> {
-    let is_connected = match running_wifi_backend(bus, bus.timeouts.call).await? {
-        ActiveWifiBackend::Iwd(backend) => backend.is_connected(network).await?,
-        ActiveWifiBackend::WpaSupplicant(_) => {
-            return Err(BackendError::Unavailable(
-                "netui needs iwd for the profiles of networks, and this one is connected through \
-                 wpa_supplicant"
-                    .into(),
-            ));
-        }
-    };
-    if is_connected {
-        return Ok(());
-    }
-    Err(BackendError::ConnectionLost {
-        interface: network.objects.interface.clone(),
-        ssid: network.ssid.clone(),
-    })
+    wifi_backend_for(bus, network, bus.timeouts.call)
+        .await?
+        .require_connection(network)
+        .await
 }
 
 /// Whether iwd says in time that `interface` is connected to another network than `ssid`. `false`
@@ -351,89 +345,71 @@ pub async fn is_on_another_network(bus: &Bus, interface: &str, ssid: &[u8]) -> b
     matches!(connected.await, Ok(Ok(Some(connected))) if connected != ssid)
 }
 
-/// The name of the network that `interface` is connected to, as it was broadcast. `None` does not
-/// mean that it has left one, see [`iwd::IwdBackend::connected_ssid`].
+/// See [`WifiBackend::connected_ssid`].
 async fn connected_ssid(bus: &Bus, interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
-    match running_wifi_backend(bus, bus.timeouts.call).await? {
-        ActiveWifiBackend::Iwd(backend) => backend.connected_ssid(interface).await,
-        ActiveWifiBackend::WpaSupplicant(_) => {
-            Err(BackendError::Unavailable("iwd is not running".into()))
-        }
+    running_wifi_backend(bus, bus.timeouts.call)
+        .await?
+        .connected_ssid(interface)
+        .await
+}
+
+/// The backend for an action on the row `network`. Fails before any call to a service if the one
+/// that listed the row is not in use any more, because its objects mean nothing to another one.
+async fn wifi_backend_for(
+    bus: &Bus,
+    network: &WifiNetwork,
+    call_timeout: Duration,
+) -> Result<Box<dyn WifiBackend>, BackendError> {
+    let (service, backend) = running_service(bus, call_timeout).await?;
+    let listed_by = network.objects.service;
+    if service != listed_by {
+        return Err(BackendError::Unavailable(format!(
+            "this network was listed by {}, but netui uses {} now",
+            listed_by.label(),
+            service.label()
+        )));
     }
+    Ok(backend)
 }
 
 async fn running_wifi_backend(
     bus: &Bus,
     call_timeout: Duration,
-) -> Result<ActiveWifiBackend, BackendError> {
-    detect_wifi_backend(bus, call_timeout)
-        .await?
-        .ok_or_else(|| {
-            BackendError::Unavailable("neither iwd nor wpa_supplicant is running".into())
-        })
+) -> Result<Box<dyn WifiBackend>, BackendError> {
+    let (_, backend) = running_service(bus, call_timeout).await?;
+    Ok(backend)
 }
 
-#[async_trait]
-impl WifiBackend for ActiveWifiBackend {
-    async fn scan(&self) -> Result<(), BackendError> {
-        match self {
-            Self::Iwd(backend) => backend.scan().await,
-            Self::WpaSupplicant(backend) => backend.scan().await,
-        }
-    }
+async fn running_service(
+    bus: &Bus,
+    call_timeout: Duration,
+) -> Result<(WifiService, Box<dyn WifiBackend>), BackendError> {
+    detect_service(bus, call_timeout).await?.ok_or_else(|| {
+        BackendError::Unavailable("neither iwd nor wpa_supplicant is running".into())
+    })
+}
 
-    async fn get_networks(&self) -> Result<Vec<WifiNetwork>, BackendError> {
-        match self {
-            Self::Iwd(backend) => backend.get_networks().await,
-            Self::WpaSupplicant(backend) => backend.get_networks().await,
-        }
-    }
-
-    async fn initiate_connection(
-        &self,
-        network: &WifiNetwork,
-        passphrase: Passphrase,
-        cancel: &mut Cancel,
-    ) -> Result<(), BackendError> {
-        match self {
-            Self::Iwd(backend) => {
-                backend
-                    .initiate_connection(network, passphrase, cancel)
-                    .await
-            }
-            Self::WpaSupplicant(backend) => {
-                backend
-                    .initiate_connection(network, passphrase, cancel)
-                    .await
-            }
-        }
-    }
-
-    async fn disconnect_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
-        match self {
-            Self::Iwd(backend) => backend.disconnect_network(network).await,
-            Self::WpaSupplicant(backend) => backend.disconnect_network(network).await,
-        }
-    }
-
-    async fn forget_network(&self, network: &WifiNetwork) -> Result<(), BackendError> {
-        match self {
-            Self::Iwd(backend) => backend.forget_network(network).await,
-            Self::WpaSupplicant(backend) => backend.forget_network(network).await,
-        }
-    }
+/// The service to use and its backend, if one is running.
+async fn detect_service(
+    bus: &Bus,
+    call_timeout: Duration,
+) -> Result<Option<(WifiService, Box<dyn WifiBackend>)>, BackendError> {
+    let connection = bus.connect(call_timeout).await?;
+    let mut owners = wifi_service_owners(&connection, bus.timeouts.call).await?;
+    Ok(owners.pop_first().map(|(service, owner)| {
+        let backend = service.backend(owner, connection, bus.timeouts);
+        (service, backend)
+    }))
 }
 
 /// Finds the backend that is running. Calls on its connection fail after `call_timeout`.
+#[cfg(test)]
 pub async fn detect_wifi_backend(
     bus: &Bus,
     call_timeout: Duration,
-) -> Result<Option<ActiveWifiBackend>, BackendError> {
-    let connection = bus.connect(call_timeout).await?;
-    let mut owners = wifi_service_owners(&connection, bus.timeouts.call).await?;
-    Ok(owners
-        .pop_first()
-        .map(|(service, owner)| ActiveWifiBackend::new(service, owner, connection, bus.timeouts)))
+) -> Result<Option<Box<dyn WifiBackend>>, BackendError> {
+    let detected = detect_service(bus, call_timeout).await?;
+    Ok(detected.map(|(_, backend)| backend))
 }
 
 /// The Wi-Fi services that are running, with their connections to the bus. netui uses the first.

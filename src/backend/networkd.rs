@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 use netui_helper::bus_error;
 use tokio::{
@@ -19,7 +18,7 @@ use zbus::{
 };
 
 use super::{
-    BackendError, NetworkdManager,
+    BackendError,
     bus::{BUS, Bus, within},
     call_error, dbus_service_error, send_failure,
     signals::{Changes, name_owner, note_changes, signals_from, subscribe},
@@ -334,11 +333,8 @@ impl NetworkdDbus {
             .await
             .map_err(dbus_error)
     }
-}
 
-#[async_trait]
-impl NetworkdManager for NetworkdDbus {
-    async fn get_interfaces(&self) -> Result<Vec<NetworkInterface>, BackendError> {
+    pub async fn get_interfaces(&self) -> Result<Vec<NetworkInterface>, BackendError> {
         let manager = Network1ManagerProxy::builder(&self.connection)
             .destination(&self.service)
             .build()

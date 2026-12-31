@@ -17,11 +17,12 @@ use super::mock_bus::{
 use crate::{
     app::BACKEND_EVENT_CHANNEL_CAPACITY,
     backend::{
-        WifiBackend,
         bus::{Bus, Cancel, Timeouts},
-        detect_wifi_backend, disconnect_network, spawn_wifi_listener,
+        detect_wifi_backend, disconnect_network, forget_network, has_saved_namesake,
+        initiate_connection, require_connection, spawn_wifi_listener,
     },
     event::BackendEvent,
+    model::WifiNetwork,
 };
 
 /// A listener whose events are read as short texts.
@@ -425,6 +426,60 @@ async fn a_stopped_iwd_is_not_started_again() {
     let called = call.call_method(Some("net.connman.iwd"), "/", ping, "Ping", &());
     assert!(called.await.is_err());
     assert_eq!(private.activations(), "net.connman.iwd\n");
+}
+
+// Rows of a service that netui does not use any more
+
+async fn first_row(bus: &Bus) -> WifiNetwork {
+    let backend = detect_wifi_backend(bus, bus.timeouts.call).await.unwrap();
+    let backend = backend.expect("a running service");
+    backend.get_networks().await.unwrap().remove(0)
+}
+
+/// Every action on `row` fails with `reason`.
+async fn assert_refused(bus: &Bus, row: &WifiNetwork, reason: &str) {
+    let cancel = &mut Cancel::never();
+    let results = [
+        initiate_connection(bus, row, "correct horse".into(), cancel).await,
+        disconnect_network(bus, row, cancel).await,
+        forget_network(bus, row, cancel).await,
+        has_saved_namesake(bus, row).await.map(drop),
+        require_connection(bus, row).await,
+    ];
+    let expected = format!("backend operation is not available: {reason}");
+    for result in results {
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_row_of_iwd_is_refused_while_only_wpa_supplicant_runs() {
+    let private = PrivateBus::start();
+    let stations = vec![station(3, vec![network("home", "psk", -4000).known()])];
+    let iwd = MockIwd::start(&private, stations, Vec::new()).await;
+    let bus = private.bus(Timeouts::default());
+    let row = first_row(&bus).await;
+
+    iwd.stop().await;
+    let wpa_supplicant = start_wpa_supplicant(&private).await;
+
+    let reason = "this network was listed by iwd, but netui uses wpa_supplicant now";
+    assert_refused(&bus, &row, reason).await;
+    assert!(wpa_supplicant.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_row_of_wpa_supplicant_is_refused_once_iwd_runs() {
+    let private = PrivateBus::start();
+    let _wpa_supplicant = start_wpa_supplicant(&private).await;
+    let bus = private.bus(Timeouts::default());
+    let row = first_row(&bus).await;
+
+    let iwd = start_iwd(&private).await;
+
+    let reason = "this network was listed by wpa_supplicant, but netui uses iwd now";
+    assert_refused(&bus, &row, reason).await;
+    assert!(iwd.calls().is_empty());
 }
 
 #[tokio::test]

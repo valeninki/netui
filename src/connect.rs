@@ -437,7 +437,7 @@ impl Connection {
     /// Finds out who can apply the profile. Fails if that is nobody, before anything has
     /// changed and before anyone is asked for a password.
     async fn prepare(&self) -> Result<Manager, BackendError> {
-        require_profile_support(&self.applier.bus, self.applier.sets_ip()).await?;
+        require_profile_support(&self.applier.bus, &self.network, self.applier.sets_ip()).await?;
 
         let networkd = LinkReader::open(&self.applier.bus, self.interface()).await?;
         let is_managed = match networkd.read().await {

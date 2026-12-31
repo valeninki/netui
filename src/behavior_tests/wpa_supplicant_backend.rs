@@ -208,6 +208,30 @@ async fn connecting_is_refused_before_a_password_is_typed() {
 }
 
 #[tokio::test]
+async fn whatever_needs_iwd_says_so() {
+    let (_bus, mock, backend) = start(vec![(vec![bss(b"home", -40, &["wpa-psk"])], vec![])]).await;
+    let home = row(&backend, "home", WifiSecurity::WpaPersonal).await;
+
+    for sets_ip in [false, true] {
+        let support = backend.require_profile_support(sets_ip).await;
+        let shown = "wpa_supplicant connection requests are not implemented yet";
+        assert!(support.unwrap_err().to_string().ends_with(shown));
+    }
+    let connection = backend.require_connection(&home).await;
+    let shown = "netui needs iwd for the profiles of networks, and this one is connected through \
+                 wpa_supplicant";
+    assert!(connection.unwrap_err().to_string().ends_with(shown));
+    let ssid = backend.connected_ssid("wlan0").await;
+    assert!(
+        ssid.unwrap_err()
+            .to_string()
+            .ends_with("iwd is not running")
+    );
+    assert_eq!(backend.adapter("wlan0").await.unwrap(), None);
+    assert!(mock.calls().is_empty());
+}
+
+#[tokio::test]
 async fn matches_names_by_their_bytes() {
     let (_bus, mock, backend) = start(vec![(
         vec![

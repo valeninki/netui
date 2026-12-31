@@ -23,14 +23,14 @@ use super::{
 use crate::{
     app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, ConfirmAction, InputMode},
     backend::{
-        ActiveWifiBackend, BackendError, WifiBackend,
+        BackendError, WifiBackend,
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, forget_network, initiate_connection, networkd,
         require_profile_support, spawn_wifi_listener,
     },
     event::{BackendEvent, Source},
     handle_terminal_event,
-    model::WifiNetwork,
+    model::{WifiNetwork, WifiService},
     run_app, start_backends,
 };
 
@@ -71,7 +71,7 @@ async fn start(networks: Vec<Network>) -> (PrivateBus, RunningIwd, Bus) {
     (private, iwd, bus)
 }
 
-async fn backend(bus: &Bus) -> ActiveWifiBackend {
+async fn backend(bus: &Bus) -> Box<dyn WifiBackend> {
     detect_wifi_backend(bus, bus.timeouts.call)
         .await
         .unwrap()
@@ -230,11 +230,16 @@ async fn a_silent_iwd_does_not_hold_up_networkd() {
 /// Every operation ends, whichever service hangs.
 #[tokio::test]
 async fn no_operation_waits_forever_for_a_silent_service() {
-    for service in ["net.connman.iwd", "fi.w1.wpa_supplicant1"] {
+    for (service, listed_by) in [
+        ("net.connman.iwd", WifiService::Iwd),
+        ("fi.w1.wpa_supplicant1", WifiService::WpaSupplicant),
+    ] {
         let private = PrivateBus::start();
         let _service = private.serve_silence(service).await;
         let bus = private.bus(SHORT);
-        let home = connected("home", 80);
+        let mut home = connected("home", 80);
+        // A row of another service is refused before anything is asked.
+        home.objects.service = listed_by;
         let backend = backend(&bus).await;
 
         let results = soon(async {
@@ -257,10 +262,10 @@ async fn no_operation_waits_forever_for_a_silent_service() {
     let private = PrivateBus::start();
     let _iwd = private.serve_silence("net.connman.iwd").await;
     let bus = private.bus(SHORT);
-    let supported = soon(require_profile_support(&bus, true)).await;
+    let home = connected("home", 80);
+    let supported = soon(require_profile_support(&bus, &home, true)).await;
     assert!(supported.unwrap_err().is_timeout());
     let mut cancel = Cancel::never();
-    let home = connected("home", 80);
     let connect = initiate_connection(&bus, &home, "".into(), &mut cancel);
     assert!(soon(connect).await.unwrap_err().is_timeout());
     let disconnect = disconnect_network(&bus, &home, &mut cancel);

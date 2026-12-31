@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use futures_util::{
     FutureExt, StreamExt,
     stream::{BoxStream, select_all},
@@ -30,10 +29,10 @@ use crate::{
 };
 
 use super::{
-    ActiveWifiBackend, BackendError, WifiBackend,
+    BackendError, WifiBackend,
     bus::{BUS, Bus, within},
     call_error, send_failure,
-    signals::{Changes, note_changes},
+    signals::note_changes,
     wifi_service_owners,
 };
 
@@ -44,20 +43,9 @@ const SCAN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// What a service says at the start of a round.
-pub(super) enum WifiState {
+pub enum WifiState {
     Off,
     On { scanning: bool },
-}
-
-/// What [`listen`] needs from a service besides [`WifiBackend`]. Everything in which the services
-/// differ is in here.
-#[async_trait]
-pub(super) trait WatchedWifi: WifiBackend {
-    /// An error ends the round, and the user is told.
-    async fn state(&self) -> Result<WifiState, BackendError>;
-    async fn is_scan_running(&self) -> Result<bool, BackendError>;
-    /// Covers everything from the moment that this returns, also adapters that come later.
-    async fn changes(&self) -> Result<Changes, BackendError>;
 }
 
 /// Runs until netui quits. `actions_ended` is `App`'s count. See
@@ -121,12 +109,12 @@ async fn follow_services(
         let next = match current.clone() {
             Some((service, owner)) => {
                 let connection = connection.clone();
-                let backend = ActiveWifiBackend::new(service, owner, connection, bus.timeouts);
+                let backend = service.backend(owner, connection, bus.timeouts);
                 tokio::select! {
                     // First, because a service that goes also fails the calls that wait for it.
                     biased;
                     next = next => next?,
-                    () = listen_to(&backend, sender, actions_ended) => return Ok(()),
+                    () = listen(backend.as_ref(), sender, actions_ended) => return Ok(()),
                 }
             }
             None => next.await?,
@@ -190,20 +178,9 @@ async fn next_service(
     }
 }
 
-async fn listen_to(
-    backend: &ActiveWifiBackend,
-    sender: &mpsc::Sender<BackendEvent>,
-    actions_ended: &mut watch::Receiver<u64>,
-) {
-    match backend {
-        ActiveWifiBackend::Iwd(backend) => listen(backend, sender, actions_ended).await,
-        ActiveWifiBackend::WpaSupplicant(backend) => listen(backend, sender, actions_ended).await,
-    }
-}
-
 /// Keeps the list of one service up to date. Returns only if netui quits.
-async fn listen<B: WatchedWifi>(
-    backend: &B,
+async fn listen(
+    backend: &dyn WifiBackend,
     sender: &mpsc::Sender<BackendEvent>,
     actions_ended: &mut watch::Receiver<u64>,
 ) {
@@ -227,8 +204,8 @@ async fn listen<B: WatchedWifi>(
 }
 
 /// Reads the list again and again. Returns only if netui quits.
-async fn refresh<B: WatchedWifi>(
-    backend: &B,
+async fn refresh(
+    backend: &dyn WifiBackend,
     sender: &mpsc::Sender<BackendEvent>,
     actions_ended: &mut watch::Receiver<u64>,
     changed: &Notify,

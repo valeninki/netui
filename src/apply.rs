@@ -389,8 +389,8 @@ impl Applier {
     async fn is_managed(&self) -> Result<bool, BackendError> {
         self.require_connection().await?;
         let is_wifi = self.wanted.connected.is_some();
-        if is_wifi {
-            require_profile_support(&self.bus, self.sets_ip()).await?;
+        if let Some(network) = &self.wanted.connected {
+            require_profile_support(&self.bus, network, self.sets_ip()).await?;
         }
 
         let interface = self.wanted.target.interface();

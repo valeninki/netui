@@ -14,7 +14,7 @@ use super::{
     call_error, generic_error, no_saved_profile,
     signals::{Changes, signals_from, subscribe},
     unless_gone,
-    wifi_listener::{WatchedWifi, WifiState},
+    wifi_listener::WifiState,
 };
 use crate::model::{NetworkObjects, WifiNetwork, WifiSecurity, WifiService};
 
@@ -168,71 +168,6 @@ impl WpaSupplicantBackend {
         }
         Ok(profiles)
     }
-
-    /// Whether the adapter of `network` still has a saved profile for a network of that name. Fails
-    /// if one of them cannot be read.
-    pub async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
-        let adapter = network.objects.adapter.clone();
-        let interface = self.interface_proxy(adapter).await?;
-        for path in interface.networks().await.map_err(dbus_error)? {
-            let saved = self.network_proxy(path).await?;
-            let properties = saved.properties().await.map_err(dbus_error)?;
-            if saved_ssid(&properties).as_ref() == Some(&network.ssid_bytes) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-#[async_trait]
-impl WatchedWifi for WpaSupplicantBackend {
-    /// Never `Off`: without an interface, the scan request fails and says so.
-    async fn state(&self) -> Result<WifiState, BackendError> {
-        match self.is_scan_running().await {
-            Err(error) if error.is_timeout() => Err(error),
-            scanning => Ok(WifiState::On {
-                scanning: scanning.unwrap_or(false),
-            }),
-        }
-    }
-
-    async fn is_scan_running(&self) -> Result<bool, BackendError> {
-        let manager = self.manager_proxy().await?;
-
-        for path in manager.interfaces().await.map_err(dbus_error)? {
-            if self
-                .interface_proxy(path)
-                .await?
-                .scanning()
-                .await
-                .map_err(dbus_error)?
-            {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
-    async fn changes(&self) -> Result<Changes, BackendError> {
-        let rules = [
-            (MANAGER_INTERFACE, "InterfaceAdded"),
-            (MANAGER_INTERFACE, "InterfaceRemoved"),
-            (WPA_INTERFACE, "ScanDone"),
-            (WPA_INTERFACE, "BSSAdded"),
-            (WPA_INTERFACE, "BSSRemoved"),
-        ]
-        .map(|(interface, member)| {
-            signals_from(&self.service)
-                .interface(interface)
-                .member(member)
-                .build()
-        });
-        subscribe(&self.connection, rules, |_| true)
-            .await
-            .map_err(dbus_error)
-    }
 }
 
 #[async_trait]
@@ -369,9 +304,91 @@ impl WifiBackend for WpaSupplicantBackend {
         };
         tokio::spawn(remove).await.map_err(generic_error)?
     }
+
+    /// Whether the adapter of `network` still has a saved profile for a network of that name. Fails
+    /// if one of them cannot be read.
+    async fn has_saved_namesake(&self, network: &WifiNetwork) -> Result<bool, BackendError> {
+        let adapter = network.objects.adapter.clone();
+        let interface = self.interface_proxy(adapter).await?;
+        for path in interface.networks().await.map_err(dbus_error)? {
+            let saved = self.network_proxy(path).await?;
+            let properties = saved.properties().await.map_err(dbus_error)?;
+            if saved_ssid(&properties).as_ref() == Some(&network.ssid_bytes) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn adapter(&self, _interface: &str) -> Result<Option<OwnedObjectPath>, BackendError> {
+        Ok(None)
+    }
+
+    async fn require_profile_support(&self, _sets_ip: bool) -> Result<(), BackendError> {
+        Err(cannot_connect())
+    }
+
+    async fn require_connection(&self, _network: &WifiNetwork) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable(
+            "netui needs iwd for the profiles of networks, and this one is connected through \
+             wpa_supplicant"
+                .into(),
+        ))
+    }
+
+    async fn connected_ssid(&self, _interface: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        Err(BackendError::Unavailable("iwd is not running".into()))
+    }
+
+    /// Never `Off`: without an interface, the scan request fails and says so.
+    async fn state(&self) -> Result<WifiState, BackendError> {
+        match self.is_scan_running().await {
+            Err(error) if error.is_timeout() => Err(error),
+            scanning => Ok(WifiState::On {
+                scanning: scanning.unwrap_or(false),
+            }),
+        }
+    }
+
+    async fn is_scan_running(&self) -> Result<bool, BackendError> {
+        let manager = self.manager_proxy().await?;
+
+        for path in manager.interfaces().await.map_err(dbus_error)? {
+            if self
+                .interface_proxy(path)
+                .await?
+                .scanning()
+                .await
+                .map_err(dbus_error)?
+            {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    async fn changes(&self) -> Result<Changes, BackendError> {
+        let rules = [
+            (MANAGER_INTERFACE, "InterfaceAdded"),
+            (MANAGER_INTERFACE, "InterfaceRemoved"),
+            (WPA_INTERFACE, "ScanDone"),
+            (WPA_INTERFACE, "BSSAdded"),
+            (WPA_INTERFACE, "BSSRemoved"),
+        ]
+        .map(|(interface, member)| {
+            signals_from(&self.service)
+                .interface(interface)
+                .member(member)
+                .build()
+        });
+        subscribe(&self.connection, rules, |_| true)
+            .await
+            .map_err(dbus_error)
+    }
 }
 
-pub fn cannot_connect() -> BackendError {
+fn cannot_connect() -> BackendError {
     BackendError::Unavailable("wpa_supplicant connection requests are not implemented yet".into())
 }
 
