@@ -857,12 +857,16 @@ async fn one_connection_cannot_block_the_helper() {
         error(attacker.helper.remove("wlan0", b"Home").await),
         (LIMIT.to_owned(), TOO_MANY.to_owned())
     );
-    let log = fixture.system.take_log();
-    assert_eq!(log.iter().filter(|entry| entry.contains(&name)).count(), 1);
+    // The helper refuses a call at once, but asks the bus for the user before it asks polkit. So
+    // the answer above can be here before the first question is there.
+    wait_until(|| async { !fixture.system.state().log.is_empty() }).await;
 
     caller.helper.revert().await.unwrap();
     assert_eq!(fixture.system.text("wlan0"), before);
     caller.apply_dns(NEW).await.unwrap();
+    // Only now, so that a second question would have had the time to get there too.
+    let log = fixture.system.take_log();
+    assert_eq!(log.iter().filter(|entry| entry.contains(&name)).count(), 1);
 }
 
 /// See `questions::tests` for more than one user. The bus of the tests has only one.
