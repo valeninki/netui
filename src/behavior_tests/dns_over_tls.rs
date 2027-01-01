@@ -1191,10 +1191,11 @@ async fn canceling_after_a_move_does_not_claim_the_connection() {
 #[test]
 fn only_a_failure_replaces_a_newer_status() {
     let mut app = App::new(Bus::default());
-    let ended = |result| BackendEvent::DnsOverTlsSet {
-        pending: "DoT pending. Connected to home".into(),
-        result,
-    };
+    app.begin_backend_action().expect("nothing else runs");
+    let action = app.action_number();
+    let pending = "DoT pending. Connected to home";
+    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
+    let ended = |result| BackendEvent::DnsOverTlsSet { action, result };
 
     app.toggle_show_ipv6();
     app.apply_backend_event(ended(Ok("Connected to home, DoT set to strict".into())));
@@ -1206,8 +1207,41 @@ fn only_a_failure_replaces_a_newer_status() {
     assert_eq!(
         app.logs().collect::<Vec<_>>(),
         [
+            pending,
             "[DNS] Connected to home, DoT set to strict",
             "[DNS] Error: DoT not set to strict",
         ]
     );
+}
+
+/// Both say the same while their reset is pending. See `DESIGN.md`, F11.
+#[test]
+fn a_reset_replaces_only_the_status_of_its_own_adapter() {
+    let mut app = App::new(Bus::default());
+    let pending = "DoT pending. Connected to home";
+    app.begin_backend_action().expect("nothing else runs");
+    let on_wlan3_action = app.action_number();
+    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
+    app.begin_backend_action().expect("nothing else runs");
+    let on_wlan4_action = app.action_number();
+    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
+
+    let on_wlan3 = "Connected to home, DoT reset to default on wlan3";
+    app.apply_backend_event(BackendEvent::DnsOverTlsSet {
+        action: on_wlan3_action,
+        result: Ok(on_wlan3.into()),
+    });
+    assert_eq!(app.status_message(), pending);
+    assert_eq!(
+        app.logs().last(),
+        Some(format!("[DNS] {on_wlan3}").as_str())
+    );
+
+    let on_wlan4 = "Connected to home, DoT reset to default on wlan4";
+    app.apply_backend_event(BackendEvent::DnsOverTlsSet {
+        action: on_wlan4_action,
+        result: Ok(on_wlan4.into()),
+    });
+    assert_eq!(app.status_message(), on_wlan4);
+    assert!(!app.status_is_error());
 }

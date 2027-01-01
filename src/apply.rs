@@ -35,6 +35,7 @@ use crate::{
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory, require_mode},
         unkept::{ModeTrial, UnkeptModes, forget_leftover},
     },
+    connect::{Done, start_action},
     event::{BackendEvent, KeepQuestion},
     model::{ConfigTarget, WifiNetwork},
 };
@@ -50,9 +51,6 @@ pub fn start_applying(app: &mut App) {
     let Some(wanted) = app.profile_to_apply() else {
         return;
     };
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
     let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
     let connected = wanted.connected.as_ref();
     let earlier = connected.and_then(|network| app.adapter_task(&network.objects.adapter));
@@ -64,11 +62,11 @@ pub fn start_applying(app: &mut App) {
         network: wanted.connected.clone(),
         wanted,
     };
-    tokio::spawn(async move {
+    start_action(app, None, move |mut cancel| async move {
         let status = applier
             .apply_saved(earlier, &changed, &unkept, &mut cancel)
             .await;
-        applier.send(BackendEvent::ActionCompleted(status)).await;
+        Done::from(status)
     });
 }
 

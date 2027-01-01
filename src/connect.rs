@@ -7,6 +7,7 @@
 
 use netui_helper::{DnsOverTlsMode, Link, Profile};
 use tokio::{sync::mpsc, task::AbortHandle};
+use zbus::OwnedObjectPath;
 
 use crate::{
     app::App,
@@ -31,12 +32,52 @@ use crate::{
     secret::Secret,
 };
 
+/// How an action ended.
+pub struct Done {
+    pub status: Status,
+    /// Only a DoT reset. It runs after the status, and a new action on the adapter ends it.
+    pub then: Option<Reset>,
+}
+
+impl From<Status> for Done {
+    fn from(status: Status) -> Self {
+        Self { status, then: None }
+    }
+}
+
+/// Starts the action that `work` does, unless another is running. This sends its only
+/// [`BackendEvent::ActionCompleted`], whatever `work` returns, and then runs the reset. With
+/// `adapter`, the task is the last one on that adapter, see [`App::replace_adapter_task`].
+pub fn start_action<F>(
+    app: &mut App,
+    adapter: Option<OwnedObjectPath>,
+    work: impl FnOnce(Cancel) -> F,
+) where
+    F: Future<Output = Done> + Send + 'static,
+{
+    let Some(cancel) = app.begin_backend_action() else {
+        return;
+    };
+    let action = app.action_number();
+    let events = app.backend_event_sender();
+    let work = work(cancel);
+
+    let task = tokio::spawn(async move {
+        let Done { status, then } = work.await;
+        // Nothing may be on trial any more, because the next action can start now.
+        let _ = events.send(BackendEvent::ActionCompleted(status)).await;
+        if let Some(reset) = then {
+            reset.run(action, &events).await;
+        }
+    });
+    if let Some(adapter) = adapter {
+        app.replace_adapter_task(adapter, task.abort_handle());
+    }
+}
+
 /// Without `password`, the user is asked for it if iwd wants one.
 pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Secret>) {
     let wanted = app.wanted_profile(&network);
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
     let (bus, events) = (app.bus(), app.backend_event_sender());
     let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
     let adapter = network.objects.adapter.clone();
@@ -45,10 +86,10 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Se
         None => Passphrase::Ask(events.clone()),
     };
 
-    let task = tokio::spawn(async move {
+    start_action(app, Some(adapter), move |mut cancel| async move {
         let wanted = match wanted {
             Ok(wanted) => wanted,
-            Err(error) => return complete(&events, Err(format!("Not connected: {error}"))).await,
+            Err(error) => return Done::from(Err(format!("Not connected: {error}"))),
         };
         let mut connection = Connection {
             applier: Applier {
@@ -67,9 +108,7 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Se
         if connection.applier.wanted.may_replace {
             match cancel.before(connection.has_other_settings()).await {
                 Ok(has_others) => connection.applier.wanted.is_changed = has_others,
-                Err(BackendError::Canceled) => {
-                    return complete(&connection.applier.events, Ok(connection.canceled())).await;
-                }
+                Err(BackendError::Canceled) => return Done::from(Ok(connection.canceled())),
                 Err(error) => {
                     doubt = Some(format!(
                         "Not confirmed that the default settings are in use: {error}"
@@ -82,23 +121,19 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Se
             let result = connection
                 .connect_with_profile(passphrase, &mut cancel)
                 .await;
-            complete(&connection.applier.events, result).await;
+            Done::from(result)
         } else {
-            connection.connect(passphrase, doubt, &mut cancel).await;
+            connection.connect(passphrase, doubt, &mut cancel).await
         }
     });
-    app.replace_adapter_task(adapter, task.abort_handle());
 }
 
 pub fn start_disconnection(app: &mut App, network: WifiNetwork) {
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
-    let (bus, events) = (app.bus(), app.backend_event_sender());
+    let bus = app.bus();
     let changed = app.changed_adapters();
     let adapter = network.objects.adapter.clone();
 
-    let task = tokio::spawn(async move {
+    start_action(app, Some(adapter), move |mut cancel| async move {
         let result = disconnect_network(&bus, &network, &mut cancel).await;
         let disconnected = result.is_ok();
         let outcome = format!("Disconnected from {}", network.ssid);
@@ -115,19 +150,21 @@ pub fn start_disconnection(app: &mut App, network: WifiNetwork) {
             )),
             Err(error) => Err(error.to_string()),
         };
-        complete(&events, result).await;
-        if disconnected && must_reset {
-            reset_dns_policy(&bus, &changed, &events, &network, &outcome).await;
+        let then = (disconnected && must_reset).then(|| Reset {
+            bus,
+            changed,
+            network,
+            outcome,
+        });
+        Done {
+            status: result,
+            then,
         }
     });
-    app.replace_adapter_task(adapter, task.abort_handle());
 }
 
 /// Forgets `network`, and then takes out of use what netui has kept for it.
 pub fn start_forgetting(app: &mut App, network: WifiNetwork) {
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
     let adapter = &network.objects.adapter;
     let forgetting = Forgetting {
         bus: app.bus(),
@@ -137,9 +174,8 @@ pub fn start_forgetting(app: &mut App, network: WifiNetwork) {
         earlier_elsewhere: app.other_adapter_tasks(adapter),
         network,
     };
-    tokio::spawn(async move {
-        let result = forgetting.run(&mut cancel).await;
-        complete(&forgetting.events, result).await;
+    start_action(app, None, move |mut cancel| async move {
+        Done::from(forgetting.run(&mut cancel).await)
     });
 }
 
@@ -151,12 +187,9 @@ pub fn undo_leftovers(app: &mut App) {
     if leftovers.is_empty() {
         return;
     }
-    let Some(mut cancel) = app.begin_backend_action() else {
-        return;
-    };
     let events = app.backend_event_sender();
 
-    tokio::spawn(async move {
+    start_action(app, None, move |mut cancel| async move {
         let mut done = Vec::new();
         let mut failed = Vec::new();
         for leftover in leftovers {
@@ -179,13 +212,8 @@ pub fn undo_leftovers(app: &mut App) {
         let is_undone = failed.is_empty();
         failed.append(&mut done);
         let text = failed.join(". ");
-        complete(&events, if is_undone { Ok(text) } else { Err(text) }).await;
+        Done::from(if is_undone { Ok(text) } else { Err(text) })
     });
-}
-
-/// Ends the action. Nothing may be on trial any more, because the next one can start now.
-async fn complete(events: &mpsc::Sender<BackendEvent>, result: Status) {
-    let _ = events.send(BackendEvent::ActionCompleted(result)).await;
 }
 
 /// Whether the adapter of `network` has a mode that this netui or an earlier one has set, or may
@@ -198,27 +226,36 @@ async fn has_mode_of_netui(bus: &Bus, changed: &ChangedAdapters, network: &WifiN
 
 /// Takes back the mode that netui has set for another network, after an action that ended with
 /// `outcome`.
-async fn reset_dns_policy(
-    bus: &Bus,
-    changed: &ChangedAdapters,
-    events: &mpsc::Sender<BackendEvent>,
-    network: &WifiNetwork,
-    outcome: &str,
-) {
-    let result = match reset_mode(bus, changed, network).await {
-        Ok(()) => Ok(format!(
-            "{outcome}, DoT reset to default on {}",
-            network.objects.interface
-        )),
-        Err(error) => {
-            let failure = mode_not_set(DnsOverTlsMode::Default, &error);
-            Err(format!("{failure}. {outcome}"))
-        }
-    };
-    let pending = dns_pending_message(outcome);
-    let _ = events
-        .send(BackendEvent::DnsOverTlsSet { pending, result })
-        .await;
+pub struct Reset {
+    bus: Bus,
+    changed: ChangedAdapters,
+    network: WifiNetwork,
+    outcome: String,
+}
+
+impl Reset {
+    /// `action` is the number of the action that has ended.
+    async fn run(self, action: u64, events: &mpsc::Sender<BackendEvent>) {
+        let Self {
+            bus,
+            changed,
+            network,
+            outcome,
+        } = &self;
+        let result = match reset_mode(bus, changed, network).await {
+            Ok(()) => Ok(format!(
+                "{outcome}, DoT reset to default on {}",
+                network.objects.interface
+            )),
+            Err(error) => {
+                let failure = mode_not_set(DnsOverTlsMode::Default, &error);
+                Err(format!("{failure}. {outcome}"))
+            }
+        };
+        let _ = events
+            .send(BackendEvent::DnsOverTlsSet { action, result })
+            .await;
+    }
 }
 
 /// Takes back the mode that netui has set on the adapter of `network`.
@@ -304,9 +341,13 @@ impl Connection {
         }
     }
 
-    /// Without a profile. `doubt` is why the network may have one after all. Also ends the
-    /// action.
-    async fn connect(&self, passphrase: Passphrase, doubt: Option<String>, cancel: &mut Cancel) {
+    /// Without a profile. `doubt` is why the network may have one after all.
+    async fn connect(
+        &self,
+        passphrase: Passphrase,
+        doubt: Option<String>,
+        cancel: &mut Cancel,
+    ) -> Done {
         let result = self.join(passphrase, cancel).await;
         let is_connected = result.is_ok();
         let mut outcome = self.connected().to_string();
@@ -326,10 +367,15 @@ impl Connection {
             (Err(BackendError::Canceled), _) => Ok(self.canceled()),
             (Err(error), _) => Err(error.to_string()),
         };
-        complete(&self.applier.events, result).await;
-        if must_reset {
-            let Applier { bus, events, .. } = &self.applier;
-            reset_dns_policy(bus, &self.changed, events, &self.network, &outcome).await;
+        let then = must_reset.then(|| Reset {
+            bus: self.applier.bus.clone(),
+            changed: self.changed.clone(),
+            network: self.network.clone(),
+            outcome,
+        });
+        Done {
+            status: result,
+            then,
         }
     }
 

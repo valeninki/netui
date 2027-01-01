@@ -374,11 +374,12 @@ impl App {
                     stored::spawn(self.bus.clone(), self.backend_event_tx.clone());
                 }
                 self.profiles.drop_unkept();
+                let action = self.action_number();
                 self.actions_ended.send_modify(|ended| *ended += 1);
 
                 match result {
                     Ok(status) => {
-                        self.notify(status.clone());
+                        self.status.notify_ended(action, status.clone());
                         self.add_log(status);
                     }
                     Err(error) => {
@@ -392,10 +393,10 @@ impl App {
                 }
                 self.should_quit |= self.is_quitting;
             }
-            BackendEvent::DnsOverTlsSet { pending, result } => match result {
+            BackendEvent::DnsOverTlsSet { action, result } => match result {
                 Ok(status) => {
                     self.add_log(format!("[DNS] {status}"));
-                    if self.status.is_notice(&pending) {
+                    if self.status.is_ended_by(action) {
                         self.notify(status);
                     }
                 }
@@ -1019,7 +1020,7 @@ impl App {
     }
 
     /// `None` if something else is still running. Otherwise the caller has to send exactly
-    /// one [`BackendEvent::ActionCompleted`].
+    /// one [`BackendEvent::ActionCompleted`], as [`crate::connect::start_action`] does.
     pub fn begin_backend_action(&mut self) -> Option<Cancel> {
         if self.is_busy() {
             self.show_wait_message();
@@ -1029,6 +1030,12 @@ impl App {
         let (handle, cancel) = Cancel::new();
         self.running_action = Some(handle);
         Some(cancel)
+    }
+
+    /// Tells the actions apart: how many had ended when the running one began, or else how many
+    /// have ended.
+    pub fn action_number(&self) -> u64 {
+        *self.actions_ended.borrow()
     }
 
     /// Asks the running action to stop. It goes on until it reports back, because a new one

@@ -87,9 +87,9 @@ pub enum BackendEvent {
     },
     /// How resetting the DNS-over-TLS mode after an action has ended.
     DnsOverTlsSet {
-        /// The status that the action completed with. A success only replaces this one. A
-        /// failure is always shown.
-        pending: String,
+        /// The number of the action, see [`crate::app::App::action_number`]. A success only
+        /// replaces the status that this action completed with. A failure is always shown.
+        action: u64,
         result: Result<String, String>,
     },
     Log(String),

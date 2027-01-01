@@ -28,6 +28,8 @@ pub(super) struct Status {
     /// Higher for what appeared later.
     order: u64,
     pub(super) since: Instant,
+    /// The action that has ended with this success, so that its DoT reset can replace it.
+    ended: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +51,7 @@ impl StatusLine {
             is_error,
             order: self.order,
             since: Instant::now(),
+            ended: None,
         }
     }
 
@@ -60,11 +63,18 @@ impl StatusLine {
         self.notice = Some(self.status(message, true));
     }
 
-    /// Whether the last notice is `text`.
-    pub(super) fn is_notice(&self, text: &str) -> bool {
+    /// The success that the action numbered `action` has ended with.
+    pub(super) fn notify_ended(&mut self, action: u64, message: String) {
+        let mut notice = self.status(message, false);
+        notice.ended = Some(action);
+        self.notice = Some(notice);
+    }
+
+    /// Whether the last notice is the success that the action numbered `action` has ended with.
+    pub(super) fn is_ended_by(&self, action: u64) -> bool {
         self.notice
             .as_ref()
-            .is_some_and(|notice| notice.text == text)
+            .is_some_and(|notice| notice.ended == Some(action))
     }
 
     /// Removes the last notice, unless it says why something failed.
