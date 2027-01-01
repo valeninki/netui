@@ -46,9 +46,8 @@ use super::{
     session::TIMEOUTS,
 };
 use crate::{
-    app::App,
     backend::bus::{Bus, Timeouts},
-    run_app, runtime, start_backends,
+    run_app, runtime,
 };
 
 // ---------------------------------------------------------------------------
@@ -307,19 +306,19 @@ fn soaked_netui_in_a_process_of_its_own() {
 
     // As in `main`.
     let last_words = runtime().expect("a runtime").block_on(async {
-        let mut app = App::new(Bus::at(&address, directory.into(), PATIENT));
+        let mut netui = crate::Netui::new(Bus::at(&address, directory.into(), PATIENT));
         // The log is full from the start, or it would count as growth.
         for number in 0..200 {
-            app.add_log(format!(
+            netui.app.add_log(format!(
                 "An entry as long as most of the others, number {number}"
             ));
         }
-        start_backends(&app);
+        netui.start_backends();
         let next_key = || {
             let key = keys.try_recv().ok();
             Ok(key.map(|key| Event::Key(KeyEvent::from(key))))
         };
-        run_app(&mut terminal, app, next_key).await
+        run_app(&mut terminal, &mut netui, next_key).await
     });
     assert_eq!(last_words.expect("a working terminal"), None);
     println!("quit");

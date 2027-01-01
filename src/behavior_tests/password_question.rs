@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::KeyCode;
 
 use super::{
-    Harness, known,
+    Harness, connect, known,
     mock_bus::{
         dns::Setup,
         helper::Script,
@@ -73,8 +73,8 @@ impl Session {
             matches!(event, BackendEvent::AskPassword { .. })
         })
         .await;
-        assert!(prompt_is_open(&self.app));
-        assert_eq!(self.app.input_buffer(), "");
+        assert!(prompt_is_open(&self.netui.app));
+        assert_eq!(self.netui.app.input_buffer(), "");
     }
 
     fn type_text(&mut self, text: &str) {
@@ -116,7 +116,7 @@ async fn a_new_password_is_used_in_the_attempt_that_asks_for_it() {
     assert_eq!(session.iwd.joined(3)(), Some("work"));
     session.type_text(PASSPHRASE);
     session.press(KeyCode::Enter);
-    assert_closed_and_wiped(&session.app);
+    assert_closed_and_wiped(&session.netui.app);
     assert_eq!(session.status(), ("Connecting to home...", false));
     session.until_action_ends().await;
 
@@ -143,11 +143,11 @@ async fn escape_refuses_and_keeps_the_connection() {
     session.press(KeyCode::Esc);
 
     // At once, not only when iwd has answered.
-    assert_closed_and_wiped(&session.app);
+    assert_closed_and_wiped(&session.netui.app);
     assert_eq!(session.status(), ("Canceling...", false));
     session.until_action_ends().await;
     assert_eq!(session.status(), ("Connection to home canceled", false));
-    assert!(!session.app.should_quit());
+    assert!(!session.netui.app.should_quit());
     session.assert_nothing_has_changed();
 }
 
@@ -178,7 +178,7 @@ async fn the_prompt_closes_at_the_time_limit() {
     session
         .apply_until(|event| matches!(event, BackendEvent::ActionProgress(_)))
         .await;
-    assert_closed_and_wiped(&session.app);
+    assert_closed_and_wiped(&session.netui.app);
     session.until_action_ends().await;
 
     let message = "Error: timed out: the password for home was not entered within 1 seconds";
@@ -224,7 +224,7 @@ async fn the_prompt_closes_if_iwd_stops_waiting() {
     session.iwd.lose(&home());
     session.until_action_ends().await;
 
-    assert_closed_and_wiped(&session.app);
+    assert_closed_and_wiped(&session.netui.app);
     let (status, is_error) = session.status();
     assert!(
         status.contains("iwd stopped waiting for the password of home"),
@@ -253,8 +253,8 @@ async fn while_the_prompt_is_open_the_agent_refuses_everything_else() {
     };
     refused(&session).await;
     // The first question still stands, and nothing else opens a prompt.
-    assert!(prompt_is_open(&session.app));
-    assert_eq!(session.app.input_buffer(), PASSPHRASE);
+    assert!(prompt_is_open(&session.netui.app));
+    assert_eq!(session.netui.app.input_buffer(), PASSPHRASE);
 
     session.press(KeyCode::Enter);
     while session.iwd.passphrases().is_empty() {
@@ -304,7 +304,7 @@ async fn a_prompt_that_is_not_answered_undoes_the_profile() {
         }
         session.until_action_ends().await;
 
-        assert_closed_and_wiped(&session.app);
+        assert_closed_and_wiped(&session.netui.app);
         assert_eq!(session.profile_of("home"), None);
         let (status, is_error) = session.status();
         let expected = match escape {
@@ -348,7 +348,7 @@ fn the_password_can_be_sent_during_a_scan() {
     assert_eq!(answers.try_recv(), Ok(PASSPHRASE.into()));
     assert_closed_and_wiped(&harness.app);
     // The same action goes on.
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(known("home", 80), None)]);
 }
 
 /// The prompt opens by itself, perhaps just before an impatient second Enter.

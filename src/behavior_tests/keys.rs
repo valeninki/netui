@@ -2,14 +2,17 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{Harness, connected, ethernet, known, loopback, open, secured};
+use super::{Harness, connect, connected, ethernet, known, loopback, open, secured};
 use crate::{
     app::{ActivePane, ConfigField, InputMode},
     backend::DnsOverTlsMode,
-    event::BackendEvent,
+    event::{BackendEvent, Effect},
     model::{ConfigTarget, Ipv4Method, WifiNetwork, WifiSecurity, WifiService},
     secret::Secret,
 };
+
+/// Waits for what is on trial.
+const QUIT: Effect = Effect::Quit { at_once: false };
 
 /// Nothing typed yet, and not a question of the running action.
 fn prompt_for(network: WifiNetwork) -> InputMode {
@@ -33,7 +36,7 @@ fn assert_refused(harness: &Harness, reason: &str) {
     assert_eq!(harness.app.status_message(), reason);
     assert!(harness.app.status_is_error());
     assert_eq!(harness.app.logs().last(), Some(reason));
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 fn wifi_target(ssid: &str) -> ConfigTarget {
@@ -54,7 +57,7 @@ fn q_and_escape_quit_from_the_normal_view() {
     for code in [KeyCode::Char('q'), KeyCode::Esc] {
         let mut harness = Harness::new();
         harness.press(code);
-        assert!(harness.app.should_quit(), "{code:?}");
+        assert_eq!(harness.effects, [QUIT], "{code:?}");
     }
 }
 
@@ -68,17 +71,17 @@ fn control_c_quits_from_every_mode() {
 
         let mut normal = Harness::new();
         normal.event(control_c.clone());
-        assert!(normal.app.should_quit());
+        assert_eq!(normal.effects, [QUIT]);
 
         let mut prompt = Harness::with_networks(vec![secured("home", 80)]);
         prompt.press(KeyCode::Enter);
         prompt.event(control_c.clone());
-        assert!(prompt.app.should_quit());
+        assert_eq!(prompt.effects, [QUIT]);
 
         let mut editor = Harness::with_networks(vec![secured("home", 80)]);
         editor.press(KeyCode::Char('e'));
         editor.event(control_c);
-        assert!(editor.app.should_quit());
+        assert_eq!(editor.effects, [QUIT]);
     }
 }
 
@@ -95,7 +98,7 @@ fn only_key_presses_are_handled() {
     }
     harness.event(Event::Resize(10, 10));
 
-    assert!(!harness.app.should_quit());
+    assert!(!harness.quits());
 }
 
 #[test]
@@ -143,7 +146,7 @@ fn enter_on_an_unknown_secured_network_asks_for_a_password() {
 
     assert_eq!(harness.app.input_mode(), &prompt_for(secured("home", 80)));
     assert_eq!(harness.app.status_message(), "Enter password for home");
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -158,9 +161,9 @@ fn password_prompt_treats_command_keys_as_text() {
 
     assert_eq!(harness.app.input_buffer(), "qjkde6 ");
     assert_eq!(harness.app.active_pane(), ActivePane::Wifi);
-    assert!(!harness.app.should_quit());
+    assert!(!harness.quits());
     assert!(!harness.app.show_ipv6());
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -174,8 +177,8 @@ fn escape_cancels_the_password_prompt_without_quitting() {
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.input_buffer(), "");
     assert_eq!(harness.app.status_message(), "Connection canceled");
-    assert!(!harness.app.should_quit());
-    assert_eq!(harness.spawned(), 0);
+    assert!(!harness.quits());
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -190,7 +193,28 @@ fn enter_in_the_password_prompt_starts_one_connection() {
     assert_eq!(harness.app.input_buffer(), "");
     assert_eq!(harness.app.status_message(), "Connecting to home...");
     assert!(harness.app.is_busy());
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(
+        harness.effects,
+        [connect(secured("home", 80), Some("secret"))]
+    );
+}
+
+/// What was asked or typed stays for when the action has ended.
+#[test]
+fn a_dialog_stays_open_while_an_action_runs() {
+    for (opens, accepts) in [('e', KeyCode::Enter), ('d', KeyCode::Char('y'))] {
+        let mut harness = Harness::with_networks(vec![known("home", 80)]);
+        harness.press(KeyCode::Char(opens));
+        let dialog = format!("{:?}", harness.app.input_mode());
+        assert_ne!(harness.app.input_mode(), &InputMode::Normal);
+        assert!(harness.app.begin_action());
+
+        harness.press(accepts);
+
+        assert_eq!(format!("{:?}", harness.app.input_mode()), dialog);
+        assert_eq!(harness.app.status_message(), "Please wait...");
+        assert_eq!(harness.effects, []);
+    }
 }
 
 /// Only a question of the running action takes the passphrase while it runs.
@@ -199,10 +223,7 @@ fn enter_in_the_password_prompt_waits_for_a_running_action() {
     let mut harness = Harness::with_networks(vec![secured("home", 80)]);
     harness.press(KeyCode::Enter);
     harness.type_text("secret");
-    let _running = harness
-        .app
-        .begin_backend_action()
-        .expect("nothing runs yet");
+    assert!(harness.app.begin_action());
 
     harness.press(KeyCode::Enter);
 
@@ -210,7 +231,7 @@ fn enter_in_the_password_prompt_waits_for_a_running_action() {
     assert_eq!(harness.app.input_buffer(), "secret");
     assert_eq!(harness.app.status_message(), "Please wait...");
     assert!(!harness.app.action_asks_for_password());
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -221,7 +242,7 @@ fn an_empty_password_is_submitted_as_is() {
     harness.press(KeyCode::Enter);
 
     assert_eq!(harness.app.status_message(), "Connecting to home...");
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(secured("home", 80), Some(""))]);
 }
 
 #[test]
@@ -232,7 +253,7 @@ fn enter_on_an_open_network_connects_at_once() {
 
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Connecting to cafe...");
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(open("cafe", 80), None)]);
 }
 
 #[test]
@@ -263,13 +284,13 @@ fn b11_an_unknown_enterprise_network_is_refused_without_asking_for_a_password() 
 fn b11_a_known_enterprise_network_connects_without_asking_for_a_password() {
     let mut enterprise = known("campus", 80);
     enterprise.security = WifiSecurity::WpaEnterprise;
-    let mut harness = Harness::with_networks(vec![enterprise]);
+    let mut harness = Harness::with_networks(vec![enterprise.clone()]);
 
     harness.press(KeyCode::Enter);
 
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Connecting to campus...");
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(enterprise, None)]);
 }
 
 #[test]
@@ -301,7 +322,7 @@ fn d_in_the_interfaces_pane_leaves_wifi_networks_alone() {
         "d works only in the Network Connections pane"
     );
     harness.press(KeyCode::Char('y'));
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -313,7 +334,7 @@ fn d_on_an_unsaved_network_says_that_there_is_nothing_to_forget() {
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "cafe has no saved profile");
     assert!(!harness.app.status_is_error());
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -328,7 +349,7 @@ fn d_on_an_ethernet_row_forgets_nothing() {
         harness.app.status_message(),
         "Ethernet interfaces do not have Wi-Fi profiles to forget"
     );
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -347,7 +368,7 @@ fn actions_with_nothing_listed_only_report_it() {
         harness.app.status_message(),
         "Select an Ethernet or Wi-Fi connection first"
     );
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -361,7 +382,7 @@ fn enter_on_an_ethernet_row_points_to_the_editor() {
         harness.app.status_message(),
         "Use e to configure the selected Ethernet interface"
     );
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -379,7 +400,7 @@ fn enter_in_the_interfaces_pane_reports_that_link_control_is_missing() {
     harness.press(KeyCode::Down);
     harness.press(KeyCode::Enter);
     assert_eq!(harness.app.status_message(), "No wired interface selected");
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -468,9 +489,9 @@ fn editor_keys_type_into_text_fields_only() {
     harness.press(KeyCode::Left);
 
     assert_eq!(harness.app.edit_config().dns_servers, "1.1.1.1");
-    assert!(!harness.app.should_quit());
+    assert!(!harness.quits());
     assert!(!harness.app.show_ipv6());
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -500,12 +521,12 @@ fn enter_saves_the_profile_and_escape_discards_edits() {
 
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Profile editing canceled");
-    assert!(!harness.app.should_quit());
+    assert!(!harness.quits());
     assert_eq!(
         harness.app.wifi_config(&secured("home", 80)).dns_servers,
         "1.1.1.1"
     );
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -533,21 +554,25 @@ fn an_invalid_profile_keeps_the_editor_open() {
 fn a_running_action_blocks_further_actions() {
     let mut harness = Harness::with_networks(vec![known("home", 80)]);
     harness.press(KeyCode::Enter);
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(known("home", 80), None)]);
 
     for code in [KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d')] {
         harness.press(code);
         assert_eq!(harness.app.status_message(), "Please wait...", "{code:?}");
         assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     }
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(known("home", 80), None)]);
 
     harness.apply(BackendEvent::ActionCompleted(
         Ok("Connected to home".into()),
     ));
     harness.press(KeyCode::Char('d'));
     harness.press(KeyCode::Char('y'));
-    assert_eq!(harness.spawned(), 2);
+    let network = known("home", 80);
+    assert_eq!(
+        harness.effects,
+        [connect(known("home", 80), None), Effect::Forget { network }]
+    );
 }
 
 #[test]
@@ -557,17 +582,20 @@ fn escape_cancels_a_running_action_and_quits_only_after_it() {
 
     for _ in 0..2 {
         harness.press(KeyCode::Esc);
-        assert!(!harness.app.should_quit());
+        assert!(!harness.quits());
         assert_eq!(harness.app.status_message(), "Canceling...");
     }
     // It has not ended yet, so nothing else can start.
     harness.press(KeyCode::Enter);
     assert_eq!(harness.app.status_message(), "Please wait...");
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(
+        harness.effects,
+        [connect(known("home", 80), None), Effect::Cancel]
+    );
 
     harness.apply(BackendEvent::ActionCompleted(Ok("canceled".into())));
     harness.press(KeyCode::Esc);
-    assert!(harness.app.should_quit());
+    assert!(harness.quits());
 }
 
 #[test]
@@ -577,7 +605,7 @@ fn q_quits_during_an_action() {
 
     harness.press(KeyCode::Char('q'));
 
-    assert!(harness.app.should_quit());
+    assert_eq!(harness.effects, [connect(known("home", 80), None), QUIT]);
 }
 
 fn scanning(networks: Vec<WifiNetwork>) -> Harness {
@@ -588,10 +616,10 @@ fn scanning(networks: Vec<WifiNetwork>) -> Harness {
 
 #[test]
 fn b13_a_scan_blocks_no_key() {
-    let mut connect = scanning(vec![known("home", 80)]);
-    connect.press(KeyCode::Enter);
-    assert_eq!(connect.app.status_message(), "Connecting to home...");
-    assert_eq!(connect.spawned(), 1);
+    let mut known_network = scanning(vec![known("home", 80)]);
+    known_network.press(KeyCode::Enter);
+    assert_eq!(known_network.app.status_message(), "Connecting to home...");
+    assert_eq!(known_network.effects, [connect(known("home", 80), None)]);
 
     let mut prompt = scanning(vec![secured("home", 80)]);
     prompt.press(KeyCode::Enter);
@@ -620,7 +648,10 @@ fn b13_a_scan_does_not_hold_up_an_open_dialog() {
     prompt.press(KeyCode::Enter);
     assert_eq!(prompt.app.input_mode(), &InputMode::Normal);
     assert_eq!(prompt.app.status_message(), "Connecting to home...");
-    assert_eq!(prompt.spawned(), 1);
+    assert_eq!(
+        prompt.effects,
+        [connect(secured("home", 80), Some("secret"))]
+    );
 
     let mut editor = Harness::with_networks(vec![secured("home", 80)]);
     editor.press(KeyCode::Char('e'));
@@ -632,16 +663,19 @@ fn b13_a_scan_does_not_hold_up_an_open_dialog() {
         "Profile saved, not in use until you connect again"
     );
 
-    for (network, key, status) in [
+    let (saved, joined) = (known("home", 80), connected("home", 80));
+    for (network, key, status, effect) in [
         (
-            known("home", 80),
+            saved.clone(),
             KeyCode::Char('d'),
             "Forgetting network home...",
+            Effect::Forget { network: saved },
         ),
         (
-            connected("home", 80),
+            joined.clone(),
             KeyCode::Enter,
             "Disconnecting from home...",
+            Effect::Disconnect { network: joined },
         ),
     ] {
         let mut question = Harness::with_networks(vec![network]);
@@ -649,7 +683,7 @@ fn b13_a_scan_does_not_hold_up_an_open_dialog() {
         question.apply(BackendEvent::WifiScanStateChanged(true));
         question.press(KeyCode::Char('y'));
         assert_eq!(question.app.status_message(), status);
-        assert_eq!(question.spawned(), 1);
+        assert_eq!(question.effects, [effect]);
     }
 }
 
@@ -664,5 +698,5 @@ fn an_action_blocks_others_during_a_scan_too() {
         assert_eq!(harness.app.status_message(), "Please wait...", "{code:?}");
         assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     }
-    assert_eq!(harness.spawned(), 1);
+    assert_eq!(harness.effects, [connect(known("home", 80), None)]);
 }

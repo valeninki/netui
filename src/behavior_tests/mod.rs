@@ -37,34 +37,30 @@ mod wpa_supplicant_backend;
 use std::net::IpAddr;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use tokio::runtime::{Builder, Runtime};
+use netui_helper::Profile;
 use zbus::OwnedObjectPath;
 
 use crate::{
     app::App,
-    backend::bus::Bus,
-    event::BackendEvent,
-    handle_terminal_event,
+    event::{BackendEvent, Effect},
+    input::handle_terminal_event,
     model::{
-        NetworkInterface, NetworkObjects, OperationalState, WifiNetwork, WifiSecurity, WifiService,
+        ConfigTarget, NetworkInterface, NetworkObjects, OperationalState, WantedProfile,
+        WifiNetwork, WifiSecurity, WifiService,
     },
 };
 
-/// An `App` that can be driven by key presses without reaching any system service.
-///
-/// Key handlers call `tokio::spawn` with tasks that open the real system bus. A
-/// current-thread runtime runs tasks only inside `block_on`, which is never called here,
-/// so those tasks are queued, counted and dropped without running.
+/// An `App` that is driven by key presses. What it wants done is only written down.
 struct Harness {
     app: App,
-    runtime: Runtime,
+    effects: Vec<Effect>,
 }
 
 impl Harness {
     fn new() -> Self {
         Self {
-            app: App::new(Bus::default()),
-            runtime: Builder::new_current_thread().build().expect("test runtime"),
+            app: App::new(),
+            effects: Vec::new(),
         }
     }
 
@@ -75,8 +71,8 @@ impl Harness {
     }
 
     fn event(&mut self, event: Event) {
-        let _guard = self.runtime.enter();
-        handle_terminal_event(&mut self.app, event);
+        let effect = handle_terminal_event(&mut self.app, event);
+        self.effects.extend(effect);
     }
 
     fn press(&mut self, code: KeyCode) {
@@ -89,13 +85,13 @@ impl Harness {
         }
     }
 
-    /// Number of backend tasks the key handlers have spawned so far.
-    fn spawned(&self) -> usize {
-        self.runtime.metrics().num_alive_tasks()
+    fn quits(&self) -> bool {
+        let mut effects = self.effects.iter();
+        effects.any(|effect| matches!(effect, Effect::Quit { .. }))
     }
 
     fn apply(&mut self, event: BackendEvent) {
-        self.app.apply_backend_event(event);
+        self.effects.extend(self.app.apply_backend_event(event));
     }
 
     fn networks(&mut self, networks: Vec<WifiNetwork>) {
@@ -118,10 +114,33 @@ impl Harness {
 /// A list that was read after the last action.
 pub(crate) fn list_networks(app: &mut App, networks: Vec<WifiNetwork>) {
     let actions_seen = *app.actions_ended().borrow();
-    app.apply_backend_event(BackendEvent::WifiNetworksUpdated {
+    let effect = app.apply_backend_event(BackendEvent::WifiNetworksUpdated {
         networks,
         actions_seen,
     });
+    assert_eq!(effect, None);
+}
+
+/// The effect of connecting to a network that nobody has saved a profile for.
+fn connect(network: WifiNetwork, password: Option<&str>) -> Effect {
+    Effect::Connect {
+        wanted: WantedProfile {
+            target: ConfigTarget::Wifi {
+                interface: network.objects.interface.clone(),
+                ssid: network.ssid_bytes.clone(),
+            },
+            profile: Profile::default(),
+            connected: None,
+            kept: None,
+            is_changed: false,
+            is_uncertain: false,
+            may_replace: false,
+            is_chosen: false,
+            elsewhere: None,
+        },
+        network,
+        password: password.map(Into::into),
+    }
 }
 
 /// The path of a made-up object. No test here sends it to a bus.

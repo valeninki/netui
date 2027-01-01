@@ -2,30 +2,17 @@ mod profiles;
 mod status;
 
 use std::{
-    collections::HashMap,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
-use netui_helper::InterfaceName;
+use netui_helper::{DnsOverTlsMode, InterfaceName};
 use ratatui::widgets::ListState;
-use tokio::{
-    sync::{mpsc, watch},
-    task::AbortHandle,
-};
-use zbus::OwnedObjectPath;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
-    backend::{
-        bus::{Bus, Cancel, CancelHandle},
-        resolved::ChangedAdapters,
-        stored,
-        unkept::UnkeptModes,
-    },
-    event::{BackendEvent, KeepQuestion, Source},
-    model::{
-        ConfigError, ConfigTarget, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork,
-    },
+    event::{BackendEvent, Effect, Ending, KeepQuestion, Source},
+    model::{ConfigTarget, Ipv4Method, NetworkId, NetworkInterface, WifiConfig, WifiNetwork},
     secret::Secret,
 };
 
@@ -33,10 +20,6 @@ use self::{
     profiles::{Profiles, SavedProfile},
     status::StatusLine,
 };
-
-pub use self::profiles::WantedProfile;
-
-pub const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// How long a message keeps the footer from showing a scan. Long enough to read it.
 pub const NEWS_DURATION: Duration = Duration::from_secs(5);
@@ -137,21 +120,6 @@ impl ConfigField {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SelectedNetworkAction {
-    Connect {
-        network: WifiNetwork,
-        /// `None` if the user was not asked for one yet.
-        password: Option<Secret>,
-    },
-    Disconnect {
-        network: WifiNetwork,
-    },
-    Forget {
-        network: WifiNetwork,
-    },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePane {
     Wifi,
@@ -171,12 +139,17 @@ enum Connection<'a> {
     Wifi(&'a WifiNetwork),
 }
 
+#[derive(Default)]
+struct RunningAction {
+    /// The user no longer wants it. It goes on until it reports back.
+    is_canceled: bool,
+}
+
+/// What netui shows, and what follows from a key or an event. It does nothing itself: what has to be
+/// done is returned as an [`Effect`].
 pub struct App {
     wifi_networks: Vec<WifiNetwork>,
     interfaces: Vec<NetworkInterface>,
-    bus: Bus,
-    backend_event_tx: mpsc::Sender<BackendEvent>,
-    backend_event_rx: mpsc::Receiver<BackendEvent>,
     /// Kept while its row is missing, so that the selection never passes to another row
     /// by itself, and is back when the row is.
     selected_connection: Option<ConnectionId>,
@@ -188,13 +161,8 @@ pub struct App {
     active_pane: ActivePane,
     wifi_scanning: bool,
     show_ipv6: bool,
-    running_action: Option<CancelHandle>,
+    running_action: Option<RunningAction>,
     actions_ended: watch::Sender<u64>,
-    /// The last connection or disconnection on each adapter. After its action has ended,
-    /// it may still be setting the DNS policy.
-    adapter_tasks: HashMap<OwnedObjectPath, AbortHandle>,
-    changed_adapters: ChangedAdapters,
-    unkept_modes: UnkeptModes,
     input_mode: InputMode,
     /// What was saved and kept.
     profiles: Profiles,
@@ -213,15 +181,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(bus: Bus) -> Self {
-        let (backend_event_tx, backend_event_rx) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
-
+    pub fn new() -> Self {
         Self {
             wifi_networks: Vec::new(),
             interfaces: Vec::new(),
-            bus,
-            backend_event_tx,
-            backend_event_rx,
             selected_connection: None,
             selected_interface: None,
             wifi_list_state: ListState::default(),
@@ -231,9 +194,6 @@ impl App {
             show_ipv6: false,
             running_action: None,
             actions_ended: watch::Sender::new(0),
-            adapter_tasks: HashMap::new(),
-            changed_adapters: ChangedAdapters::default(),
-            unkept_modes: UnkeptModes::default(),
             input_mode: InputMode::Normal,
             profiles: Profiles::default(),
             must_read_again: false,
@@ -246,31 +206,12 @@ impl App {
         }
     }
 
-    pub fn bus(&self) -> Bus {
-        self.bus.clone()
-    }
-
-    pub fn changed_adapters(&self) -> ChangedAdapters {
-        self.changed_adapters.clone()
-    }
-
-    pub fn unkept_modes(&self) -> UnkeptModes {
-        self.unkept_modes.clone()
-    }
-
     pub fn actions_ended(&self) -> watch::Receiver<u64> {
         self.actions_ended.subscribe()
     }
 
-    pub fn backend_event_sender(&self) -> mpsc::Sender<BackendEvent> {
-        self.backend_event_tx.clone()
-    }
-
-    pub async fn recv_backend_event(&mut self) -> Option<BackendEvent> {
-        self.backend_event_rx.recv().await
-    }
-
-    pub fn apply_backend_event(&mut self, event: BackendEvent) {
+    #[must_use]
+    pub fn apply_backend_event(&mut self, event: BackendEvent) -> Option<Effect> {
         match event {
             BackendEvent::WifiScanStateChanged(scanning) => self.wifi_scanning = scanning,
             BackendEvent::WifiTurnedOff => {
@@ -306,7 +247,7 @@ impl App {
                     self.add_log("[Wi-Fi] turned on".into());
                 }
                 if actions_seen != *self.actions_ended.borrow() {
-                    return;
+                    return None;
                 }
                 self.wifi_networks = networks;
                 self.sort_wifi_networks();
@@ -328,9 +269,9 @@ impl App {
                 if self
                     .running_action
                     .as_ref()
-                    .is_none_or(CancelHandle::is_canceled)
+                    .is_none_or(|action| action.is_canceled)
                 {
-                    return;
+                    return None;
                 }
                 self.notify(format!("iwd asks for the password of {}", network.ssid));
                 // At most the log can be open, as for `KeepProfile`.
@@ -370,9 +311,6 @@ impl App {
             BackendEvent::ActionCompleted(result) => {
                 self.close_questions();
                 self.running_action = None;
-                if std::mem::take(&mut self.must_read_again) {
-                    stored::spawn(self.bus.clone(), self.backend_event_tx.clone());
-                }
                 self.profiles.drop_unkept();
                 let action = self.action_number();
                 self.actions_ended.send_modify(|ended| *ended += 1);
@@ -392,6 +330,9 @@ impl App {
                     }
                 }
                 self.should_quit |= self.is_quitting;
+                if std::mem::take(&mut self.must_read_again) {
+                    return Some(Effect::ReadProfiles);
+                }
             }
             BackendEvent::DnsOverTlsSet { action, result } => match result {
                 Ok(status) => {
@@ -409,6 +350,7 @@ impl App {
             BackendEvent::Failed { source, error } => self.fail(source, error),
             BackendEvent::Recovered(source) => self.recover(source),
         }
+        None
     }
 
     fn notify(&mut self, message: impl Into<String>) {
@@ -506,7 +448,9 @@ impl App {
         }
     }
 
-    pub fn toggle_selected_network(&mut self) -> Option<SelectedNetworkAction> {
+    /// Enter in the left pane: asks first if something has to be asked.
+    #[must_use]
+    pub fn toggle_selected_network(&mut self) -> Option<Effect> {
         let network = match self.selected_connection() {
             Some(Connection::Wifi(network)) => network.clone(),
             Some(Connection::Ethernet(_)) => {
@@ -536,10 +480,7 @@ impl App {
 
         if network.is_known() || !network.security.is_secure() {
             self.notify(format!("Connecting to {}...", network.ssid));
-            return Some(SelectedNetworkAction::Connect {
-                network,
-                password: None,
-            });
+            return self.connect(network, None);
         }
 
         self.notify(format!("Enter password for {}", network.ssid));
@@ -549,6 +490,24 @@ impl App {
             answer: None,
         };
         None
+    }
+
+    /// Connects to `network` with the profile that it has to use.
+    #[must_use]
+    pub fn connect(&mut self, network: WifiNetwork, password: Option<Secret>) -> Option<Effect> {
+        match self.profiles.wanted_for(&network) {
+            Ok(wanted) => self.begin(Effect::Connect {
+                network,
+                wanted,
+                password,
+            }),
+            Err(error) => {
+                let message = format!("Error: Not connected: {error}");
+                self.notify_error(message.clone());
+                self.add_log(message);
+                None
+            }
+        }
     }
 
     pub fn show_wired_link_control_unavailable(&mut self) {
@@ -604,8 +563,9 @@ impl App {
     }
 
     /// Enter in the prompt. If the running action has asked, this gives it the passphrase, and it
-    /// goes on connecting. Otherwise it returns the network to connect to, with the passphrase.
-    pub fn submit_password(&mut self) -> Option<(WifiNetwork, Secret)> {
+    /// goes on connecting. Otherwise this connects to the network that the prompt is about.
+    #[must_use]
+    pub fn submit_password(&mut self) -> Option<Effect> {
         let InputMode::Input { typed, answer, .. } = &self.input_mode else {
             return None;
         };
@@ -636,7 +596,7 @@ impl App {
                 let _ = answer.0.try_send(typed);
                 None
             }
-            None => Some((network, typed)),
+            None => self.connect(network, Some(typed)),
         }
     }
 
@@ -653,16 +613,18 @@ impl App {
 
     /// Closes the prompt and wipes what was typed. If the running action has asked, this cancels
     /// it, and the action says what comes of it.
-    pub fn cancel_password_input(&mut self) {
+    #[must_use]
+    pub fn cancel_password_input(&mut self) -> Option<Effect> {
         if !matches!(&self.input_mode, InputMode::Input { .. }) {
-            return;
+            return None;
         }
         if self.action_asks_for_password() {
-            self.cancel_action();
             self.close_password_question();
+            self.cancel_action()
         } else {
             self.input_mode = InputMode::Normal;
             self.notify("Connection canceled");
+            None
         }
     }
 
@@ -705,23 +667,25 @@ impl App {
         self.notify(message);
     }
 
-    pub fn submit_confirmation(&mut self) -> Option<SelectedNetworkAction> {
+    #[must_use]
+    pub fn submit_confirmation(&mut self) -> Option<Effect> {
         let InputMode::Confirm { action, network } = &self.input_mode else {
             return None;
         };
         let (action, network) = (*action, network.clone());
 
         self.input_mode = InputMode::Normal;
-        Some(match action {
+        let effect = match action {
             ConfirmAction::Disconnect => {
                 self.notify(format!("Disconnecting from {}...", network.ssid));
-                SelectedNetworkAction::Disconnect { network }
+                Effect::Disconnect { network }
             }
             ConfirmAction::Forget => {
                 self.notify(format!("Forgetting network {}...", network.ssid));
-                SelectedNetworkAction::Forget { network }
+                Effect::Forget { network }
             }
-        })
+        };
+        self.begin(effect)
     }
 
     pub fn cancel_confirmation(&mut self) {
@@ -805,13 +769,9 @@ impl App {
         self.profiles.config(&ConfigTarget::wifi(network))
     }
 
-    pub fn wanted_profile(&self, network: &WifiNetwork) -> Result<WantedProfile, ConfigError> {
-        self.profiles.wanted_for(network)
-    }
-
-    /// What [`Self::submit_config`] has left to be applied at once, if anything.
-    pub fn profile_to_apply(&self) -> Option<WantedProfile> {
-        self.profiles.to_apply()
+    #[cfg(test)]
+    pub fn wanted_profile(&self, network: &WifiNetwork) -> crate::model::WantedProfile {
+        self.profiles.wanted_for(network).expect("a valid profile")
     }
 
     pub fn is_editing_config(&self) -> bool {
@@ -859,8 +819,6 @@ impl App {
     }
 
     pub fn cycle_edit_dot_mode(&mut self, backwards: bool) {
-        use crate::backend::DnsOverTlsMode;
-
         let Some(config) = self.edit_config_mut() else {
             return;
         };
@@ -895,11 +853,12 @@ impl App {
         networks.find(|network| network.connected && ConfigTarget::wifi(network) == *target)
     }
 
-    /// Whether the profile was accepted. For Ethernet and the network that is connected, it still
-    /// has to be applied, see [`Self::profile_to_apply`].
-    pub fn submit_config(&mut self) -> bool {
+    /// Enter in the editor, which closes if the profile is accepted. For Ethernet and the network
+    /// that is connected, the profile is applied at once.
+    #[must_use]
+    pub fn submit_config(&mut self) -> Option<Effect> {
         let InputMode::Edit { target, config, .. } = &self.input_mode else {
-            return false;
+            return None;
         };
 
         let target = target.clone();
@@ -910,7 +869,7 @@ impl App {
 
         if let Err(error) = config.validate() {
             self.notify_error(format!("Error: {error}"));
-            return false;
+            return None;
         }
 
         self.input_mode = InputMode::Normal;
@@ -921,18 +880,19 @@ impl App {
             self.profiles.save(target, config);
             self.notify(message);
             self.add_log(message.into());
-        } else {
-            self.notify(format!(
-                "Applying the profile of {}...",
-                target.display_name()
-            ));
-            self.profiles.save_once_kept(SavedProfile {
-                target,
-                config,
-                connected,
-            });
+            return None;
         }
-        true
+        self.notify(format!(
+            "Applying the profile of {}...",
+            target.display_name()
+        ));
+        self.profiles.save_once_kept(SavedProfile {
+            target,
+            config,
+            connected,
+        });
+        let wanted = self.profiles.to_apply()?;
+        self.begin(Effect::Apply(wanted))
     }
 
     pub fn cancel_config_edit(&mut self) {
@@ -1019,17 +979,23 @@ impl App {
         self.running_action.is_some()
     }
 
-    /// `None` if something else is still running. Otherwise the caller has to send exactly
-    /// one [`BackendEvent::ActionCompleted`], as [`crate::connect::start_action`] does.
-    pub fn begin_backend_action(&mut self) -> Option<Cancel> {
+    /// Makes netui busy until the next [`BackendEvent::ActionCompleted`], of which an action sends
+    /// exactly one, see [`crate::actions::Actions::start`]. Returns false if something else is still
+    /// running. Then no other action may start.
+    #[must_use]
+    pub fn begin_action(&mut self) -> bool {
         if self.is_busy() {
             self.show_wait_message();
-            return None;
+            return false;
         }
+        self.running_action = Some(RunningAction::default());
+        true
+    }
 
-        let (handle, cancel) = Cancel::new();
-        self.running_action = Some(handle);
-        Some(cancel)
+    /// Returns `action`, which is to be run now, unless another is running.
+    #[must_use]
+    pub fn begin(&mut self, action: Effect) -> Option<Effect> {
+        self.begin_action().then_some(action)
     }
 
     /// Tells the actions apart: how many had ended when the running one began, or else how many
@@ -1040,37 +1006,14 @@ impl App {
 
     /// Asks the running action to stop. It goes on until it reports back, because a new one
     /// could otherwise be hit by what is left of it.
-    pub fn cancel_action(&mut self) {
-        if let Some(action) = &self.running_action
-            && !action.is_canceled()
-        {
-            action.cancel();
-            self.notify("Canceling...");
+    #[must_use]
+    pub fn cancel_action(&mut self) -> Option<Effect> {
+        let action = self.running_action.as_mut()?;
+        if std::mem::replace(&mut action.is_canceled, true) {
+            return None;
         }
-    }
-
-    /// Ends what is left of the previous connection or disconnection on `adapter`, so that
-    /// its DNS policy cannot replace the one that `task` sets.
-    pub fn replace_adapter_task(&mut self, adapter: OwnedObjectPath, task: AbortHandle) {
-        // Its action has ended, or `task` could not have started. What is left is the policy.
-        if let Some(previous) = self.adapter_tasks.insert(adapter, task)
-            && !previous.is_finished()
-        {
-            previous.abort();
-            self.add_log("[DNS] Stopped waiting for DoT because of a new action".into());
-        }
-    }
-
-    /// The last connection or disconnection on `adapter`, see [`Self::replace_adapter_task`].
-    pub fn adapter_task(&self, adapter: &OwnedObjectPath) -> Option<AbortHandle> {
-        self.adapter_tasks.get(adapter).cloned()
-    }
-
-    /// The same for every other adapter.
-    pub fn other_adapter_tasks(&self, adapter: &OwnedObjectPath) -> Vec<AbortHandle> {
-        let tasks = self.adapter_tasks.iter();
-        let others = tasks.filter(|(other, _)| *other != adapter);
-        others.map(|(_, task)| task.clone()).collect()
+        self.notify("Canceling...");
+        Some(Effect::Cancel)
     }
 
     pub fn show_wait_message(&mut self) {
@@ -1081,34 +1024,32 @@ impl App {
         self.should_quit
     }
 
-    /// Quits, but not before a mode on trial is kept or undone. On a link that networkd does not
-    /// manage, nobody else would undo it.
-    pub fn quit(&mut self) {
-        if !self.unkept_modes.close() {
-            self.should_quit = true;
-            return;
+    /// What has come of [`Effect::Quit`]. netui does not quit before a mode on trial is kept or
+    /// undone. On a link that networkd does not manage, nobody else would undo it.
+    pub fn quit(&mut self, ending: Ending) {
+        match ending {
+            Ending::Now { last_words } => {
+                self.should_quit = true;
+                // A `q` right after the second Ctrl-C has nothing to say, and must not hide what that
+                // one had.
+                self.last_words = last_words.or(self.last_words.take());
+            }
+            Ending::OnceUndone if self.is_quitting => {}
+            Ending::OnceUndone => {
+                self.is_quitting = true;
+                // Does nothing if the user has just answered. That answer still counts.
+                self.answer_keep_question(false);
+                if let Some(action) = &mut self.running_action {
+                    action.is_canceled = true;
+                }
+                self.notify("Quitting once the DoT mode is undone. Ctrl-C quits at once");
+            }
         }
-        if self.is_quitting {
-            return;
-        }
-        self.is_quitting = true;
-        // Does nothing if the user has just answered. That answer still counts.
-        self.answer_keep_question(false);
-        if let Some(action) = &self.running_action {
-            action.cancel();
-        }
-        self.notify("Quitting once the DoT mode is undone. Ctrl-C quits at once");
     }
 
     /// Whether netui still waits for something before it quits.
     pub fn is_quitting(&self) -> bool {
         self.is_quitting
-    }
-
-    /// Does not wait any longer. The next start of netui does what is left.
-    pub fn quit_at_once(&mut self) {
-        self.should_quit = true;
-        self.last_words = self.unkept_modes.left_behind();
     }
 
     /// What the user has to know after netui has ended. To be asked once it should quit.
@@ -1264,11 +1205,11 @@ fn previous_config_field(field: ConfigField, method: Ipv4Method) -> ConfigField 
 
 #[cfg(test)]
 mod tests {
+    use netui_helper::DnsOverTlsMode;
     use tokio::sync::mpsc;
 
     use super::{Answer, App, ConfigField};
     use crate::{
-        backend::{DnsOverTlsMode, bus::Bus},
         behavior_tests::{known, list_networks, open},
         event::{BackendEvent, Source},
         model::{ConfigTarget, Ipv4Method, WifiConfig},
@@ -1323,7 +1264,7 @@ mod tests {
 
     #[test]
     fn unknown_wifi_profiles_open_with_dhcp_defaults() {
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
         list_networks(&mut app, vec![open("guest", 80)]);
 
         assert_eq!(
@@ -1340,7 +1281,7 @@ mod tests {
 
     #[test]
     fn profile_edits_are_stored_in_the_session() {
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
         list_networks(&mut app, vec![known("saved", 80)]);
 
         app.begin_config_edit();
@@ -1353,7 +1294,7 @@ mod tests {
         for character in "192.0.2.1".chars() {
             app.push_input_character(character);
         }
-        assert!(app.submit_config());
+        assert_eq!(app.submit_config(), None);
         assert_eq!(
             app.status_message(),
             "Profile saved, not in use until you connect again"
@@ -1366,7 +1307,7 @@ mod tests {
 
     #[test]
     fn eduroam_defaults_to_dhcp_with_dot_disabled() {
-        let app = App::new(Bus::default());
+        let app = App::new();
         let config = app.wifi_config(&known("EDUROAM", 80));
 
         assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
@@ -1375,10 +1316,10 @@ mod tests {
 
     #[test]
     fn wifi_turning_off_preserves_wired_connections_without_an_error() {
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
         list_networks(&mut app, vec![open("guest", 80)]);
 
-        app.apply_backend_event(BackendEvent::WifiTurnedOff);
+        assert_eq!(app.apply_backend_event(BackendEvent::WifiTurnedOff), None);
 
         assert!(app.wifi_networks().is_empty());
         assert!(!app.status_is_error());
@@ -1389,15 +1330,19 @@ mod tests {
     fn every_log_entry_is_sanitized() {
         const HOSTILE: &str = "a\u{1b}]0;owned\u{7}\n\u{9b}2J\u{202e}b";
         const SHOWN: &str = "a�]0;owned���2J�b";
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
 
-        app.apply_backend_event(BackendEvent::ActionCompleted(Ok(HOSTILE.into())));
-        app.apply_backend_event(BackendEvent::ActionCompleted(Err(HOSTILE.into())));
-        app.apply_backend_event(BackendEvent::Failed {
-            source: Source::Networkd,
-            error: HOSTILE.into(),
-        });
-        app.apply_backend_event(BackendEvent::Log(HOSTILE.into()));
+        for event in [
+            BackendEvent::ActionCompleted(Ok(HOSTILE.into())),
+            BackendEvent::ActionCompleted(Err(HOSTILE.into())),
+            BackendEvent::Failed {
+                source: Source::Networkd,
+                error: HOSTILE.into(),
+            },
+            BackendEvent::Log(HOSTILE.into()),
+        ] {
+            assert_eq!(app.apply_backend_event(event), None);
+        }
 
         let error = format!("Error: {SHOWN}");
         let failure = format!("[networkd] {error}");
@@ -1409,7 +1354,7 @@ mod tests {
 
     #[test]
     fn toggling_ipv6_updates_the_status_message() {
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
 
         assert!(!app.show_ipv6());
         app.toggle_show_ipv6();

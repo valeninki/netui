@@ -19,9 +19,9 @@ use super::{
     unkept::{GLOBAL, OFF, someone_sets, unmanaged},
 };
 use crate::{
-    app::{App, InputMode},
+    Netui,
+    app::InputMode,
     event::{BackendEvent, KeepQuestion},
-    handle_terminal_event,
 };
 
 const APPLY: &str = "Apply home, connected to home";
@@ -78,9 +78,14 @@ async fn until_action_ends(session: &mut Session) {
 
 /// What the editor shows. Closes it again.
 fn shown(session: &mut Session) -> Profile {
-    let target = session.app.begin_config_edit().expect("a row");
+    let target = session.netui.app.begin_config_edit().expect("a row");
     assert_eq!(target.display_name(), "home");
-    let profile = session.app.edit_config().profile().expect("a profile");
+    let profile = session
+        .netui
+        .app
+        .edit_config()
+        .profile()
+        .expect("a profile");
     session.press(KeyCode::Esc);
     profile
 }
@@ -137,9 +142,14 @@ async fn the_profile_of_a_network_that_is_not_connected_waits_for_the_next_conne
 
     let saved = "Profile saved, not in use until you connect again";
     assert_eq!(session.status(), (saved, false));
-    assert!(!session.app.is_busy());
-    session.app.begin_config_edit().expect("a row");
-    let shown = session.app.edit_config().profile().expect("a profile");
+    assert!(!session.netui.app.is_busy());
+    session.netui.app.begin_config_edit().expect("a row");
+    let shown = session
+        .netui
+        .app
+        .edit_config()
+        .profile()
+        .expect("a profile");
     assert_eq!(shown, STRICT.profile());
     session.press(KeyCode::Esc);
     session.assert_no_more_events().await;
@@ -343,7 +353,7 @@ async fn a_profile_that_the_helper_does_not_apply_leaves_the_one_before() {
         } else {
             save_and_keep(&mut session, SERVERS).await;
         }
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 
     let mut session = at_home(Setup::default(), None).await;
@@ -402,7 +412,7 @@ async fn an_address_that_iwd_would_set_too_is_refused() {
             assert_eq!(shown(&mut session), Profile::default());
 
             save_and_keep(&mut session, STRICT).await;
-            assert!(!session.app.status_is_error());
+            assert!(!session.netui.app.status_is_error());
         }
     }
 }
@@ -533,10 +543,10 @@ async fn quitting_undoes_the_profile_first() {
     // Nobody else would do it.
     let mut session = at_home(unmanaged(), None).await;
     save_until_asked(&mut session, OFF).await;
-    handle_terminal_event(&mut session.app, control_c());
-    assert!(!session.app.should_quit());
+    session.netui.handle_terminal_event(control_c());
+    assert!(!session.netui.app.should_quit());
     until_action_ends(&mut session).await;
-    assert!(session.app.should_quit());
+    assert!(session.netui.app.should_quit());
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
     assert_eq!(session.private.read(MARKER), "");
     assert_same_connection(&session);
@@ -544,9 +554,9 @@ async fn quitting_undoes_the_profile_first() {
     // The helper does it.
     let mut session = at_home(Setup::default(), Script::default()).await;
     save_until_asked(&mut session, EVERYTHING).await;
-    handle_terminal_event(&mut session.app, control_c());
-    assert!(session.app.should_quit());
-    session.app = App::new(session.app.bus());
+    session.netui.handle_terminal_event(control_c());
+    assert!(session.netui.app.should_quit());
+    session.netui = Netui::new(session.netui.actions.bus.clone());
     soon("the helper undoes it", || !session.helper().has_trial()).await;
     assert_eq!(session.profile_of("home"), None);
 }
@@ -585,7 +595,7 @@ async fn a_reset_that_is_still_running_comes_first() {
 
     // Not the mode of the other network.
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +815,10 @@ async fn a_netui_that_ends_does_not_set_that_mode_either() {
             session.iwd.silence("GetManagedObjects");
         }
         let marker = session.private.read(MARKER);
-        let (unkept, bus) = (session.app.unkept_modes(), session.app.bus());
+        let (unkept, bus) = (
+            session.netui.actions.unkept.clone(),
+            session.netui.actions.bus.clone(),
+        );
 
         // On a signal.
         let undone = tokio::task::spawn_blocking(move || unkept.undo_at_once(&bus)).await;
@@ -917,7 +930,10 @@ async fn so_does_a_netui_that_ends_and_the_next_one() {
         unclear.begin(&session).await;
 
         // On a signal.
-        let (unkept, bus) = (session.app.unkept_modes(), session.app.bus());
+        let (unkept, bus) = (
+            session.netui.actions.unkept.clone(),
+            session.netui.actions.bus.clone(),
+        );
         let undone = tokio::task::spawn_blocking(move || unkept.undo_at_once(&bus)).await;
         assert_eq!(undone.expect("no panic"), None);
         assert_eq!(session.dns.mode_in_use(), "no", "{unclear:?}");
@@ -1165,7 +1181,7 @@ async fn the_next_connection_does_not_try_defaults_that_nobody_has_chosen() {
             session.press(KeyCode::Char(key));
         }
         until_action_ends(&mut session).await;
-        assert!(session.app.status_is_error());
+        assert!(session.netui.app.status_is_error());
         session.helper().change(|now| *now = Script::default());
         let calls = session.helper().calls();
 
@@ -1183,7 +1199,7 @@ async fn the_next_connection_does_not_try_defaults_that_nobody_has_chosen() {
         session.save("home", DEFAULTS);
         session.connect_and_keep("home").await;
         assert_eq!(session.profile_of("home"), None);
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 }
 
@@ -1350,8 +1366,13 @@ async fn eduroam_keeps_the_defaults_that_were_chosen_for_it() {
     answer(&mut session, KeyCode::Char('y')).await;
     assert_eq!(session.profile_of("eduroam"), None);
 
-    session.app.begin_config_edit().expect("a row");
-    let shown = session.app.edit_config().profile().expect("a profile");
+    session.netui.app.begin_config_edit().expect("a row");
+    let shown = session
+        .netui
+        .app
+        .edit_config()
+        .profile()
+        .expect("a profile");
     assert_eq!(shown, Profile::default());
     session.press(KeyCode::Esc);
     session.disconnect("eduroam").await;
@@ -1500,22 +1521,22 @@ async fn a_network_of_wpa_supplicant_gets_no_profile() {
         key_mgmt: &["wpa-psk"],
     };
     let _mock = MockWpaSupplicant::start(&bus, vec![(vec![home], Vec::new())]).await;
-    let mut app = App::new(bus.bus(TIMEOUTS));
-    let mut networks = listed(&app.bus()).await;
+    let mut netui = Netui::new(bus.bus(TIMEOUTS));
+    let mut networks = listed(&netui.actions.bus).await;
     networks[0].connected = true;
-    list_networks(&mut app, networks);
+    list_networks(&mut netui.app, networks);
 
-    app.begin_config_edit().expect("a row");
-    app.cycle_edit_dot_mode(false);
-    handle_terminal_event(&mut app, Event::Key(KeyEvent::from(KeyCode::Enter)));
-    while app.is_busy() {
-        let event = app.recv_backend_event().await.expect("an event");
-        app.apply_backend_event(event);
+    netui.app.begin_config_edit().expect("a row");
+    netui.app.cycle_edit_dot_mode(false);
+    netui.handle_terminal_event(Event::Key(KeyEvent::from(KeyCode::Enter)));
+    while netui.app.is_busy() {
+        let event = netui.recv_backend_event().await.expect("an event");
+        netui.apply_backend_event(event);
     }
 
     let refused = "Error: Profile of home not applied: backend operation is not available: netui \
                    needs iwd for the profiles of networks, and this one is connected through \
                    wpa_supplicant. Wi-Fi home";
-    assert_eq!(app.status_message(), refused);
-    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert_eq!(netui.app.status_message(), refused);
+    assert_eq!(netui.app.input_mode(), &InputMode::Normal);
 }

@@ -28,14 +28,14 @@ use super::{
     session::{DEFAULTS, STRICT, Session, Settings, TIMEOUTS, listed, soon},
 };
 use crate::{
-    app::{App, InputMode},
+    Netui,
+    app::InputMode,
     backend::{
         DnsOverTlsMode,
         bus::{Bus, Timeouts},
     },
-    connect::{start_connection, undo_leftovers},
     event::BackendEvent,
-    handle_terminal_event, run_app, terminal,
+    run_app, terminal,
 };
 
 pub const OFF: Settings = Settings {
@@ -88,8 +88,8 @@ impl Session {
 
     /// As at the start of netui, after [`Session::restart`].
     pub async fn clean_up(&mut self) {
-        undo_leftovers(&mut self.app);
-        assert!(self.app.is_busy(), "nothing was left behind");
+        self.netui.undo_leftovers();
+        assert!(self.netui.app.is_busy(), "nothing was left behind");
         self.until_action_ends().await;
     }
 
@@ -184,7 +184,7 @@ async fn a_mode_that_could_not_be_undone_is_not_what_was_there_before() {
     session.connect_until_asked("home").await;
     session.dns.set_polkit(Polkit::Denies);
     session.undo().await;
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     assert_eq!(session.dns.mode_in_use(), "no");
 
     // Refused, so what is left behind stays the same.
@@ -225,14 +225,15 @@ fn run_netui(
     mut keys: impl FnMut() -> Option<Event> + Send,
 ) -> Option<Option<String>> {
     let network = session.network("home");
-    let next = App::new(session.app.bus());
-    let mut app = std::mem::replace(&mut session.app, next);
+    let next = Netui::new(session.netui.actions.bus.clone());
+    let mut netui = std::mem::replace(&mut session.netui, next);
     std::thread::scope(|scope| {
         let screen = scope.spawn(move || {
             Runtime::new().expect("a runtime").block_on(async move {
-                start_connection(&mut app, network, None);
+                let effect = netui.app.connect(network, None);
+                netui.run(effect);
                 let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
-                let quit = run_app(&mut terminal, app, || Ok(keys()));
+                let quit = run_app(&mut terminal, &mut netui, || Ok(keys()));
                 let quit = tokio::time::timeout(limit, quit).await;
                 quit.ok().map(|result| result.expect("a working terminal"))
             })
@@ -331,11 +332,11 @@ async fn an_answer_just_before_quitting_still_counts() {
     session.connect_until_asked("home").await;
 
     session.press(KeyCode::Char('y'));
-    handle_terminal_event(&mut session.app, control_c());
+    session.netui.handle_terminal_event(control_c());
     session.until_action_ends().await;
 
-    assert!(session.app.should_quit());
-    assert_eq!(session.app.take_last_words(), None);
+    assert!(session.netui.app.should_quit());
+    assert_eq!(session.netui.app.take_last_words(), None);
     assert_eq!(session.dns.mode_in_use(), "no");
     session.assert_nothing_is_left();
 }
@@ -344,14 +345,14 @@ async fn an_answer_just_before_quitting_still_counts() {
 async fn netui_does_not_wait_if_there_is_nothing_to_undo() {
     let mut session = Session::with_home(unmanaged(), None, OFF).await;
     session.connect_and_keep("home").await;
-    handle_terminal_event(&mut session.app, control_c());
-    assert!(session.app.should_quit());
+    session.netui.handle_terminal_event(control_c());
+    assert!(session.netui.app.should_quit());
 
     // The mode is not set yet, and must not be set any more.
     let mut session = Session::with_home(unmanaged(), None, OFF).await;
     session.start_connection("home");
-    handle_terminal_event(&mut session.app, control_c());
-    assert!(session.app.should_quit());
+    session.netui.handle_terminal_event(control_c());
+    assert!(session.netui.app.should_quit());
     session.until_action_ends().await;
     assert!(session.dns.calls().is_empty());
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
@@ -363,12 +364,12 @@ async fn a_failed_undo_is_told_after_quitting() {
     session.connect_until_asked("home").await;
     session.dns.set_polkit(Polkit::Denies);
 
-    handle_terminal_event(&mut session.app, control_c());
-    assert!(!session.app.should_quit());
+    session.netui.handle_terminal_event(control_c());
+    assert!(!session.netui.app.should_quit());
     session.until_action_ends().await;
 
-    assert!(session.app.should_quit());
-    let last_words = session.app.take_last_words().expect("a problem");
+    assert!(session.netui.app.should_quit());
+    let last_words = session.netui.app.take_last_words().expect("a problem");
     assert!(
         last_words.contains("Not confirmed that the profile was undone"),
         "{last_words}"
@@ -548,7 +549,7 @@ async fn nobody_is_asked_again_if_the_global_mode_is_the_same() {
 
     session.connect("home").await;
 
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     assert_eq!(session.dns.calls().len(), 1);
 }
 
@@ -572,7 +573,7 @@ async fn a_mode_that_is_set_just_after_the_time_limit_is_undone() {
     someone_sets(&session.private, "no").await;
     session.until_action_ends().await;
 
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
 }
 
@@ -599,18 +600,19 @@ fn netui_in_a_process_of_its_own() {
 
     // As in `main`. Undoing a mode has to work in a process that is not dumpable.
     set_dumpable_behavior(DumpableBehavior::NotDumpable).expect("no core dumps");
-    let mut app = App::new(bus.clone());
-    let unkept = app.unkept_modes();
+    let mut netui = Netui::new(bus.clone());
+    let unkept = netui.actions.unkept.clone();
     terminal::handle_panics_and_signals(move || unkept.undo_at_once(&bus)).expect("handlers");
     Runtime::new().expect("a runtime").block_on(async {
-        let networks = listed(&app.bus()).await;
-        list_networks(&mut app, networks.clone());
+        let networks = listed(&netui.actions.bus).await;
+        list_networks(&mut netui.app, networks.clone());
         // Its mode is Off without a saved profile.
         let eduroam = networks.into_iter().find(|row| row.ssid == "eduroam");
-        start_connection(&mut app, eduroam.expect("eduroam"), None);
-        while !matches!(app.input_mode(), InputMode::Keep { .. }) {
-            let event = app.recv_backend_event().await.expect("an event");
-            app.apply_backend_event(event);
+        let effect = netui.app.connect(eduroam.expect("eduroam"), None);
+        netui.run(effect);
+        while !matches!(netui.app.input_mode(), InputMode::Keep { .. }) {
+            let event = netui.recv_backend_event().await.expect("an event");
+            netui.apply_backend_event(event);
         }
         println!("asked");
         match end.as_str() {
@@ -730,8 +732,8 @@ async fn the_next_netui_undoes_the_mode_of_one_that_was_killed() {
     session.assert_nothing_is_left();
     // Only once.
     session.restart();
-    undo_leftovers(&mut session.app);
-    assert!(!session.app.is_busy());
+    session.netui.undo_leftovers();
+    assert!(!session.netui.app.is_busy());
 }
 
 /// Back to the mode before, as when netui does it itself.
@@ -752,8 +754,8 @@ async fn the_mode_of_a_netui_that_is_still_running_is_left_alone() {
     let mut session = Session::with_home(unmanaged(), None, STRICT).await;
     let mut other = start_asking(&session).await;
 
-    undo_leftovers(&mut session.app);
-    assert!(!session.app.is_busy());
+    session.netui.undo_leftovers();
+    assert!(!session.netui.app.is_busy());
     // Two of them could not know what to go back to.
     session.connect("home").await;
     let shown = "Error: DoT not set to strict: backend operation is not available: another netui \
@@ -802,11 +804,11 @@ async fn cleaning_up_can_fail_or_be_canceled_and_is_tried_again() {
 
     session.dns.set_polkit(Polkit::Waits);
     session.restart();
-    undo_leftovers(&mut session.app);
+    session.netui.undo_leftovers();
     session.press(KeyCode::Esc);
     session.until_action_ends().await;
-    assert!(session.app.status_message().contains("canceled"));
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_message().contains("canceled"));
+    assert!(session.netui.app.status_is_error());
 
     session.dns.set_polkit(Polkit::Allows);
     session.restart();
@@ -823,7 +825,7 @@ async fn an_unanswered_question_leaves_a_marker() {
     };
     let mut session = Session::with_home(setup, None, OFF).await;
     session.connect("home").await;
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     session.dns.set_polkit(Polkit::Allows);
     someone_sets(&session.private, "no").await;
 
@@ -871,9 +873,9 @@ async fn a_damaged_marker_changes_nothing() {
         session.private.write(MARKER, text);
         someone_sets(&session.private, "no").await;
 
-        undo_leftovers(&mut session.app);
+        session.netui.undo_leftovers();
 
-        assert!(!session.app.is_busy(), "{text}");
+        assert!(!session.netui.app.is_busy(), "{text}");
         assert_eq!(session.dns.mode_in_use(), "no");
     }
 }
@@ -898,5 +900,11 @@ async fn netui_says_so_if_it_cannot_leave_a_marker() {
     assert_eq!(session.status(), (kept, false));
     let warning = "[DNS] After a restart, netui will not reset the DoT mode of wlan3 for other \
                    networks: ";
-    assert!(session.app.logs().any(|entry| entry.starts_with(warning)));
+    assert!(
+        session
+            .netui
+            .app
+            .logs()
+            .any(|entry| entry.starts_with(warning))
+    );
 }

@@ -7,10 +7,9 @@
 
 use netui_helper::{DnsOverTlsMode, Link, Profile};
 use tokio::{sync::mpsc, task::AbortHandle};
-use zbus::OwnedObjectPath;
 
 use crate::{
-    app::App,
+    actions::{Actions, Done},
     apply::{
         Applier, Removal, Status, cannot_apply, dns_pending_message, finished, links_with_profile,
         mode_not_set, remove_profile, undo_failed,
@@ -28,69 +27,26 @@ use crate::{
         unkept::{UnkeptModes, forget_leftover, is_on_trial, leftovers},
     },
     event::BackendEvent,
-    model::{WifiNetwork, WifiService},
+    model::{WantedProfile, WifiNetwork, WifiService},
     secret::Secret,
 };
 
-/// How an action ended.
-pub struct Done {
-    pub status: Status,
-    /// Only a DoT reset. It runs after the status, and a new action on the adapter ends it.
-    pub then: Option<Reset>,
-}
-
-impl From<Status> for Done {
-    fn from(status: Status) -> Self {
-        Self { status, then: None }
-    }
-}
-
-/// Starts the action that `work` does, unless another is running. This sends its only
-/// [`BackendEvent::ActionCompleted`], whatever `work` returns, and then runs the reset. With
-/// `adapter`, the task is the last one on that adapter, see [`App::replace_adapter_task`].
-pub fn start_action<F>(
-    app: &mut App,
-    adapter: Option<OwnedObjectPath>,
-    work: impl FnOnce(Cancel) -> F,
-) where
-    F: Future<Output = Done> + Send + 'static,
-{
-    let Some(cancel) = app.begin_backend_action() else {
-        return;
-    };
-    let action = app.action_number();
-    let events = app.backend_event_sender();
-    let work = work(cancel);
-
-    let task = tokio::spawn(async move {
-        let Done { status, then } = work.await;
-        // Nothing may be on trial any more, because the next action can start now.
-        let _ = events.send(BackendEvent::ActionCompleted(status)).await;
-        if let Some(reset) = then {
-            reset.run(action, &events).await;
-        }
-    });
-    if let Some(adapter) = adapter {
-        app.replace_adapter_task(adapter, task.abort_handle());
-    }
-}
-
 /// Without `password`, the user is asked for it if iwd wants one.
-pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Secret>) {
-    let wanted = app.wanted_profile(&network);
-    let (bus, events) = (app.bus(), app.backend_event_sender());
-    let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
+pub fn start_connection(
+    actions: &mut Actions,
+    network: WifiNetwork,
+    wanted: WantedProfile,
+    password: Option<Secret>,
+) {
+    let (bus, events) = (actions.bus.clone(), actions.events.clone());
+    let (changed, unkept) = (actions.changed.clone(), actions.unkept.clone());
     let adapter = network.objects.adapter.clone();
     let passphrase = match password {
         Some(password) => Passphrase::Typed(password),
         None => Passphrase::Ask(events.clone()),
     };
 
-    start_action(app, Some(adapter), move |mut cancel| async move {
-        let wanted = match wanted {
-            Ok(wanted) => wanted,
-            Err(error) => return Done::from(Err(format!("Not connected: {error}"))),
-        };
+    actions.start(Some(adapter), move |mut cancel| async move {
         let mut connection = Connection {
             applier: Applier {
                 bus,
@@ -128,12 +84,12 @@ pub fn start_connection(app: &mut App, network: WifiNetwork, password: Option<Se
     });
 }
 
-pub fn start_disconnection(app: &mut App, network: WifiNetwork) {
-    let bus = app.bus();
-    let changed = app.changed_adapters();
+pub fn start_disconnection(actions: &mut Actions, network: WifiNetwork) {
+    let bus = actions.bus.clone();
+    let changed = actions.changed.clone();
     let adapter = network.objects.adapter.clone();
 
-    start_action(app, Some(adapter), move |mut cancel| async move {
+    actions.start(Some(adapter), move |mut cancel| async move {
         let result = disconnect_network(&bus, &network, &mut cancel).await;
         let disconnected = result.is_ok();
         let outcome = format!("Disconnected from {}", network.ssid);
@@ -164,32 +120,32 @@ pub fn start_disconnection(app: &mut App, network: WifiNetwork) {
 }
 
 /// Forgets `network`, and then takes out of use what netui has kept for it.
-pub fn start_forgetting(app: &mut App, network: WifiNetwork) {
+pub fn start_forgetting(actions: &mut Actions, network: WifiNetwork) {
     let adapter = &network.objects.adapter;
     let forgetting = Forgetting {
-        bus: app.bus(),
-        events: app.backend_event_sender(),
-        changed: app.changed_adapters(),
-        earlier: app.adapter_task(adapter),
-        earlier_elsewhere: app.other_adapter_tasks(adapter),
+        bus: actions.bus.clone(),
+        events: actions.events.clone(),
+        changed: actions.changed.clone(),
+        earlier: actions.adapter_task(adapter),
+        earlier_elsewhere: actions.other_adapter_tasks(adapter),
         network,
     };
-    start_action(app, None, move |mut cancel| async move {
+    actions.start(None, move |mut cancel| async move {
         Done::from(forgetting.run(&mut cancel).await)
     });
 }
 
 /// Undoes what an earlier netui had on trial when it crashed or was killed. To be called before
-/// anything else can change the links.
-pub fn undo_leftovers(app: &mut App) {
-    let bus = app.bus();
+/// anything else can change the links. Returns whether there is something, and so an action.
+pub fn start_undoing_leftovers(actions: &mut Actions) -> bool {
+    let bus = actions.bus.clone();
     let leftovers = leftovers(&bus);
     if leftovers.is_empty() {
-        return;
+        return false;
     }
-    let events = app.backend_event_sender();
+    let events = actions.events.clone();
 
-    start_action(app, None, move |mut cancel| async move {
+    actions.start(None, move |mut cancel| async move {
         let mut done = Vec::new();
         let mut failed = Vec::new();
         for leftover in leftovers {
@@ -214,6 +170,7 @@ pub fn undo_leftovers(app: &mut App) {
         let text = failed.join(". ");
         Done::from(if is_undone { Ok(text) } else { Err(text) })
     });
+    true
 }
 
 /// Whether the adapter of `network` has a mode that this netui or an earlier one has set, or may
@@ -235,7 +192,7 @@ pub struct Reset {
 
 impl Reset {
     /// `action` is the number of the action that has ended.
-    async fn run(self, action: u64, events: &mpsc::Sender<BackendEvent>) {
+    pub async fn run(self, action: u64, events: &mpsc::Sender<BackendEvent>) {
         let Self {
             bus,
             changed,

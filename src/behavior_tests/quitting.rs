@@ -6,7 +6,8 @@
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    net::Shutdown,
+    os::unix::{net::UnixStream, process::ExitStatusExt},
     process::{Child, ExitStatus},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -20,6 +21,7 @@ use rustix::{
 };
 
 use super::{
+    Harness,
     hangup::{self, start_netui},
     mock_bus::{dns::Polkit, dns::Setup, iwd::Radio},
     session::{Session, TIMEOUTS, soon},
@@ -27,14 +29,17 @@ use super::{
         GLOBAL, MARKER, OFF, UNDONE, control_c, patient_session, soon_or_later, unmanaged, wait_for,
     },
 };
-use crate::{app::InputMode, connect::undo_leftovers, event::BackendEvent, handle_terminal_event};
+use crate::{
+    app::InputMode,
+    event::{BackendEvent, Effect, Ending},
+};
 
 const WAITING: &str = "Quitting once the DoT mode is undone. Ctrl-C quits at once";
 const SET_AND_UNDONE: [&str; 2] = [r#"resolved "no""#, r#"resolved """#];
 
 impl Session {
     fn press_control_c(&mut self) {
-        handle_terminal_event(&mut self.app, control_c());
+        self.netui.handle_terminal_event(control_c());
     }
 
     /// Waits for the status without applying it, as if netui had not looked yet.
@@ -56,6 +61,35 @@ fn slow_check() -> Setup {
 // Quitting
 // ---------------------------------------------------------------------------
 
+/// Whether there is something to wait for is not up to `App`.
+#[test]
+fn only_a_second_control_c_asks_to_quit_at_once() {
+    let wait = || Effect::Quit { at_once: false };
+    let mut harness = Harness::new();
+    harness.event(control_c());
+    assert!(!harness.app.should_quit() && !harness.app.is_quitting());
+    harness.app.quit(Ending::OnceUndone);
+    assert!(!harness.app.should_quit());
+    // Asking again changes nothing, not even the footer.
+    harness.app.show_wait_message();
+    harness.app.quit(Ending::OnceUndone);
+    assert_eq!(harness.app.status_message(), "Please wait...");
+
+    harness.press(KeyCode::Char('q'));
+    harness.event(control_c());
+    let at_once = Effect::Quit { at_once: true };
+    assert_eq!(harness.effects, [wait(), wait(), at_once]);
+
+    let last_words = || Some("not undone".to_owned());
+    harness.app.quit(Ending::Now {
+        last_words: last_words(),
+    });
+    assert!(harness.app.should_quit());
+    // Another `q` in the same tick.
+    harness.app.quit(Ending::Now { last_words: None });
+    assert_eq!(harness.app.take_last_words(), last_words());
+}
+
 /// Only Ctrl-C gives up the undo.
 #[tokio::test]
 async fn other_keys_do_not_hurry_netui_while_it_undoes_the_mode() {
@@ -63,18 +97,18 @@ async fn other_keys_do_not_hurry_netui_while_it_undoes_the_mode() {
     session.connect_until_asked("home").await;
 
     session.press_control_c();
-    assert_eq!(session.app.input_mode(), &InputMode::Normal);
+    assert_eq!(session.netui.app.input_mode(), &InputMode::Normal);
     for code in [KeyCode::Char('q'), KeyCode::Esc] {
         session.press(code);
-        assert!(!session.app.should_quit(), "{code:?}");
+        assert!(!session.netui.app.should_quit(), "{code:?}");
         assert_eq!(session.status(), (WAITING, false), "{code:?}");
     }
     session.press(KeyCode::Enter);
     assert_eq!(session.status(), ("Please wait...", false));
     session.until_action_ends().await;
 
-    assert!(session.app.should_quit());
-    assert_eq!(session.app.take_last_words(), None);
+    assert!(session.netui.app.should_quit());
+    assert_eq!(session.netui.app.take_last_words(), None);
     assert_eq!(session.dns.calls(), SET_AND_UNDONE);
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
     session.assert_nothing_is_left();
@@ -90,13 +124,13 @@ async fn quitting_from_the_log_undoes_the_mode_too() {
 
     session.press(KeyCode::Char('q'));
 
-    assert!(!session.app.should_quit());
-    assert!(session.app.is_quitting());
+    assert!(!session.netui.app.should_quit());
+    assert!(session.netui.app.is_quitting());
     session
         .apply_until(|event| matches!(event, BackendEvent::ActionCompleted(_)))
         .await;
-    assert!(session.app.should_quit());
-    assert_eq!(session.app.take_last_words(), None);
+    assert!(session.netui.app.should_quit());
+    assert_eq!(session.netui.app.take_last_words(), None);
     assert_eq!(session.dns.calls(), SET_AND_UNDONE);
     session.assert_nothing_is_left();
 }
@@ -109,12 +143,12 @@ async fn a_second_q_quits_as_soon_as_the_mode_is_undone() {
     session.press_control_c();
     soon("undone", || session.dns.calls().len() == 2).await;
     tokio::time::sleep(TIMEOUTS.settle * 2).await;
-    assert!(!session.app.should_quit());
+    assert!(!session.netui.app.should_quit());
 
     session.press(KeyCode::Char('q'));
 
-    assert!(session.app.should_quit());
-    assert_eq!(session.app.take_last_words(), None);
+    assert!(session.netui.app.should_quit());
+    assert_eq!(session.netui.app.take_last_words(), None);
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
 }
 
@@ -127,13 +161,13 @@ async fn quitting_does_not_wait_for_what_an_earlier_netui_has_left() {
     session.undo().await;
     session.dns.set_polkit(Polkit::Waits);
     session.restart();
-    undo_leftovers(&mut session.app);
-    assert!(session.app.is_busy());
+    session.netui.undo_leftovers();
+    assert!(session.netui.app.is_busy());
 
     session.press_control_c();
 
-    assert!(session.app.should_quit());
-    assert_eq!(session.app.take_last_words(), None);
+    assert!(session.netui.app.should_quit());
+    assert_eq!(session.netui.app.take_last_words(), None);
     assert_ne!(session.private.read(MARKER), "");
 }
 
@@ -152,7 +186,7 @@ async fn escape_while_the_mode_is_checked_undoes_it_and_netui_goes_on() {
     session.until_action_ends().await;
 
     assert_eq!(session.status(), UNDONE);
-    assert!(!session.app.should_quit() && !session.app.is_quitting());
+    assert!(!session.netui.app.should_quit() && !session.netui.app.is_quitting());
     assert_eq!(session.dns.calls(), SET_AND_UNDONE);
     session.assert_nothing_is_left();
 }
@@ -370,4 +404,24 @@ async fn a_signal_undoes_the_mode_once_also_while_netui_quits() {
     let (status, said) = netui.until_ended().await;
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{said}");
     assert_eq!(session.dns.mode_in_use(), GLOBAL);
+}
+
+/// Whoever is asked for a password must not be asked twice for the same undo.
+#[tokio::test]
+async fn netui_undoes_the_mode_once_if_it_cannot_draw() {
+    let session = hangup::session().await;
+    let (output, drawn) = UnixStream::pair().expect("a pair of sockets");
+    let (netui, screen) = start_netui(&session, true, Some(drawn.into()));
+    let reader = output.try_clone().expect("the screen");
+    let mut netui = Running::showing(netui, screen, reader).await;
+    netui.until_asked().await;
+
+    output.shutdown(Shutdown::Both).expect("an open screen");
+
+    // The test program needs the output as well, so its status says nothing about netui.
+    let (_, said) = wait_for(netui.netui).await;
+    assert!(said.contains("netui has ended by itself: Err("), "{said}");
+    assert_eq!(session.dns.calls(), SET_AND_UNDONE, "{said}");
+    assert_eq!(session.dns.mode_in_use(), GLOBAL);
+    session.assert_nothing_is_left();
 }

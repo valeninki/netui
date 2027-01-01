@@ -8,12 +8,11 @@ use std::{
 use crossterm::event::KeyCode;
 use netui_helper::Profile;
 
-use super::{Harness, connected, ethernet, known, open, secured};
+use super::{Harness, connect, connected, ethernet, known, open, secured};
 use crate::{
-    app::{NEWS_DURATION, SelectedNetworkAction},
-    event::{BackendEvent, Source},
+    app::NEWS_DURATION,
+    event::{BackendEvent, Effect, Source},
     model::Ipv4Method,
-    secret::Secret,
 };
 
 fn status(harness: &Harness) -> (&str, bool) {
@@ -68,10 +67,10 @@ fn busy_lasts_as_long_as_the_action_whatever_the_scan_does() {
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     assert!(!harness.app.is_busy());
 
-    assert!(harness.app.begin_backend_action().is_some());
+    assert!(harness.app.begin_action());
     harness.apply(BackendEvent::WifiScanStateChanged(false));
     assert!(harness.app.is_busy());
-    assert!(harness.app.begin_backend_action().is_none());
+    assert!(!harness.app.begin_action());
 
     harness.apply(BackendEvent::WifiScanStateChanged(true));
     harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
@@ -86,7 +85,7 @@ fn wifi_turning_off_ends_a_scan_but_not_an_action() {
     harness.apply(BackendEvent::WifiTurnedOff);
     assert!(!shows_scan(&harness).1);
 
-    assert!(harness.app.begin_backend_action().is_some());
+    assert!(harness.app.begin_action());
     harness.apply(BackendEvent::WifiTurnedOff);
     assert!(harness.app.is_busy());
 }
@@ -387,10 +386,7 @@ fn the_log_drops_its_oldest_entries() {
 
 #[test]
 fn debug_output_of_a_connect_action_does_not_contain_the_password() {
-    let action = SelectedNetworkAction::Connect {
-        network: secured("home", 80),
-        password: Some("hunter2".into()),
-    };
+    let action = connect(secured("home", 80), Some("hunter2"));
 
     let shown = format!("{action:?}");
     assert!(shown.contains("password: Some(Secret(..))"), "{shown}");
@@ -403,10 +399,7 @@ fn the_selected_action_carries_the_chosen_network() {
 
     assert_eq!(
         harness.app.toggle_selected_network(),
-        Some(SelectedNetworkAction::Connect {
-            network: known("home", 80),
-            password: None,
-        })
+        Some(connect(known("home", 80), None))
     );
 }
 
@@ -417,15 +410,13 @@ fn actions_carry_the_raw_ssid() {
     let mut saved = Harness::with_networks(vec![known(RAW, 80)]);
     assert_eq!(
         saved.app.toggle_selected_network(),
-        Some(SelectedNetworkAction::Connect {
-            network: known(RAW, 80),
-            password: None,
-        })
+        Some(connect(known(RAW, 80), None))
     );
+    let mut saved = Harness::with_networks(vec![known(RAW, 80)]);
     saved.app.forget_selected_network();
     assert_eq!(
         saved.app.submit_confirmation(),
-        Some(SelectedNetworkAction::Forget {
+        Some(Effect::Forget {
             network: known(RAW, 80)
         })
     );
@@ -434,7 +425,7 @@ fn actions_carry_the_raw_ssid() {
     assert_eq!(online.app.toggle_selected_network(), None);
     assert_eq!(
         online.app.submit_confirmation(),
-        Some(SelectedNetworkAction::Disconnect {
+        Some(Effect::Disconnect {
             network: connected(RAW, 80)
         })
     );
@@ -443,7 +434,7 @@ fn actions_carry_the_raw_ssid() {
     assert_eq!(unknown.app.toggle_selected_network(), None);
     assert_eq!(
         unknown.app.submit_password(),
-        Some((secured(RAW, 80), Secret::default()))
+        Some(connect(secured(RAW, 80), Some("")))
     );
 }
 
@@ -479,7 +470,7 @@ fn a_password_goes_to_the_network_it_was_asked_for() {
 
     assert_eq!(
         harness.app.submit_password(),
-        Some((secured("Cafe", 80), "secret".into()))
+        Some(connect(secured("Cafe", 80), Some("secret")))
     );
 }
 
@@ -498,7 +489,7 @@ fn networks_with_one_name_share_the_profile_of_their_adapter() {
 
     let mut elsewhere = secured("Cafe", 80);
     elsewhere.objects.interface = "wlan1".into();
-    let wanted = harness.app.wanted_profile(&elsewhere).expect("a profile");
+    let wanted = harness.app.wanted_profile(&elsewhere);
     assert_eq!(wanted.profile, Profile::default());
     // The user has not asked for that, so netui says it.
     assert_eq!(wanted.elsewhere.as_deref(), Some("wlan0"));

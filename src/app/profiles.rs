@@ -2,37 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use netui_helper::Profile;
+use netui_helper::{DnsOverTlsMode, Profile};
 
 use crate::{
     event::StoredProfile,
-    model::{ConfigError, ConfigTarget, WifiConfig, WifiNetwork},
+    model::{ConfigError, ConfigTarget, WantedProfile, WifiConfig, WifiNetwork},
 };
-
-/// What a link has to use, on Wi-Fi while it is connected to one network.
-#[derive(Debug, Clone)]
-pub struct WantedProfile {
-    pub target: ConfigTarget,
-    pub profile: Profile,
-    /// The network that stays connected while its profile is applied at once. `None` on Ethernet,
-    /// and for a network that netui joins.
-    pub connected: Option<WifiNetwork>,
-    /// The one that was kept before, if netui knows it.
-    pub kept: Option<Profile>,
-    /// Whether it has to be applied and kept first.
-    pub is_changed: bool,
-    /// Nobody has saved anything for the network, and an undo has failed or may have. So it is not
-    /// known what the link uses, and netui leaves it alone.
-    pub is_uncertain: bool,
-    /// The user has saved the default settings, but netui does not know what was kept before it
-    /// was started, if that was a mode or a profile that it could not read. So it has to look
-    /// whether `is_changed` is true.
-    pub may_replace: bool,
-    /// Whether the user has saved it. Otherwise it is netui's own choice for the network.
-    pub is_chosen: bool,
-    /// If nothing was saved for this adapter: another one with settings for this network.
-    pub elsewhere: Option<String>,
-}
 
 /// What the user has saved for a link that uses it at once.
 pub(super) struct SavedProfile {
@@ -262,7 +237,7 @@ impl Profiles {
 fn default_wifi_config(ssid: &str) -> WifiConfig {
     if ssid.eq_ignore_ascii_case("eduroam") {
         WifiConfig {
-            dns_over_tls: crate::backend::DnsOverTlsMode::Off,
+            dns_over_tls: DnsOverTlsMode::Off,
             ..WifiConfig::default()
         }
     } else {
@@ -272,11 +247,10 @@ fn default_wifi_config(ssid: &str) -> WifiConfig {
 
 #[cfg(test)]
 mod tests {
-    use netui_helper::Profile;
+    use netui_helper::{DnsOverTlsMode, Profile};
 
     use super::{Profiles, SavedProfile};
     use crate::{
-        backend::DnsOverTlsMode,
         event::StoredProfile,
         model::{ConfigTarget, WifiConfig},
     };

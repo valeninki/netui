@@ -14,10 +14,11 @@ use super::{
     secured,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, InputMode},
+    BACKEND_EVENT_CHANNEL_CAPACITY, Netui,
+    app::InputMode,
     backend::{bus::Timeouts, detect_wifi_backend, spawn_wifi_listener},
     event::{BackendEvent, Source},
-    handle_terminal_event, render,
+    render,
 };
 
 fn screen(harness: &mut Harness, width: u16, height: u16) -> String {
@@ -51,7 +52,7 @@ fn l_opens_the_log_and_l_or_escape_close_it() {
             harness.press(close);
 
             assert_eq!(harness.app.input_mode(), &InputMode::Normal, "{close:?}");
-            assert!(!harness.app.should_quit());
+            assert!(!harness.quits());
         }
     }
 }
@@ -63,7 +64,7 @@ fn q_still_quits_from_the_log() {
 
     harness.press(KeyCode::Char('q'));
 
-    assert!(harness.app.should_quit());
+    assert!(harness.quits());
 }
 
 #[test]
@@ -86,7 +87,7 @@ fn keys_do_not_act_on_the_panes_behind_the_log() {
     assert!(matches!(harness.app.input_mode(), InputMode::Log { .. }));
     assert_eq!(harness.selected_wifi_row(), Some(0));
     assert!(!harness.app.show_ipv6());
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -209,19 +210,19 @@ fn hostile_text_is_sanitized_in_the_log_view() {
 }
 
 /// Types a passphrase for `home` and waits until the connection has ended.
-async fn join(app: &mut App, passphrase: &str) {
-    let press = |app: &mut App, code| {
+async fn join(netui: &mut Netui, passphrase: &str) {
+    let press = |netui: &mut Netui, code| {
         let key = crossterm::event::KeyEvent::from(code);
-        handle_terminal_event(app, crossterm::event::Event::Key(key));
+        netui.handle_terminal_event(crossterm::event::Event::Key(key));
     };
-    press(app, KeyCode::Enter);
+    press(netui, KeyCode::Enter);
     for character in passphrase.chars() {
-        press(app, KeyCode::Char(character));
+        press(netui, KeyCode::Char(character));
     }
-    press(app, KeyCode::Enter);
-    while app.is_busy() {
-        let event = app.recv_backend_event().await.expect("event");
-        app.apply_backend_event(event);
+    press(netui, KeyCode::Enter);
+    while netui.app.is_busy() {
+        let event = netui.recv_backend_event().await.expect("event");
+        netui.apply_backend_event(event);
     }
 }
 
@@ -231,12 +232,12 @@ async fn a_passphrase_never_reaches_the_log() {
     let home = network("home", "psk", -4000);
     let iwd = MockIwd::start(&private, vec![station(3, vec![home])], Vec::new()).await;
     let bus = private.bus(Timeouts::default());
-    let mut app = App::new(bus.clone());
+    let mut netui = Netui::new(bus.clone());
     let backend = detect_wifi_backend(&bus, bus.timeouts.call)
         .await
         .unwrap()
         .expect("a running backend");
-    super::list_networks(&mut app, backend.get_networks().await.unwrap());
+    super::list_networks(&mut netui.app, backend.get_networks().await.unwrap());
     // Strict DNS-over-TLS, so that the profile leaves traces as well.
     for code in [
         KeyCode::Char('e'),
@@ -245,18 +246,18 @@ async fn a_passphrase_never_reaches_the_log() {
         KeyCode::Enter,
     ] {
         let key = crossterm::event::KeyEvent::from(code);
-        handle_terminal_event(&mut app, crossterm::event::Event::Key(key));
+        netui.handle_terminal_event(crossterm::event::Event::Key(key));
     }
 
-    join(&mut app, "wrong battery").await;
-    assert!(app.status_is_error());
-    join(&mut app, "correct horse").await;
+    join(&mut netui, "wrong battery").await;
+    assert!(netui.app.status_is_error());
+    join(&mut netui, "correct horse").await;
     let not_set = "Error: DoT not set to strict: systemd-resolved is unavailable. \
                    Connected to home";
-    assert_eq!(app.status_message(), not_set);
+    assert_eq!(netui.app.status_message(), not_set);
 
     assert_eq!(iwd.passphrases().len(), 2);
-    for entry in app.logs() {
+    for entry in netui.app.logs() {
         assert!(!entry.contains("wrong battery"), "{entry}");
         assert!(!entry.contains("correct horse"), "{entry}");
     }

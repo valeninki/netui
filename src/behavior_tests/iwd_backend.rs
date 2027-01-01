@@ -22,14 +22,16 @@ use super::mock_bus::{
     wait_for_event,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, InputMode, SelectedNetworkAction},
+    BACKEND_EVENT_CHANNEL_CAPACITY,
+    app::{App, InputMode},
     backend::{
         BackendError, WifiBackend,
-        bus::{Bus, Cancel, Timeouts},
+        bus::{Cancel, Timeouts},
         iwd::IwdBackend,
         spawn_wifi_listener,
     },
     event::BackendEvent,
+    event::Effect,
     model::{NetworkObjects, WifiNetwork, WifiSecurity, WifiService},
 };
 
@@ -594,7 +596,7 @@ async fn a_confirmation_survives_a_refresh_only_while_its_network_is_listed() {
     )
     .await;
     let [_, secured] = twins(&backend).await;
-    let mut app = App::new(Bus::default());
+    let mut app = App::new();
     let refresh = async |app: &mut App| {
         let rows = backend.get_networks().await.unwrap();
         list_networks(app, rows);
@@ -606,7 +608,7 @@ async fn a_confirmation_survives_a_refresh_only_while_its_network_is_listed() {
     refresh(&mut app).await;
     assert_eq!(
         app.submit_confirmation(),
-        Some(SelectedNetworkAction::Forget { network: secured })
+        Some(Effect::Forget { network: secured })
     );
 
     app.forget_selected_network();

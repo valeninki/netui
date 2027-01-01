@@ -15,7 +15,7 @@ use super::mock_bus::{
     wpa_supplicant::{Bss, MockWpaSupplicant},
 };
 use crate::{
-    app::BACKEND_EVENT_CHANNEL_CAPACITY,
+    BACKEND_EVENT_CHANNEL_CAPACITY,
     backend::{
         bus::{Bus, Cancel, Timeouts},
         detect_wifi_backend, disconnect_network, forget_network, has_saved_namesake,

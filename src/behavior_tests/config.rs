@@ -3,12 +3,13 @@
 use std::net::Ipv4Addr;
 
 use crossterm::event::KeyCode;
+use netui_helper::{DnsServers, Profile};
 
 use super::{Harness, connected, ethernet, known, secured};
 use crate::{
     backend::DnsOverTlsMode,
-    event::BackendEvent,
-    model::{Ipv4Method, WifiConfig},
+    event::{BackendEvent, Effect},
+    model::{ConfigTarget, Ipv4Method, WantedProfile, WifiConfig, WifiNetwork},
 };
 
 fn static_config(ip_address: &str, gateway: &str) -> WifiConfig {
@@ -194,6 +195,24 @@ fn switching_back_to_dhcp_keeps_the_typed_static_values() {
     assert_eq!(config.ip_address, "junk");
 }
 
+/// The effect of saving 1.1.1.1 as the DNS server, for a link without a kept profile.
+fn apply(target: ConfigTarget, connected: Option<WifiNetwork>) -> Effect {
+    Effect::Apply(WantedProfile {
+        target,
+        profile: Profile {
+            dns_servers: DnsServers::new(vec!["1.1.1.1".parse().unwrap()]).unwrap(),
+            ..Profile::default()
+        },
+        connected,
+        kept: None,
+        is_changed: true,
+        is_uncertain: false,
+        may_replace: false,
+        is_chosen: true,
+        elsewhere: None,
+    })
+}
+
 #[test]
 fn an_ethernet_profile_is_applied_at_once_and_not_shown_before_it_is_kept() {
     let mut harness = Harness::new();
@@ -207,7 +226,10 @@ fn an_ethernet_profile_is_applied_at_once_and_not_shown_before_it_is_kept() {
         harness.app.status_message(),
         "Applying the profile of eth0..."
     );
-    assert_eq!(harness.spawned(), 1);
+    let target = ConfigTarget::Ethernet {
+        interface: "eth0".into(),
+    };
+    assert_eq!(harness.effects, [apply(target, None)]);
     // One at a time.
     harness.press(KeyCode::Char('e'));
     assert_eq!(harness.app.status_message(), "Please wait...");
@@ -250,7 +272,12 @@ fn only_the_profile_of_the_connected_network_is_applied_at_once() {
             )
         };
         assert_eq!(harness.app.status_message(), status);
-        assert_eq!(harness.spawned(), usize::from(is_applied));
+        let target = ConfigTarget::Wifi {
+            interface: "wlan0".into(),
+            ssid: "home".into(),
+        };
+        let applied = is_applied.then(|| apply(target, Some(connected("home", 80))));
+        assert_eq!(harness.effects, Vec::from_iter(applied));
         let config = harness.app.wifi_config(&known("home", 80));
         assert_eq!(config.dns_servers, shown);
     }

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::KeyCode;
 use netui_helper::Profile;
 
 use super::{
@@ -23,10 +23,8 @@ use super::{
     unkept::{GLOBAL, OFF, someone_sets, unmanaged},
 };
 use crate::{
-    app::App,
-    connect::{start_connection, start_forgetting},
-    event::BackendEvent,
-    handle_terminal_event,
+    Netui,
+    event::{BackendEvent, Effect},
 };
 
 const REMOVED: (&str, bool) = ("Network home forgotten, profile removed", false);
@@ -56,6 +54,7 @@ async fn with_mode() -> Session {
 /// What the editor shows for `home`. Closes it again.
 fn shown(session: &mut Session) -> Profile {
     while session
+        .netui
         .app
         .begin_config_edit()
         .expect("a row")
@@ -65,7 +64,12 @@ fn shown(session: &mut Session) -> Profile {
         session.press(KeyCode::Esc);
         session.press(KeyCode::Down);
     }
-    let profile = session.app.edit_config().profile().expect("a profile");
+    let profile = session
+        .netui
+        .app
+        .edit_config()
+        .profile()
+        .expect("a profile");
     session.press(KeyCode::Esc);
     profile
 }
@@ -73,7 +77,9 @@ fn shown(session: &mut Session) -> Profile {
 /// iwd needs the passphrase then.
 fn join_again(session: &mut Session) {
     let home = session.network("home");
-    start_connection(&mut session.app, home, Some("correct horse".into()));
+    let password = Some("correct horse".into());
+    let effect = session.netui.app.connect(home, password);
+    session.netui.run(effect);
 }
 
 fn removals(session: &Session) -> usize {
@@ -82,7 +88,7 @@ fn removals(session: &Session) -> usize {
 }
 
 fn has_logged(session: &Session, text: &str) -> bool {
-    session.app.logs().any(|entry| entry == text)
+    session.netui.app.logs().any(|entry| entry == text)
 }
 
 /// The name of the profile of `home` on `wlan4`, for [`PrivateBus::write`].
@@ -374,7 +380,7 @@ async fn a_profile_that_is_not_removed_is_an_error() {
         session.press(KeyCode::Char('y'));
         session.until_action_ends().await;
         assert_eq!(session.profile_of("home"), None);
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 }
 
@@ -533,27 +539,28 @@ async fn with_wpa_supplicant_the_other_adapters_keep_their_profiles() {
         let _mock = MockWpaSupplicant::start(&private, interfaces).await;
         let dns = MockDns::start(&private, Setup::default(), || None).await;
         let helper = MockHelper::start(&private, Script::default(), &dns).await;
-        let mut app = App::new(private.bus(TIMEOUTS));
+        let mut netui = Netui::new(private.bus(TIMEOUTS));
         for interface in ["wlan3", "wlan4"] {
             private.write(&format!("run/{}", file_on(interface, "home")), "");
         }
-        let networks = listed(&app.bus()).await;
+        let networks = listed(&netui.actions.bus).await;
         let network = networks[0].clone();
-        list_networks(&mut app, networks);
+        list_networks(&mut netui.app, networks);
 
-        start_forgetting(&mut app, network);
-        while app.is_busy() {
-            let event = app.recv_backend_event().await.expect("an event");
-            app.apply_backend_event(event);
+        let effect = netui.app.begin(Effect::Forget { network });
+        netui.run(effect);
+        while netui.app.is_busy() {
+            let event = netui.recv_backend_event().await.expect("an event");
+            netui.apply_backend_event(event);
         }
 
         if has_namesake {
             let stays = "Network home forgotten. Its profile stays for another saved network of \
                          that name";
-            assert_eq!(app.status_message(), stays);
+            assert_eq!(netui.app.status_message(), stays);
             assert_eq!(helper.calls(), [""; 0]);
         } else {
-            assert_eq!(app.status_message(), REMOVED.0);
+            assert_eq!(netui.app.status_message(), REMOVED.0);
             assert_eq!(helper.calls(), [REMOVE]);
         }
     }
@@ -774,7 +781,7 @@ async fn netui_remembers_whose_mode_the_adapter_still_has() {
         }
         session.dns.set_polkit(polkit);
         session.connect("cafe").await;
-        assert!(session.app.status_is_error());
+        assert!(session.netui.app.status_is_error());
         assert_eq!(session.dns.mode_in_use(), "no");
         session.dns.set_polkit(Polkit::Allows);
 
@@ -818,7 +825,7 @@ async fn a_kept_mode_that_is_refused_leaves_that_of_the_other_network() {
     session.connect_and_keep("cafe").await;
     session.dns.set_polkit(Polkit::Denies);
     session.connect("home").await;
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     assert_eq!(session.dns.mode_in_use(), "yes");
     session.dns.set_polkit(Polkit::Allows);
 
@@ -944,10 +951,7 @@ async fn quitting_does_not_wait_for_the_removal() {
     session.start_forgetting("home");
     soon("polkit asks", || session.helper().is_asking()).await;
 
-    handle_terminal_event(
-        &mut session.app,
-        Event::Key(KeyEvent::from(KeyCode::Char('q'))),
-    );
+    session.press(KeyCode::Char('q'));
 
-    assert!(session.app.should_quit());
+    assert!(session.netui.app.should_quit());
 }

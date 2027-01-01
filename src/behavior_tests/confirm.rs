@@ -5,7 +5,7 @@ use crossterm::event::KeyCode;
 use super::{Harness, connected, ethernet, known, open, secured, test_path};
 use crate::{
     app::{ConfirmAction, InputMode},
-    event::BackendEvent,
+    event::{BackendEvent, Effect},
     model::WifiNetwork,
 };
 
@@ -28,7 +28,7 @@ fn assert_canceled(harness: &mut Harness, status: &str) {
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), status);
     harness.press(KeyCode::Char('y'));
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -42,12 +42,13 @@ fn d_asks_and_y_forgets() {
             &asking(ConfirmAction::Forget, known("home", 80))
         );
         assert_eq!(harness.app.status_message(), "Forget home?");
-        assert_eq!(harness.spawned(), 0);
+        assert_eq!(harness.effects, []);
 
         harness.press(KeyCode::Char(y));
         assert_eq!(harness.app.input_mode(), &InputMode::Normal);
         assert_eq!(harness.app.status_message(), "Forgetting network home...");
-        assert_eq!(harness.spawned(), 1);
+        let network = known("home", 80);
+        assert_eq!(harness.effects, [Effect::Forget { network }]);
     }
 }
 
@@ -61,12 +62,13 @@ fn enter_on_the_connected_network_asks_and_y_disconnects() {
         &asking(ConfirmAction::Disconnect, connected("home", 80))
     );
     assert_eq!(harness.app.status_message(), "Disconnect from home?");
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 
     harness.press(KeyCode::Char('y'));
     assert_eq!(harness.app.input_mode(), &InputMode::Normal);
     assert_eq!(harness.app.status_message(), "Disconnecting from home...");
-    assert_eq!(harness.spawned(), 1);
+    let network = connected("home", 80);
+    assert_eq!(harness.effects, [Effect::Disconnect { network }]);
 }
 
 #[test]
@@ -74,7 +76,7 @@ fn n_and_escape_cancel_without_quitting() {
     for code in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
         let mut harness = asked_to_forget(known("home", 80));
         harness.press(code);
-        assert!(!harness.app.should_quit(), "{code:?}");
+        assert!(!harness.quits(), "{code:?}");
         assert_canceled(&mut harness, "Forget canceled");
     }
 }
@@ -100,8 +102,8 @@ fn other_keys_do_not_answer_the_question() {
         harness.app.input_mode(),
         &asking(ConfirmAction::Forget, known("home", 80))
     );
-    assert!(!harness.app.should_quit());
-    assert_eq!(harness.spawned(), 0);
+    assert!(!harness.quits());
+    assert_eq!(harness.effects, []);
 }
 
 #[test]
@@ -117,7 +119,9 @@ fn the_question_stays_while_only_the_surroundings_change() {
 
     harness.press(KeyCode::Char('y'));
     assert_eq!(harness.app.status_message(), "Forgetting network home...");
-    assert_eq!(harness.spawned(), 1);
+    // As it was when netui asked.
+    let network = known("home", 80);
+    assert_eq!(harness.effects, [Effect::Forget { network }]);
 }
 
 #[test]

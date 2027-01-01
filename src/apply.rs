@@ -22,7 +22,7 @@ use netui_helper::{DnsOverTlsMode, Link, Profile, store};
 use tokio::{fs, sync::mpsc, task::AbortHandle, time::sleep};
 
 use crate::{
-    app::{App, WantedProfile},
+    actions::{Actions, Done},
     backend::{
         BackendError,
         bus::{Bus, Cancel},
@@ -35,9 +35,8 @@ use crate::{
         resolved::{ChangedAdapters, DnsLink, LinkMode, ModeChange, ServerMemory, require_mode},
         unkept::{ModeTrial, UnkeptModes, forget_leftover},
     },
-    connect::{Done, start_action},
     event::{BackendEvent, KeepQuestion},
-    model::{ConfigTarget, WifiNetwork},
+    model::{ConfigTarget, WantedProfile, WifiNetwork},
 };
 
 /// How often to look whether something has changed.
@@ -47,22 +46,19 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub type Status = Result<String, String>;
 
 /// Applies the profile that the user has just saved, on a link that uses it at once.
-pub fn start_applying(app: &mut App) {
-    let Some(wanted) = app.profile_to_apply() else {
-        return;
-    };
-    let (changed, unkept) = (app.changed_adapters(), app.unkept_modes());
+pub fn start_applying(actions: &mut Actions, wanted: WantedProfile) {
+    let (changed, unkept) = (actions.changed.clone(), actions.unkept.clone());
     let connected = wanted.connected.as_ref();
-    let earlier = connected.and_then(|network| app.adapter_task(&network.objects.adapter));
+    let earlier = connected.and_then(|network| actions.adapter_task(&network.objects.adapter));
     let mut applier = Applier {
-        bus: app.bus(),
-        events: app.backend_event_sender(),
+        bus: actions.bus.clone(),
+        events: actions.events.clone(),
         outcome: subject(&wanted.target),
         joined: None,
         network: wanted.connected.clone(),
         wanted,
     };
-    start_action(app, None, move |mut cancel| async move {
+    actions.start(None, move |mut cancel| async move {
         let status = applier
             .apply_saved(earlier, &changed, &unkept, &mut cancel)
             .await;

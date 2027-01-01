@@ -12,10 +12,9 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, soon},
 };
 use crate::{
-    app::App,
+    Netui,
     backend::DnsOverTlsMode,
     event::{BackendEvent, KeepQuestion},
-    handle_terminal_event,
     model::Ipv4Method,
 };
 
@@ -70,7 +69,7 @@ async fn save(session: &mut Session, settings: Settings) {
 /// No Wi-Fi network has anything to do with this.
 async fn until_action_ends(session: &mut Session) {
     session.until_action_ends().await;
-    for entry in session.app.logs() {
+    for entry in session.netui.app.logs() {
         let entry = entry.to_lowercase();
         assert!(!entry.contains("connect"), "{entry}");
     }
@@ -78,8 +77,13 @@ async fn until_action_ends(session: &mut Session) {
 
 /// What the editor shows. Closes it again.
 fn shown(session: &mut Session) -> Profile {
-    session.app.begin_config_edit().expect("a row");
-    let profile = session.app.edit_config().profile().expect("a profile");
+    session.netui.app.begin_config_edit().expect("a row");
+    let profile = session
+        .netui
+        .app
+        .edit_config()
+        .profile()
+        .expect("a profile");
     session.press(KeyCode::Esc);
     profile
 }
@@ -375,9 +379,9 @@ async fn quitting_undoes_the_profile() {
     save_until_asked(&mut session, EVERYTHING).await;
 
     let control_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    handle_terminal_event(&mut session.app, Event::Key(control_c));
-    assert!(session.app.should_quit());
-    session.app = App::new(session.app.bus());
+    session.netui.handle_terminal_event(Event::Key(control_c));
+    assert!(session.netui.app.should_quit());
+    session.netui = Netui::new(session.netui.actions.bus.clone());
 
     soon("the helper undoes it", || !session.helper().has_trial()).await;
     assert_eq!(profile(&session), None);
@@ -511,7 +515,7 @@ async fn a_refusal_of_netui_itself_leaves_the_kept_profile_known() {
     save_and_keep(&mut session, SERVERS).await;
     session.dns.change(|setup| setup.managed = false);
     save(&mut session, OFF).await;
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     session.dns.change(|setup| setup.managed = true);
 
     save(&mut session, SERVERS).await;
@@ -764,14 +768,14 @@ async fn defaults_that_are_not_kept_do_not_remove_the_profile() {
 async fn a_kept_profile_is_shown_as_it_was_typed() {
     let mut session = managed(Script::default()).await;
     save_and_keep(&mut session, EVERYTHING).await;
-    session.app.begin_config_edit().expect("a row");
+    session.netui.app.begin_config_edit().expect("a row");
     session.press(KeyCode::Right);
     session.press(KeyCode::Enter);
     session.until_asked().await;
     answer(&mut session, KeyCode::Char('y')).await;
 
-    session.app.begin_config_edit().expect("a row");
-    let config = session.app.edit_config();
+    session.netui.app.begin_config_edit().expect("a row");
+    let config = session.netui.app.edit_config();
     assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
     assert_eq!(config.ip_address, "192.0.2.10/24");
 }

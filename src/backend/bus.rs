@@ -214,10 +214,6 @@ impl CancelHandle {
     pub fn cancel(&self) {
         self.0.send_replace(true);
     }
-
-    pub fn is_canceled(&self) -> bool {
-        *self.0.borrow()
-    }
 }
 
 /// Tells a running action that the user no longer wants it.

@@ -1,3 +1,4 @@
+mod actions;
 mod app;
 mod apply;
 mod backend;
@@ -22,19 +23,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+use actions::Actions;
 use app::App;
 use backend::{bus::Bus, networkd, spawn_wifi_listener, stored};
-use connect::undo_leftovers;
+use connect::start_undoing_leftovers;
 use crossterm::event::{self as crossterm_event, Event};
+use event::{BackendEvent, Effect};
 use input::handle_terminal_event;
 use ratatui::{Terminal, backend::Backend};
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use terminal::Input;
 use tokio::{
     runtime::{self, Runtime},
+    sync::mpsc,
     time::MissedTickBehavior,
 };
 use ui::render;
+
+const BACKEND_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A crash must not write a passphrase to disk. A size limit of 0 (`RLIMIT_CORE`) is not
@@ -52,26 +58,83 @@ fn runtime() -> io::Result<Runtime> {
         .build()
 }
 
+/// netui without its terminal. Only this passes on what `app` wants done, and always at once, so that
+/// nothing can come in between.
+struct Netui {
+    app: App,
+    actions: Actions,
+    events: mpsc::Receiver<BackendEvent>,
+}
+
+impl Netui {
+    fn new(bus: Bus) -> Self {
+        let (sender, events) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
+        Self {
+            app: App::new(),
+            actions: Actions::new(bus, sender),
+            events,
+        }
+    }
+
+    async fn recv_backend_event(&mut self) -> Option<BackendEvent> {
+        self.events.recv().await
+    }
+
+    fn apply_backend_event(&mut self, event: BackendEvent) {
+        let effect = self.app.apply_backend_event(event);
+        self.run(effect);
+    }
+
+    fn handle_terminal_event(&mut self, event: Event) {
+        let effect = handle_terminal_event(&mut self.app, event);
+        self.run(effect);
+    }
+
+    fn run(&mut self, effect: Option<Effect>) {
+        if let Some(ending) = effect.and_then(|effect| self.actions.run(effect)) {
+            self.app.quit(ending);
+        }
+    }
+
+    /// See [`start_undoing_leftovers`]. To be called before anything else can start an action.
+    fn undo_leftovers(&mut self) {
+        if start_undoing_leftovers(&mut self.actions) {
+            let is_first = self.app.begin_action();
+            debug_assert!(is_first);
+        }
+    }
+
+    /// Starts the backends without waiting for them. Each has its own task, so that one that
+    /// hangs does not hold up the other.
+    fn start_backends(&self) {
+        let (bus, events) = (&self.actions.bus, &self.actions.events);
+        spawn_wifi_listener(bus.clone(), events.clone(), self.app.actions_ended());
+        networkd::spawn_listener(bus.clone(), events.clone());
+        stored::spawn(bus.clone(), events.clone());
+    }
+}
+
 async fn run(bus: Bus, core_dumps_off: rustix::io::Result<()>) -> Result<(), Box<dyn Error>> {
-    let mut app = App::new(bus);
+    let mut netui = Netui::new(bus);
     if let Err(error) = core_dumps_off {
-        app.add_log(format!(
+        netui.app.add_log(format!(
             "Error: core dumps not turned off, so a crash can write a passphrase to disk: {error}"
         ));
     }
-    let (bus, unkept) = (app.bus(), app.unkept_modes());
+    let (bus, unkept) = (netui.actions.bus.clone(), netui.actions.unkept.clone());
     let undo = move || unkept.undo_at_once(&bus);
     terminal::handle_panics_and_signals(undo.clone())?;
     let (_restore_guard, mut terminal) = terminal::enter()?;
     let input = Input::open()?;
-    undo_leftovers(&mut app);
-    start_backends(&app);
-    let result = run_app(&mut terminal, app, || next_terminal_event(&input)).await;
+    netui.undo_leftovers();
+    netui.start_backends();
+    let result = run_app(&mut terminal, &mut netui, || next_terminal_event(&input)).await;
     let restore_result = terminal::restore();
 
     let last_words = match &result {
         Ok(last_words) => last_words.clone(),
-        // The terminal has failed, so nobody can answer any more.
+        // The terminal has failed, so nobody can answer any more. The question is still open in
+        // `netui`, or else the action would undo the mode as well, and ask for a second password.
         Err(_) => undo(),
     };
     if let Some(text) = last_words {
@@ -80,14 +143,6 @@ async fn run(bus: Bus, core_dumps_off: rustix::io::Result<()>) -> Result<(), Box
     result?;
     restore_result?;
     Ok(())
-}
-
-/// Starts the backends without waiting for them. Each has its own task, so that one that
-/// hangs does not hold up the other.
-fn start_backends(app: &App) {
-    spawn_wifi_listener(app.bus(), app.backend_event_sender(), app.actions_ended());
-    networkd::spawn_listener(app.bus(), app.backend_event_sender());
-    stored::spawn(app.bus(), app.backend_event_sender());
 }
 
 /// The next event that is already there, without waiting for one.
@@ -105,7 +160,7 @@ fn next_terminal_event(input: &Input) -> io::Result<Option<Event>> {
 /// ended.
 async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
-    mut app: App,
+    netui: &mut Netui,
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
 ) -> Result<Option<String>, Box<dyn Error>>
 where
@@ -115,24 +170,24 @@ where
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut is_outdated = true;
-    let mut shown_by_clock = app.shown_by_clock(Instant::now());
+    let mut shown_by_clock = netui.app.shown_by_clock(Instant::now());
 
-    while !app.should_quit() {
+    while !netui.app.should_quit() {
         tokio::select! {
-            Some(event) = app.recv_backend_event() => {
-                app.apply_backend_event(event);
+            Some(event) = netui.recv_backend_event() => {
+                netui.apply_backend_event(event);
                 is_outdated = true;
             }
             _ = tick.tick() => {
                 while let Some(event) = next_event()? {
-                    handle_terminal_event(&mut app, event);
+                    netui.handle_terminal_event(event);
                     is_outdated = true;
                 }
                 // Asked before drawing. If the time changes something in between, the next tick
                 // draws once more.
-                let by_clock = app.shown_by_clock(Instant::now());
+                let by_clock = netui.app.shown_by_clock(Instant::now());
                 if is_outdated || by_clock != shown_by_clock {
-                    terminal.draw(|frame| render(frame, &mut app))?;
+                    terminal.draw(|frame| render(frame, &mut netui.app))?;
                     is_outdated = false;
                     shown_by_clock = by_clock;
                 }
@@ -140,5 +195,5 @@ where
         }
     }
 
-    Ok(app.take_last_words())
+    Ok(netui.app.take_last_words())
 }

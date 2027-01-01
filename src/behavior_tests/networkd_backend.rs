@@ -13,7 +13,7 @@ use super::{
     },
 };
 use crate::{
-    app::BACKEND_EVENT_CHANNEL_CAPACITY,
+    BACKEND_EVENT_CHANNEL_CAPACITY,
     backend::{
         bus::{Bus, Timeouts},
         networkd::{NetworkdDbus, spawn_listener},

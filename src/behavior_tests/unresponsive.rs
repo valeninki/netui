@@ -7,10 +7,15 @@ use std::{
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{
+    mpsc,
+    oneshot::{self, error::TryRecvError},
+    watch,
+};
+use zbus::OwnedObjectPath;
 
 use super::{
-    connected, known, list_networks,
+    Harness, connected, known, list_networks,
     mock_bus::{
         PrivateBus, SilentBus,
         iwd::{MockIwd, Network, Radio, RunningIwd, network, network_path, station, station_path},
@@ -21,7 +26,9 @@ use super::{
     secured,
 };
 use crate::{
-    app::{App, BACKEND_EVENT_CHANNEL_CAPACITY, ConfirmAction, InputMode},
+    BACKEND_EVENT_CHANNEL_CAPACITY, Netui,
+    actions::Actions,
+    app::{App, ConfirmAction, InputMode},
     backend::{
         BackendError, WifiBackend,
         bus::{Bus, Cancel, Timeouts},
@@ -29,9 +36,8 @@ use crate::{
         require_profile_support, spawn_wifi_listener,
     },
     event::{BackendEvent, Source},
-    handle_terminal_event,
     model::{WifiNetwork, WifiService},
-    run_app, start_backends,
+    run_app,
 };
 
 /// Longer than anything here should take, so that a test fails instead of hanging.
@@ -95,25 +101,25 @@ fn calls_to(iwd: &RunningIwd, method: &str) -> usize {
 
 /// An `App` on a mock bus, driven by keys and by what its own tasks report.
 struct Session {
-    app: App,
+    netui: Netui,
 }
 
 impl Session {
     async fn start(bus: &Bus) -> Self {
-        let mut app = App::new(bus.clone());
-        list_networks(&mut app, rows(bus).await);
-        Self { app }
+        let mut netui = Netui::new(bus.clone());
+        list_networks(&mut netui.app, rows(bus).await);
+        Self { netui }
     }
 
     fn press(&mut self, code: KeyCode) {
-        handle_terminal_event(&mut self.app, key(code));
+        self.netui.handle_terminal_event(key(code));
     }
 
     async fn until_idle(&mut self) {
         soon(async {
-            while self.app.is_busy() {
-                let event = self.app.recv_backend_event().await.expect("event");
-                self.app.apply_backend_event(event);
+            while self.netui.app.is_busy() {
+                let event = self.netui.recv_backend_event().await.expect("event");
+                self.netui.apply_backend_event(event);
             }
         })
         .await;
@@ -123,8 +129,8 @@ impl Session {
     async fn listen_for(&mut self, time: Duration) {
         let _ = tokio::time::timeout(time, async {
             loop {
-                let event = self.app.recv_backend_event().await.expect("event");
-                self.app.apply_backend_event(event);
+                let event = self.netui.recv_backend_event().await.expect("event");
+                self.netui.apply_backend_event(event);
             }
         })
         .await;
@@ -139,14 +145,14 @@ async fn b5_the_screen_and_the_keys_work_while_the_bus_does_not_answer() {
 
     for quit in [key(KeyCode::Char('q')), key(KeyCode::Esc), control_c] {
         let silent = SilentBus::start();
-        let app = App::new(silent.bus(Timeouts::default()));
+        let mut netui = Netui::new(silent.bus(Timeouts::default()));
         let mut terminal = Terminal::new(TestBackend::new(136, 8)).expect("test terminal");
         // One per tick. The empty ones leave time for the backends to hang.
         let mut input = VecDeque::from([None, None, Some(key(KeyCode::Char('6'))), None]);
         input.push_back(Some(quit));
 
         let started = Instant::now();
-        start_backends(&app);
+        netui.start_backends();
         let mut pause = false;
         let next_event = || {
             // `run_app` asks again until there is nothing left for this tick.
@@ -157,7 +163,9 @@ async fn b5_the_screen_and_the_keys_work_while_the_bus_does_not_answer() {
                 None
             })
         };
-        soon(run_app(&mut terminal, app, next_event)).await.unwrap();
+        soon(run_app(&mut terminal, &mut netui, next_event))
+            .await
+            .unwrap();
 
         assert!(started.elapsed() < Timeouts::default().call);
         let screen = terminal.backend().to_string();
@@ -167,9 +175,9 @@ async fn b5_the_screen_and_the_keys_work_while_the_bus_does_not_answer() {
 }
 
 /// The next event of the services, not the one of the profiles that were read at the start.
-async fn backend_event(app: &mut App) -> BackendEvent {
+async fn backend_event(netui: &mut Netui) -> BackendEvent {
     loop {
-        let event = soon(app.recv_backend_event()).await.expect("event");
+        let event = soon(netui.recv_backend_event()).await.expect("event");
         if !matches!(event, BackendEvent::ProfilesRead { .. }) {
             return event;
         }
@@ -187,27 +195,29 @@ async fn startup_reports_a_silent_bus_and_goes_on_trying() {
     )
     .await;
     let _networkd = MockNetworkd::start(&private, vec![link(2, "eth0", "ether")]).await;
-    let mut app = App::new(silent.bus(SHORT));
+    let mut netui = Netui::new(silent.bus(SHORT));
 
-    start_backends(&app);
-    let reported = backend_event(&mut app).await;
+    netui.start_backends();
+    let reported = backend_event(&mut netui).await;
     assert!(matches!(
         &reported,
         BackendEvent::Failed { error, .. } if error == "timed out: the system bus did not answer"
     ));
-    app.apply_backend_event(reported);
-    assert!(app.status_is_error());
+    netui.apply_backend_event(reported);
+    assert!(netui.app.status_is_error());
 
     silent.becomes(&private);
     soon(async {
-        while app.wifi_networks().is_empty() || app.interfaces().is_empty() || app.status_is_error()
+        while netui.app.wifi_networks().is_empty()
+            || netui.app.interfaces().is_empty()
+            || netui.app.status_is_error()
         {
-            let event = app.recv_backend_event().await.expect("event");
-            app.apply_backend_event(event);
+            let event = netui.recv_backend_event().await.expect("event");
+            netui.apply_backend_event(event);
         }
     })
     .await;
-    assert_eq!(app.status_message(), "Ready");
+    assert_eq!(netui.app.status_message(), "Ready");
 }
 
 #[tokio::test]
@@ -216,13 +226,13 @@ async fn a_silent_iwd_does_not_hold_up_networkd() {
     let _iwd = private.serve_silence("net.connman.iwd").await;
     let _networkd = MockNetworkd::start(&private, vec![link(2, "eth0", "ether")]).await;
     // iwd is still being waited for when the links arrive.
-    let mut app = App::new(private.bus(Timeouts::default()));
+    let mut netui = Netui::new(private.bus(Timeouts::default()));
 
-    start_backends(&app);
-    let event = backend_event(&mut app).await;
-    app.apply_backend_event(event);
+    netui.start_backends();
+    let event = backend_event(&mut netui).await;
+    netui.apply_backend_event(event);
 
-    assert_eq!(app.interfaces().len(), 1);
+    assert_eq!(netui.app.interfaces().len(), 1);
 }
 
 // Timeouts
@@ -576,14 +586,17 @@ async fn escape_cancels_a_connection_without_quitting() {
     let connect = format!("Connect {}", network_path(3, "home", "psk"));
     iwd.received(&connect).await;
     session.press(KeyCode::Esc);
-    assert_eq!(session.app.status_message(), "Canceling...");
+    assert_eq!(session.netui.app.status_message(), "Canceling...");
     // Impatient, but still not a reason to quit.
     session.press(KeyCode::Esc);
     session.until_idle().await;
 
-    assert!(!session.app.should_quit());
-    assert_eq!(session.app.status_message(), "Connection to home canceled");
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.should_quit());
+    assert_eq!(
+        session.netui.app.status_message(),
+        "Connection to home canceled"
+    );
+    assert!(!session.netui.app.status_is_error());
     assert_eq!(iwd.station_state(3), "disconnected");
 }
 
@@ -602,7 +615,7 @@ async fn a_late_answer_changes_neither_the_status_nor_an_open_dialog() {
     session.press(KeyCode::Esc);
     session.until_idle().await;
     assert_eq!(
-        session.app.status_message(),
+        session.netui.app.status_message(),
         "Stopped waiting, home may still disconnect"
     );
 
@@ -616,34 +629,34 @@ async fn a_late_answer_changes_neither_the_status_nor_an_open_dialog() {
             }
         ) && app.status_message() == "Forget home?"
     };
-    assert!(is_open(&session.app));
+    assert!(is_open(&session.netui.app));
     session.listen_for(millis(800)).await;
-    assert!(is_open(&session.app));
+    assert!(is_open(&session.netui.app));
 
     // And one that was closed stays closed.
     session.press(KeyCode::Char('n'));
     session.listen_for(millis(200)).await;
-    assert_eq!(session.app.input_mode(), &InputMode::Normal);
-    assert_eq!(session.app.status_message(), "Forget canceled");
+    assert_eq!(session.netui.app.input_mode(), &InputMode::Normal);
+    assert_eq!(session.netui.app.status_message(), "Forget canceled");
 }
 
 // Lists that are out of date
 
 #[test]
 fn a_list_from_before_the_last_action_is_ignored() {
-    let mut app = App::new(Bus::default());
-    list_networks(&mut app, vec![connected("home", 80)]);
-    let actions_seen = *app.actions_ended().borrow();
+    let mut harness = Harness::new();
+    harness.networks(vec![connected("home", 80)]);
+    let actions_seen = *harness.app.actions_ended().borrow();
 
-    app.begin_backend_action().expect("nothing else runs");
-    app.apply_backend_event(BackendEvent::ActionCompleted(Ok("done".into())));
-    list_networks(&mut app, vec![known("home", 80)]);
-    app.apply_backend_event(BackendEvent::WifiNetworksUpdated {
+    assert!(harness.app.begin_action());
+    harness.apply(BackendEvent::ActionCompleted(Ok("done".into())));
+    harness.networks(vec![known("home", 80)]);
+    harness.apply(BackendEvent::WifiNetworksUpdated {
         networks: vec![connected("home", 80)],
         actions_seen,
     });
 
-    assert_eq!(app.wifi_networks(), [known("home", 80)]);
+    assert_eq!(harness.app.wifi_networks(), [known("home", 80)]);
 }
 
 /// The listener reads "connected", and is still busy reading when the user disconnects.
@@ -656,53 +669,60 @@ async fn a_slow_list_does_not_bring_back_what_an_action_has_changed() {
     iwd.delay("GetOrderedNetworks", millis(500));
     let listener = spawn_wifi_listener(
         bus.clone(),
-        session.app.backend_event_sender(),
-        session.app.actions_ended(),
+        session.netui.actions.events.clone(),
+        session.netui.app.actions_ended(),
     );
     iwd.received(&format!("Scan {}", station_path(3))).await;
     tokio::time::sleep(millis(100)).await;
 
     // The scan that the listener started does not matter here.
     session
-        .app
+        .netui
         .apply_backend_event(BackendEvent::WifiScanStateChanged(false));
     session.press(KeyCode::Enter);
     session.press(KeyCode::Char('y'));
     session.until_idle().await;
-    assert_eq!(session.app.status_message(), "Disconnected from home");
+    assert_eq!(session.netui.app.status_message(), "Disconnected from home");
 
     // Every list from here on is the new one, and it comes without waiting for the next
     // regular refresh.
-    list_networks(&mut session.app, vec![secured("marker", 1)]);
+    list_networks(&mut session.netui.app, vec![secured("marker", 1)]);
     soon(async {
-        while session.app.wifi_networks()[0].ssid == "marker" {
-            let event = session.app.recv_backend_event().await.expect("event");
-            session.app.apply_backend_event(event);
+        while session.netui.app.wifi_networks()[0].ssid == "marker" {
+            let event = session.netui.recv_backend_event().await.expect("event");
+            session.netui.apply_backend_event(event);
         }
     })
     .await;
-    assert!(!session.app.wifi_networks()[0].connected);
+    assert!(!session.netui.app.wifi_networks()[0].connected);
     listener.abort();
 }
 
 #[tokio::test]
 async fn a_new_connection_ends_the_dns_policy_of_the_previous_one() {
-    let mut app = App::new(Bus::default());
+    let (events, mut said) = mpsc::channel(BACKEND_EVENT_CHANNEL_CAPACITY);
+    let mut actions = Actions::new(Bus::default(), events);
     let adapter = secured("home", 80).objects.adapter;
-    let forever = || tokio::spawn(std::future::pending::<()>());
+    let other = "/adapter/other".try_into().expect("object path");
+    // `ended` is done once the work of the action is dropped.
+    let mut start = |adapter: &OwnedObjectPath| {
+        let (held, ended) = oneshot::channel::<()>();
+        actions.start(Some(adapter.clone()), |_| async move {
+            let _held = held;
+            std::future::pending().await
+        });
+        ended
+    };
 
-    let previous = forever();
-    app.replace_adapter_task(adapter.clone(), previous.abort_handle());
-    let elsewhere = forever();
-    app.replace_adapter_task(
-        "/adapter/other".try_into().expect("object path"),
-        elsewhere.abort_handle(),
-    );
-    assert!(!previous.is_finished());
-    let current = forever();
-    app.replace_adapter_task(adapter, current.abort_handle());
+    let previous = start(&adapter);
+    let mut elsewhere = start(&other);
+    let mut current = start(&adapter);
 
-    assert!(soon(previous).await.unwrap_err().is_cancelled());
-    assert!(!current.is_finished());
-    assert!(!elsewhere.is_finished());
+    assert!(soon(previous).await.is_err());
+    let event = soon(said.recv()).await.expect("an event");
+    let shown = "[DNS] Stopped waiting for DoT because of a new action";
+    assert!(matches!(event, BackendEvent::Log(text) if text == shown));
+    assert!(said.try_recv().is_err());
+    assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(elsewhere.try_recv(), Err(TryRecvError::Empty));
 }

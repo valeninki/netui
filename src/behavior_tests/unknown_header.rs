@@ -12,13 +12,13 @@ use super::mock_bus::{
     networkd::{MockNetworkd, link},
 };
 use crate::{
+    Netui,
     app::App,
     backend::{
         bus::{Cancel, Timeouts},
         detect_wifi_backend, initiate_connection,
     },
     model::OperationalState,
-    start_backends,
 };
 
 /// Longer than anything here should take, so that a test fails instead of hanging.
@@ -64,11 +64,12 @@ impl Others {
 }
 
 /// Applies what the backends report until `done`, running `poke` while nothing arrives.
-async fn listen_until(app: &mut App, done: impl Fn(&App) -> bool, mut poke: impl AsyncFnMut()) {
+async fn listen_until(netui: &mut Netui, done: impl Fn(&App) -> bool, mut poke: impl AsyncFnMut()) {
     let listening = async {
-        while !done(app) {
-            match tokio::time::timeout(Duration::from_millis(100), app.recv_backend_event()).await {
-                Ok(event) => app.apply_backend_event(event.expect("event")),
+        while !done(&netui.app) {
+            match tokio::time::timeout(Duration::from_millis(100), netui.recv_backend_event()).await
+            {
+                Ok(event) => netui.apply_backend_event(event.expect("event")),
                 Err(_) => poke().await,
             }
         }
@@ -87,10 +88,10 @@ async fn a_message_with_an_unknown_header_does_not_stop_the_lists() {
         let networkd = MockNetworkd::start(&private, vec![link(2, "eth0", "ether")]).await;
         let others = Others::on(&private).await;
 
-        let mut app = App::new(private.bus(Timeouts::default()));
-        start_backends(&app);
+        let mut netui = Netui::new(private.bus(Timeouts::default()));
+        netui.start_backends();
         let is_complete = |app: &App| app.wifi_networks().len() == 2 && app.interfaces().len() == 1;
-        listen_until(&mut app, is_complete, async || {}).await;
+        listen_until(&mut netui, is_complete, async || {}).await;
         others.attack_netui(&private, unknown, 2).await;
 
         iwd.lose(&network_path(3, "work", "psk"));
@@ -102,8 +103,12 @@ async fn a_message_with_an_unknown_header_does_not_stop_the_lists() {
             networkd.set_states(2, "no-carrier", "no-carrier").await;
             iwd.set_station_state(3, "disconnected").await;
         };
-        listen_until(&mut app, is_updated, change).await;
-        assert!(!app.status_is_error(), "{}", app.status_message());
+        listen_until(&mut netui, is_updated, change).await;
+        assert!(
+            !netui.app.status_is_error(),
+            "{}",
+            netui.app.status_message()
+        );
     }
 }
 

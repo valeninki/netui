@@ -1,11 +1,11 @@
-//! What the backends and the running action tell the app.
+//! What the backends and the running action tell the app, and what the app wants done.
 
 use netui_helper::Profile;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::{
-    model::{ConfigTarget, NetworkInterface, WifiConfig, WifiNetwork},
+    model::{ConfigTarget, NetworkInterface, WantedProfile, WifiConfig, WifiNetwork},
     secret::Secret,
 };
 
@@ -100,6 +100,49 @@ pub enum BackendEvent {
     },
     /// The source works again. A list that arrives says the same for its source.
     Recovered(Source),
+}
+
+/// What [`crate::app::App`] has decided and cannot do itself. To be run at once by
+/// [`crate::actions::Actions`]: the first four are actions, and the app is busy from the moment that
+/// it returns one until [`BackendEvent::ActionCompleted`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    Connect {
+        network: WifiNetwork,
+        wanted: WantedProfile,
+        /// Without it, the user is asked if iwd wants one.
+        password: Option<Secret>,
+    },
+    Disconnect {
+        network: WifiNetwork,
+    },
+    /// Also takes out of use what netui has kept for the network.
+    Forget {
+        network: WifiNetwork,
+    },
+    /// For a link that uses the profile at once.
+    Apply(WantedProfile),
+    /// Sends [`BackendEvent::ProfilesRead`] again.
+    ReadProfiles,
+    /// Asks the running action to stop. It still reports back.
+    Cancel,
+    /// Leads to an [`Ending`].
+    Quit {
+        /// Does not wait for a mode on trial. The next start of netui does what is left.
+        at_once: bool,
+    },
+}
+
+/// What comes of [`Effect::Quit`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ending {
+    Now {
+        /// What the user has to know after netui has ended.
+        last_words: Option<String>,
+    },
+    /// The running action has a mode on trial. It was canceled, and undoes the mode unless the user
+    /// has just kept it.
+    OnceUndone,
 }
 
 /// The question whether to keep a profile. Holds raw text. Sanitize it before drawing it.

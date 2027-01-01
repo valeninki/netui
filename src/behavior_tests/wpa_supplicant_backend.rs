@@ -7,8 +7,9 @@ use super::mock_bus::{
     wpa_supplicant::{Bss, MockWpaSupplicant, profile_path},
 };
 use crate::{
-    app::{App, InputMode, SelectedNetworkAction},
-    backend::{WifiBackend, bus::Bus, wpa_supplicant::WpaSupplicantBackend},
+    app::{App, InputMode},
+    backend::{WifiBackend, wpa_supplicant::WpaSupplicantBackend},
+    event::Effect,
     model::{WifiNetwork, WifiSecurity},
 };
 
@@ -164,7 +165,7 @@ async fn a_confirmation_survives_a_refresh_only_while_its_profile_exists() {
     )])
     .await;
     let home = row(&backend, "home", WifiSecurity::WpaPersonal).await;
-    let mut app = App::new(Bus::default());
+    let mut app = App::new();
     let refresh = async |app: &mut App| {
         let rows = backend.get_networks().await.unwrap();
         list_networks(app, rows);
@@ -175,7 +176,7 @@ async fn a_confirmation_survives_a_refresh_only_while_its_profile_exists() {
     refresh(&mut app).await;
     assert_eq!(
         app.submit_confirmation(),
-        Some(SelectedNetworkAction::Forget { network: home })
+        Some(Effect::Forget { network: home })
     );
 
     app.forget_selected_network();
@@ -195,7 +196,7 @@ async fn connecting_is_refused_before_a_password_is_typed() {
         (&["wpa-eap"], vec![]),
     ] {
         let (_bus, mock, backend) = start(vec![(vec![bss(b"home", -40, key_mgmt)], saved)]).await;
-        let mut app = App::new(Bus::default());
+        let mut app = App::new();
         list_networks(&mut app, backend.get_networks().await.unwrap());
 
         assert_eq!(app.toggle_selected_network(), None);

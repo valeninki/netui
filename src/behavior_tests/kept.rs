@@ -159,8 +159,7 @@ async fn a_kept_mode_that_was_reset_is_known_after_a_crash_too() {
     session.connect_until_asked("home").await;
     // Its task ends without undoing anything, as if netui was killed.
     let adapter = session.network("home").objects.adapter;
-    let nothing = tokio::spawn(async {}).abort_handle();
-    session.app.replace_adapter_task(adapter, nothing);
+    assert!(session.netui.actions.end_adapter_task(&adapter));
     tokio::time::sleep(Duration::from_millis(100)).await;
     session.restart();
     session.clean_up().await;

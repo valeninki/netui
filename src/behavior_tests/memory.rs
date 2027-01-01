@@ -6,11 +6,11 @@
 use std::{fs, fs::File, os::unix::fs::FileExt};
 
 use crossterm::event::KeyCode;
-use tokio::sync::mpsc;
+use tokio::{runtime::Builder, sync::mpsc};
 use zeroize::Zeroizing;
 
 use super::{Harness, known, secured};
-use crate::event::BackendEvent;
+use crate::{actions::Actions, backend::bus::Bus, event::BackendEvent};
 
 /// Longer than what the field has room for at first, so that it has to grow.
 const LENGTH: usize = 200;
@@ -101,10 +101,19 @@ fn a_passphrase_is_gone_from_memory_after_its_prompt() {
 
     let mut submitted = type_passphrase();
     submitted.press(KeyCode::Enter);
-    assert_eq!(submitted.spawned(), 1);
+    let connect = submitted.effects.pop().expect("a connection");
     assert!(passphrase_is_in_memory(), "the connection needs it");
-    // Drops the task that connects.
-    drop(submitted);
+    // It only runs inside `block_on`, and so never reaches the system bus.
+    let runtime = Builder::new_current_thread().build().expect("a runtime");
+    let (events, _events) = mpsc::channel(1);
+    let mut actions = Actions::new(Bus::default(), events);
+    let guard = runtime.enter();
+    assert_eq!(actions.run(connect), None);
+    drop(guard);
+    assert_eq!(runtime.metrics().num_alive_tasks(), 1);
+    assert!(passphrase_is_in_memory(), "its task needs it");
+    // Drops the task.
+    drop((runtime, submitted));
     assert!(!passphrase_is_in_memory(), "after the connection");
 
     // The same if the running action asks for it.

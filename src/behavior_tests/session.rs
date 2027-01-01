@@ -18,15 +18,14 @@ use super::{
     },
 };
 use crate::{
-    app::{App, ConfigField, InputMode},
+    Netui,
+    app::{ConfigField, InputMode},
     backend::{
         DnsOverTlsMode,
         bus::{Bus, Timeouts},
         detect_wifi_backend, stored,
     },
-    connect::{start_connection, start_disconnection, start_forgetting},
-    event::{BackendEvent, KeepQuestion},
-    handle_terminal_event,
+    event::{BackendEvent, Effect, KeepQuestion},
     model::{Ipv4Method, NetworkInterface, WifiNetwork},
     render,
 };
@@ -90,7 +89,7 @@ impl Settings {
 }
 
 pub struct Session {
-    pub app: App,
+    pub netui: Netui,
     pub dns: RunningDns,
     pub iwd: RunningIwd,
     helper: Option<RunningHelper>,
@@ -130,11 +129,11 @@ impl Session {
             None => None,
         };
         let bus = private.bus(TIMEOUTS);
-        let mut app = App::new(bus.clone());
+        let mut netui = Netui::new(bus.clone());
         let networks = listed(&bus).await;
-        list_networks(&mut app, networks.clone());
+        list_networks(&mut netui.app, networks.clone());
         Self {
-            app,
+            netui,
             dns,
             iwd,
             helper,
@@ -162,7 +161,7 @@ impl Session {
 
     fn list_interfaces(&mut self) {
         let interfaces = self.interfaces.clone();
-        self.app
+        self.netui
             .apply_backend_event(BackendEvent::InterfacesUpdated(interfaces));
     }
 
@@ -179,7 +178,7 @@ impl Session {
 
     /// Another netui, which knows only what is on disk. To be called while no action is running.
     pub fn restart(&mut self) {
-        self.restart_on(self.app.bus());
+        self.restart_on(self.netui.actions.bus.clone());
     }
 
     pub fn restart_with(&mut self, timeouts: Timeouts) {
@@ -193,19 +192,19 @@ impl Session {
 
     /// Another netui that has not read the profiles yet.
     pub fn restart_unread(&mut self) {
-        self.restart_unread_on(self.app.bus());
+        self.restart_unread_on(self.netui.actions.bus.clone());
     }
 
     fn restart_unread_on(&mut self, bus: Bus) {
-        self.app = App::new(bus);
-        list_networks(&mut self.app, self.networks.clone());
+        self.netui = Netui::new(bus);
+        list_networks(&mut self.netui.app, self.networks.clone());
         self.list_interfaces();
     }
 
-    /// What `start_backends` does in the background, here at once.
+    /// What [`Netui::start_backends`] does in the background, here at once.
     pub fn read_profiles(&mut self) {
-        let event = stored::read(&self.app.bus());
-        self.app.apply_backend_event(event);
+        let event = stored::read(&self.netui.actions.bus.clone());
+        self.netui.apply_backend_event(event);
     }
 
     pub fn helper(&self) -> &RunningHelper {
@@ -213,19 +212,27 @@ impl Session {
     }
 
     pub fn press(&mut self, code: KeyCode) {
-        handle_terminal_event(&mut self.app, Event::Key(KeyEvent::from(code)));
+        self.netui
+            .handle_terminal_event(Event::Key(KeyEvent::from(code)));
     }
 
     /// The list as the backend sends it when something has changed.
     pub async fn refresh(&mut self) {
-        self.networks = listed(&self.app.bus()).await;
-        list_networks(&mut self.app, self.networks.clone());
+        self.networks = listed(&self.netui.actions.bus.clone()).await;
+        list_networks(&mut self.netui.app, self.networks.clone());
     }
 
     /// Edits the settings of a network, as a user would. For `eth0`, and for a network that the
     /// list shows as connected, this applies them.
     pub fn save(&mut self, ssid: &str, settings: Settings) {
-        while self.app.begin_config_edit().expect("a row").display_name() != ssid {
+        while self
+            .netui
+            .app
+            .begin_config_edit()
+            .expect("a row")
+            .display_name()
+            != ssid
+        {
             self.press(KeyCode::Esc);
             self.press(KeyCode::Down);
         }
@@ -233,13 +240,13 @@ impl Session {
             Some(_) => Ipv4Method::Static,
             None => Ipv4Method::Dhcp,
         };
-        if self.app.edit_config().ipv4_method != method {
+        if self.netui.app.edit_config().ipv4_method != method {
             self.press(KeyCode::Right);
         }
         let (address, gateway) = settings.address.unwrap_or_default();
         loop {
             self.press(KeyCode::Down);
-            let text = match self.app.edit_field().expect("an open editor") {
+            let text = match self.netui.app.edit_field().expect("an open editor") {
                 ConfigField::IpAddress => address,
                 ConfigField::Gateway => gateway,
                 ConfigField::Dns => settings.dns_servers,
@@ -253,11 +260,11 @@ impl Session {
                 self.press(KeyCode::Char(character));
             }
         }
-        while self.app.edit_config().dns_over_tls != settings.dns_over_tls {
+        while self.netui.app.edit_config().dns_over_tls != settings.dns_over_tls {
             self.press(KeyCode::Right);
         }
         self.press(KeyCode::Enter);
-        assert!(!self.app.is_editing_config(), "{:?}", self.status());
+        assert!(!self.netui.app.is_editing_config(), "{:?}", self.status());
     }
 
     pub fn network(&self, ssid: &str) -> WifiNetwork {
@@ -267,12 +274,12 @@ impl Session {
 
     pub async fn apply_until(&mut self, done: impl Fn(&BackendEvent) -> bool) {
         loop {
-            let event = tokio::time::timeout(PATIENCE, self.app.recv_backend_event())
+            let event = tokio::time::timeout(PATIENCE, self.netui.recv_backend_event())
                 .await
                 .expect("no such event")
                 .expect("event");
             let is_done = done(&event);
-            self.app.apply_backend_event(event);
+            self.netui.apply_backend_event(event);
             if is_done {
                 return;
             }
@@ -283,7 +290,7 @@ impl Session {
         self.apply_until(|event| matches!(event, BackendEvent::ActionCompleted(_)))
             .await;
 
-        assert_eq!(self.app.input_mode(), &InputMode::Normal);
+        assert_eq!(self.netui.app.input_mode(), &InputMode::Normal);
         // Only the profile outranks the user's files.
         assert!(
             !self
@@ -316,7 +323,7 @@ impl Session {
     /// Also waits for a reset of the DNS policy, if it is said to be pending.
     pub async fn until_settled(&mut self) {
         self.until_action_ends().await;
-        if self.app.status_message().starts_with("DoT pending") {
+        if self.netui.app.status_message().starts_with("DoT pending") {
             self.apply_until(|event| matches!(event, BackendEvent::DnsOverTlsSet { .. }))
                 .await;
         }
@@ -328,13 +335,14 @@ impl Session {
     }
 
     pub async fn assert_no_event_for(&mut self, time: Duration) {
-        let next = self.app.recv_backend_event();
+        let next = self.netui.recv_backend_event();
         assert!(tokio::time::timeout(time, next).await.is_err());
     }
 
     pub fn start_connection(&mut self, ssid: &str) {
         let network = self.network(ssid);
-        start_connection(&mut self.app, network, None);
+        let effect = self.netui.app.connect(network, None);
+        self.netui.run(effect);
     }
 
     /// Fails if netui asks about the profile.
@@ -357,7 +365,7 @@ impl Session {
             matches!(event, BackendEvent::KeepProfile { .. })
         })
         .await;
-        match self.app.input_mode() {
+        match self.netui.app.input_mode() {
             InputMode::Keep { question, .. } => question.clone(),
             mode => panic!("no question: {mode:?}"),
         }
@@ -372,13 +380,15 @@ impl Session {
 
     pub async fn disconnect(&mut self, ssid: &str) {
         let network = self.network(ssid);
-        start_disconnection(&mut self.app, network);
+        let effect = self.netui.app.begin(Effect::Disconnect { network });
+        self.netui.run(effect);
         self.until_settled().await;
     }
 
     pub fn start_forgetting(&mut self, ssid: &str) {
         let network = self.network(ssid);
-        start_forgetting(&mut self.app, network);
+        let effect = self.netui.app.begin(Effect::Forget { network });
+        self.netui.run(effect);
     }
 
     pub async fn forget(&mut self, ssid: &str) {
@@ -387,17 +397,20 @@ impl Session {
     }
 
     pub fn status(&self) -> (&str, bool) {
-        (self.app.status_message(), self.app.status_is_error())
+        (
+            self.netui.app.status_message(),
+            self.netui.app.status_is_error(),
+        )
     }
 
     pub fn last_log(&self) -> &str {
-        self.app.logs().last().expect("a log entry")
+        self.netui.app.logs().last().expect("a log entry")
     }
 
     pub fn screen(&mut self, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
-            .draw(|frame| render(frame, &mut self.app))
+            .draw(|frame| render(frame, &mut self.netui.app))
             .expect("draw");
         terminal.backend().to_string()
     }

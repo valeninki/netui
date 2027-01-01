@@ -27,12 +27,12 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, listed},
 };
 use crate::{
+    Netui,
     app::App,
     backend::DnsOverTlsMode,
     event::BackendEvent,
     handle_terminal_event,
     model::{ConfigTarget, Ipv4Method, WifiConfig},
-    start_backends,
 };
 
 const SERVERS: Settings = Settings {
@@ -83,7 +83,8 @@ async fn connected_with(profile: Settings) -> Session {
 }
 
 fn press(app: &mut App, code: KeyCode) {
-    handle_terminal_event(app, Event::Key(KeyEvent::from(code)));
+    let effect = handle_terminal_event(app, Event::Key(KeyEvent::from(code)));
+    assert_eq!(effect, None);
 }
 
 /// Opens the editor for a row.
@@ -103,7 +104,7 @@ fn editor(app: &mut App, name: &str) -> WifiConfig {
 }
 
 fn shown(session: &mut Session, name: &str) -> Profile {
-    let config = editor(&mut session.app, name);
+    let config = editor(&mut session.netui.app, name);
     config.profile().expect("a profile")
 }
 
@@ -112,7 +113,7 @@ fn run(session: &Session) -> PathBuf {
 }
 
 fn notes(session: &Session) -> Vec<String> {
-    let logs = session.app.logs();
+    let logs = session.netui.app.logs();
     logs.filter(|entry| entry.starts_with("Profile of"))
         .map(Into::into)
         .collect()
@@ -131,7 +132,7 @@ async fn answer(session: &mut Session, key: KeyCode) {
 async fn the_editor_shows_what_was_kept_before() {
     let mut session = home_with(EVERYTHING).await;
 
-    let config = editor(&mut session.app, HOME);
+    let config = editor(&mut session.netui.app, HOME);
 
     assert_eq!(config.ipv4_method, Ipv4Method::Static);
     assert_eq!(config.ip_address, "192.0.2.10/24");
@@ -139,9 +140,12 @@ async fn the_editor_shows_what_was_kept_before() {
     assert_eq!(config.dns_servers, "9.9.9.9");
     assert_eq!(config.dns_over_tls, DnsOverTlsMode::Strict);
     // The other networks have none.
-    assert_eq!(editor(&mut session.app, "cafe"), WifiConfig::default());
+    assert_eq!(
+        editor(&mut session.netui.app, "cafe"),
+        WifiConfig::default()
+    );
 
-    open_editor(&mut session.app, HOME);
+    open_editor(&mut session.netui.app, HOME);
     let screen = session.screen(100, 24);
     assert!(screen.contains("192.0.2.10/24"), "{screen}");
     assert!(screen.contains("Strict"), "{screen}");
@@ -157,7 +161,7 @@ async fn a_profile_with_a_list_of_servers_is_shown_whole() {
     session.dns.keep_before_start(HOME, servers.profile());
     session.restart();
 
-    let config = editor(&mut session.app, HOME);
+    let config = editor(&mut session.netui.app, HOME);
 
     assert_eq!(config.ipv4_method, Ipv4Method::Dhcp);
     assert_eq!(config.profile().unwrap(), servers.profile());
@@ -294,7 +298,7 @@ async fn a_network_that_is_not_connected_is_tried_and_asked_about_if_it_is_chang
     let mut session = home_with(EVERYTHING).await;
     session.save(HOME, SERVERS);
     assert_eq!(
-        session.app.status_message(),
+        session.netui.app.status_message(),
         "Profile saved, not in use until you connect again"
     );
 
@@ -387,7 +391,7 @@ async fn spoiled(spoil: impl FnOnce(&Session), reason: &str) -> Session {
         notes(&session),
         [line],
         "{:?}",
-        session.app.logs().collect::<Vec<_>>()
+        session.netui.app.logs().collect::<Vec<_>>()
     );
     session
 }
@@ -578,7 +582,7 @@ async fn a_directory_that_cannot_be_read_gives_one_line_and_no_profile() {
         return;
     }
     assert_eq!(shown(&mut session, HOME), Profile::default());
-    let logs: Vec<_> = session.app.logs().collect();
+    let logs: Vec<_> = session.netui.app.logs().collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert!(
         logs[0].starts_with("Cannot look for kept profiles: Permission denied"),
@@ -594,7 +598,7 @@ async fn no_directory_is_no_profile_and_not_an_error() {
     session.restart();
 
     assert_eq!(shown(&mut session, HOME), Profile::default());
-    assert_eq!(session.app.logs().count(), 0);
+    assert_eq!(session.netui.app.logs().count(), 0);
 }
 
 #[tokio::test]
@@ -626,7 +630,7 @@ async fn other_names_are_skipped_without_a_word() {
 
     // The one that is all right is read, and the rest says nothing.
     assert_eq!(shown(&mut session, HOME), EVERYTHING.profile());
-    assert_eq!(session.app.logs().count(), 0);
+    assert_eq!(session.netui.app.logs().count(), 0);
 }
 
 #[tokio::test]
@@ -776,8 +780,8 @@ async fn before_the_reading(user_does: impl FnOnce(&mut Session)) -> Session {
     session
 }
 
-fn wanted(session: &Session) -> crate::app::WantedProfile {
-    session.app.wanted_profile(&session.network(HOME)).unwrap()
+fn wanted(session: &Session) -> crate::model::WantedProfile {
+    session.netui.app.wanted_profile(&session.network(HOME))
 }
 
 #[tokio::test]
@@ -799,7 +803,7 @@ async fn what_was_kept_in_this_session_is_not_overwritten() {
                 target,
                 profile: kept,
             };
-            session.app.apply_backend_event(event);
+            session.netui.apply_backend_event(event);
         })
         .await;
 
@@ -814,7 +818,7 @@ async fn what_was_removed_in_this_session_is_not_brought_back() {
     let target = home_on_wlan3();
     let mut session = before_the_reading(|session| {
         session
-            .app
+            .netui
             .apply_backend_event(BackendEvent::ProfileRemoved { target });
     })
     .await;
@@ -828,7 +832,7 @@ async fn what_is_not_confirmed_in_this_session_is_not_overwritten() {
     let target = home_on_wlan3();
     let mut session = before_the_reading(|session| {
         session
-            .app
+            .netui
             .apply_backend_event(BackendEvent::ProfileUnconfirmed { target });
     })
     .await;
@@ -846,7 +850,7 @@ async fn a_network_that_was_forgotten_is_not_brought_back() {
                 interface,
                 uncertain: Vec::new(),
             };
-            session.app.apply_backend_event(event);
+            session.netui.apply_backend_event(event);
         })
         .await;
 
@@ -861,7 +865,7 @@ async fn a_network_that_was_forgotten_is_not_brought_back() {
             interface: Some("wlan4".into()),
             uncertain: Vec::new(),
         };
-        session.app.apply_backend_event(event);
+        session.netui.apply_backend_event(event);
     })
     .await;
     assert_eq!(shown(&mut session, HOME), EVERYTHING.profile());
@@ -885,17 +889,17 @@ async fn a_second_reading_is_ignored() {
 async fn the_backends_read_the_profiles_in_the_background() {
     let session = Session::start(Setup::default(), Script::default()).await;
     session.dns.keep_before_start(HOME, EVERYTHING.profile());
-    let bus = session.app.bus();
-    let mut app = App::new(bus.clone());
-    list_networks(&mut app, listed(&bus).await);
+    let bus = session.netui.actions.bus.clone();
+    let mut netui = Netui::new(bus.clone());
+    list_networks(&mut netui.app, listed(&bus).await);
 
-    start_backends(&app);
+    netui.start_backends();
     // The services have events of their own, and they do not stop.
     let reading = async {
         loop {
-            let event = app.recv_backend_event().await.expect("an event");
+            let event = netui.recv_backend_event().await.expect("an event");
             let is_read = matches!(event, BackendEvent::ProfilesRead { .. });
-            app.apply_backend_event(event);
+            netui.apply_backend_event(event);
             if is_read {
                 break;
             }
@@ -905,7 +909,7 @@ async fn the_backends_read_the_profiles_in_the_background() {
 
     assert!(found.is_ok(), "no profiles were read");
     assert_eq!(
-        editor(&mut app, HOME).profile().unwrap(),
+        editor(&mut netui.app, HOME).profile().unwrap(),
         EVERYTHING.profile()
     );
 }
@@ -921,7 +925,7 @@ async fn a_profile_with_all_defaults_is_not_taken() {
     let mut session = home_with(DEFAULTS).await;
     let wanted = wanted(&session);
     assert!(!wanted.is_chosen && !wanted.may_replace && wanted.kept.is_none());
-    assert_eq!(session.app.logs().count(), 0);
+    assert_eq!(session.netui.app.logs().count(), 0);
 
     session.connect(HOME).await;
 

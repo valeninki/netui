@@ -195,7 +195,7 @@ fn a_selection_that_disappears_is_not_passed_on_and_returns_with_its_row() {
         harness.press(code);
         assert_eq!(harness.app.input_mode(), &InputMode::Normal, "{code:?}");
     }
-    assert_eq!(harness.spawned(), 0);
+    assert_eq!(harness.effects, []);
 
     harness.apply(BackendEvent::WifiTurnedOff);
     harness.networks(vec![open("a", 90), known("b", 80)]);

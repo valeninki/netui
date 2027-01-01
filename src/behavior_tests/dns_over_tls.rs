@@ -7,6 +7,7 @@ use std::time::Duration;
 use crossterm::event::KeyCode;
 
 use super::{
+    Harness,
     connected_profiles::Unclear,
     mock_bus::{
         PrivateBus,
@@ -17,11 +18,7 @@ use super::{
     session::{DEFAULTS, STRICT, Session, Settings, soon},
     unkept::someone_sets,
 };
-use crate::{
-    app::App,
-    backend::{DnsOverTlsMode, bus::Bus},
-    event::BackendEvent,
-};
+use crate::{backend::DnsOverTlsMode, event::BackendEvent};
 
 const OFF: Settings = Settings {
     dns_over_tls: DnsOverTlsMode::Off,
@@ -324,7 +321,7 @@ async fn a_failure_is_shown_and_never_looks_like_success() {
         let shown = format!("Error: {reason}. Connected to home");
         assert_eq!(session.status(), (shown.as_str(), true));
         assert_eq!(session.last_log(), shown);
-        for entry in session.app.logs() {
+        for entry in session.netui.app.logs() {
             assert!(!entry.starts_with("Connected"), "{entry}");
         }
         // A narrow footer has room for the beginning only.
@@ -386,7 +383,7 @@ async fn strict_is_not_confirmed_if_resolved_may_go_on_with_plain_dns() {
         assert_eq!(session.dns.calls(), ["resolved reset"]);
         assert!(session.dns.sends_plain_queries(), "{reason}");
         assert_eq!(question.doubts, [format!("DoT not confirmed: {reason}")]);
-        assert!(session.app.status_is_error());
+        assert!(session.netui.app.status_is_error());
     }
 }
 
@@ -423,14 +420,14 @@ async fn a_strict_network_before_is_no_proof_that_resolved_uses_tls() {
     let mut session = Session::with_home(setup, Script::default(), STRICT).await;
     session.connect("cafe").await;
     session.connect_and_keep("home").await;
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
     session.save("cafe", STRICT);
 
     let question = session.connect_and_keep("cafe").await;
 
     assert!(session.dns.sends_plain_queries());
     assert_eq!(question.doubts.len(), 1, "{:?}", session.status());
-    assert!(session.app.status_is_error());
+    assert!(session.netui.app.status_is_error());
 }
 
 #[zbus::proxy(
@@ -488,9 +485,9 @@ async fn strict_is_not_confirmed_because_it_was_before() {
             // Either resolved has started over, or netui says that it is not confirmed.
             let is_encrypted = reset_polkit == Polkit::Allows;
             assert_eq!(session.dns.sends_plain_queries(), !is_encrypted);
-            assert_eq!(session.app.status_is_error(), !is_encrypted);
+            assert_eq!(session.netui.app.status_is_error(), !is_encrypted);
             let doubt = "Error: DoT not confirmed: queries may stay unencrypted";
-            let is_doubted = session.app.status_message().starts_with(doubt);
+            let is_doubted = session.netui.app.status_message().starts_with(doubt);
             assert_eq!(is_doubted, !is_encrypted, "{:?}", session.status());
         }
     }
@@ -513,7 +510,7 @@ async fn resolved_starts_over_between_strict_networks_with_the_same_server() {
     session.connect("home").await;
 
     assert_eq!(session.dns.calls().len(), calls + 2);
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
 }
 
 /// Or netui would ask for a password at nearly every connection.
@@ -802,7 +799,7 @@ async fn a_link_without_ordinary_lookups_is_warned_about() {
     let mut session = Session::with_home(setup, Script::default(), SERVERS).await;
     let question = session.connect_and_keep("home").await;
     assert!(question.doubts.is_empty(), "{:?}", question.doubts);
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
 }
 
 #[tokio::test]
@@ -867,7 +864,7 @@ async fn nothing_is_left_to_reset_once_networkd_manages_the_link() {
 
     session.connect("cafe").await;
 
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
     assert_eq!(session.dns.mode_in_use(), "opportunistic");
 }
 
@@ -880,7 +877,7 @@ async fn a_refused_mode_is_not_reset_but_an_unanswered_one_is() {
         };
         let mut session = Session::with_home(setup, None, STRICT).await;
         session.connect("home").await;
-        assert!(session.app.status_is_error());
+        assert!(session.netui.app.status_is_error());
         let before = session.dns.calls().len();
 
         session.dns.set_polkit(Polkit::Allows);
@@ -888,7 +885,7 @@ async fn a_refused_mode_is_not_reset_but_an_unanswered_one_is() {
 
         // netui cannot see that nobody can allow what it has stopped waiting for.
         assert_eq!(session.dns.calls().len() > before, is_reset);
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 }
 
@@ -909,7 +906,7 @@ async fn a_new_connection_does_not_wait_for_the_reset_after_the_last_one() {
     let reset = "Connected to home, DoT reset to default on wlan3";
     assert_eq!(session.status(), (reset, false));
     let stopped = "[DNS] Stopped waiting for DoT because of a new action";
-    assert!(session.app.logs().any(|entry| entry == stopped));
+    assert!(session.netui.app.logs().any(|entry| entry == stopped));
 }
 
 /// A mode that nobody has kept is taken back, also if the call for it cannot be.
@@ -1190,22 +1187,22 @@ async fn canceling_after_a_move_does_not_claim_the_connection() {
 
 #[test]
 fn only_a_failure_replaces_a_newer_status() {
-    let mut app = App::new(Bus::default());
-    app.begin_backend_action().expect("nothing else runs");
-    let action = app.action_number();
+    let mut harness = Harness::new();
+    assert!(harness.app.begin_action());
+    let action = harness.app.action_number();
     let pending = "DoT pending. Connected to home";
-    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
+    harness.apply(BackendEvent::ActionCompleted(Ok(pending.into())));
     let ended = |result| BackendEvent::DnsOverTlsSet { action, result };
 
-    app.toggle_show_ipv6();
-    app.apply_backend_event(ended(Ok("Connected to home, DoT set to strict".into())));
-    assert_eq!(app.status_message(), "IPv6 display: enabled");
-    app.apply_backend_event(ended(Err("DoT not set to strict".into())));
+    harness.app.toggle_show_ipv6();
+    harness.apply(ended(Ok("Connected to home, DoT set to strict".into())));
+    assert_eq!(harness.app.status_message(), "IPv6 display: enabled");
+    harness.apply(ended(Err("DoT not set to strict".into())));
 
-    assert_eq!(app.status_message(), "DoT not set to strict");
-    assert!(app.status_is_error());
+    assert_eq!(harness.app.status_message(), "DoT not set to strict");
+    assert!(harness.app.status_is_error());
     assert_eq!(
-        app.logs().collect::<Vec<_>>(),
+        harness.app.logs().collect::<Vec<_>>(),
         [
             pending,
             "[DNS] Connected to home, DoT set to strict",
@@ -1217,31 +1214,31 @@ fn only_a_failure_replaces_a_newer_status() {
 /// Both say the same while their reset is pending. See `DESIGN.md`, F11.
 #[test]
 fn a_reset_replaces_only_the_status_of_its_own_adapter() {
-    let mut app = App::new(Bus::default());
+    let mut harness = Harness::new();
     let pending = "DoT pending. Connected to home";
-    app.begin_backend_action().expect("nothing else runs");
-    let on_wlan3_action = app.action_number();
-    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
-    app.begin_backend_action().expect("nothing else runs");
-    let on_wlan4_action = app.action_number();
-    app.apply_backend_event(BackendEvent::ActionCompleted(Ok(pending.into())));
+    assert!(harness.app.begin_action());
+    let on_wlan3_action = harness.app.action_number();
+    harness.apply(BackendEvent::ActionCompleted(Ok(pending.into())));
+    assert!(harness.app.begin_action());
+    let on_wlan4_action = harness.app.action_number();
+    harness.apply(BackendEvent::ActionCompleted(Ok(pending.into())));
 
     let on_wlan3 = "Connected to home, DoT reset to default on wlan3";
-    app.apply_backend_event(BackendEvent::DnsOverTlsSet {
+    harness.apply(BackendEvent::DnsOverTlsSet {
         action: on_wlan3_action,
         result: Ok(on_wlan3.into()),
     });
-    assert_eq!(app.status_message(), pending);
+    assert_eq!(harness.app.status_message(), pending);
     assert_eq!(
-        app.logs().last(),
+        harness.app.logs().last(),
         Some(format!("[DNS] {on_wlan3}").as_str())
     );
 
     let on_wlan4 = "Connected to home, DoT reset to default on wlan4";
-    app.apply_backend_event(BackendEvent::DnsOverTlsSet {
+    harness.apply(BackendEvent::DnsOverTlsSet {
         action: on_wlan4_action,
         result: Ok(on_wlan4.into()),
     });
-    assert_eq!(app.status_message(), on_wlan4);
-    assert!(!app.status_is_error());
+    assert_eq!(harness.app.status_message(), on_wlan4);
+    assert!(!harness.app.status_is_error());
 }

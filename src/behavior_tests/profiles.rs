@@ -17,15 +17,14 @@ use super::{
     session::{DEFAULTS, EVERYTHING, STRICT, Session, Settings, TIMEOUTS, soon},
 };
 use crate::{
+    Netui,
     app::InputMode,
     backend::{
         BackendError, DnsOverTlsMode,
         bus::Cancel,
         helper::{Client, Trial},
     },
-    connect::start_connection,
     event::BackendEvent,
-    handle_terminal_event,
 };
 
 const APPLY: &str = "Apply home, connected to nothing";
@@ -117,7 +116,7 @@ async fn every_change_is_asked_about_also_going_back_to_the_defaults() {
         // The defaults need none.
         let profile = Some(settings.profile()).filter(|profile| *profile != Profile::default());
         assert_eq!(session.profile_of("home"), profile);
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
     assert_eq!(session.status(), (REMOVED, false));
     assert_eq!(
@@ -150,7 +149,7 @@ async fn the_question_can_be_answered_during_a_scan() {
     let mut session = with_everything(Script::default()).await;
     session.connect_until_asked("home").await;
     session
-        .app
+        .netui
         .apply_backend_event(BackendEvent::WifiScanStateChanged(true));
 
     session.press(KeyCode::Char('y'));
@@ -182,7 +181,10 @@ async fn without_a_y_in_time_the_profile_is_undone() {
     for key in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('q')] {
         session.press(key);
     }
-    assert!(matches!(session.app.input_mode(), InputMode::Keep { .. }));
+    assert!(matches!(
+        session.netui.app.input_mode(),
+        InputMode::Keep { .. }
+    ));
     session.until_action_ends().await;
 
     assert!(asked.elapsed() > TIMEOUTS.keep - Duration::from_millis(100));
@@ -207,8 +209,14 @@ async fn a_y_that_comes_too_late_is_not_reported_as_kept() {
     assert_eq!(session.status(), ("Keeping the profile...", false));
     session.until_action_ends().await;
 
-    assert!(session.app.status_message().contains("Profile undone"));
-    assert!(session.app.status_is_error());
+    assert!(
+        session
+            .netui
+            .app
+            .status_message()
+            .contains("Profile undone")
+    );
+    assert!(session.netui.app.status_is_error());
 }
 
 #[tokio::test]
@@ -225,7 +233,7 @@ async fn n_and_escape_undo_the_profile_at_once() {
             session.status(),
             ("Profile undone. Connected to home", false)
         );
-        assert!(!session.app.should_quit());
+        assert!(!session.netui.app.should_quit());
 
         // It was not kept, so it is asked about again.
         session.connect("cafe").await;
@@ -250,7 +258,7 @@ async fn undoing_a_change_brings_back_the_profile_that_was_kept() {
     session.disconnect("home").await;
     session.save("home", EVERYTHING);
     session.connect("home").await;
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
 }
 
 #[tokio::test]
@@ -399,7 +407,7 @@ async fn after_a_problem_with_undoing_the_defaults_are_applied_again() {
 
         assert_eq!(session.profile_of("home"), None);
         assert_eq!(session.dns.mode_in_use(), "opportunistic");
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 }
 
@@ -461,8 +469,7 @@ async fn the_profile_is_undone_if_netui_vanishes() {
     let mut session = with_everything(Script::default()).await;
     session.connect_until_asked("home").await;
     let adapter = session.network("home").objects.adapter;
-    let nothing = tokio::spawn(async {}).abort_handle();
-    session.app.replace_adapter_task(adapter, nothing);
+    assert!(session.netui.actions.end_adapter_task(&adapter));
     soon("the helper undoes it", || !session.helper().has_trial()).await;
     assert_eq!(session.profile_of("home"), None);
     // Nobody has said so.
@@ -472,9 +479,9 @@ async fn the_profile_is_undone_if_netui_vanishes() {
     let mut session = with_everything(Script::default()).await;
     session.connect_until_asked("home").await;
     let control_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    handle_terminal_event(&mut session.app, Event::Key(control_c));
-    assert!(session.app.should_quit());
-    session.app = crate::app::App::new(session.app.bus());
+    session.netui.handle_terminal_event(Event::Key(control_c));
+    assert!(session.netui.app.should_quit());
+    session.netui = Netui::new(session.netui.actions.bus.clone());
     soon("the helper undoes it", || !session.helper().has_trial()).await;
     assert_eq!(session.profile_of("home"), None);
 }
@@ -486,8 +493,8 @@ async fn a_failed_or_canceled_connection_undoes_the_profile() {
     session.connect("home").await;
     assert_eq!(session.helper().calls(), [APPLY, "Revert"]);
     assert_eq!(session.profile_of("home"), None);
-    assert!(session.app.status_is_error());
-    assert!(!session.app.status_message().contains("Connected"));
+    assert!(session.netui.app.status_is_error());
+    assert!(!session.netui.app.status_message().contains("Connected"));
 
     let mut session = with_everything(Script::default()).await;
     session.iwd.set_radio(Radio {
@@ -626,7 +633,7 @@ async fn netui_does_not_connect_without_the_profile_of_the_user() {
         assert_eq!(session.profile_of("home"), None);
         // Nobody can allow it later either.
         assert!(!is_installed || !session.helper().is_asking());
-        for entry in session.app.logs() {
+        for entry in session.netui.app.logs() {
             assert!(!entry.contains("Connected"), "{entry}");
         }
         let footer = session.footer(80);
@@ -640,7 +647,7 @@ async fn a_profile_is_not_tried_for_a_row_of_iwd_once_only_wpa_supplicant_runs()
     let session = with_everything(Script::default()).await;
     let home = session.network("home");
     let Session {
-        mut app,
+        mut netui,
         iwd,
         private,
         ..
@@ -653,12 +660,13 @@ async fn a_profile_is_not_tried_for_a_row_of_iwd_once_only_wpa_supplicant_runs()
     };
     let _wpa_supplicant = MockWpaSupplicant::start(&private, vec![(vec![bss], vec![])]).await;
 
-    start_connection(&mut app, home, None);
+    let effect = netui.app.connect(home, None);
+    netui.run(effect);
     loop {
-        let event = tokio::time::timeout(TIMEOUTS.join, app.recv_backend_event());
+        let event = tokio::time::timeout(TIMEOUTS.join, netui.recv_backend_event());
         let event = event.await.expect("the action ends").expect("event");
         let is_done = matches!(event, BackendEvent::ActionCompleted(_));
-        app.apply_backend_event(event);
+        netui.apply_backend_event(event);
         if is_done {
             break;
         }
@@ -666,7 +674,7 @@ async fn a_profile_is_not_tried_for_a_row_of_iwd_once_only_wpa_supplicant_runs()
 
     let shown = "Error: Not connected: backend operation is not available: this network was \
                  listed by iwd, but netui uses wpa_supplicant now";
-    assert_eq!(app.status_message(), shown);
+    assert_eq!(netui.app.status_message(), shown);
 }
 
 /// The next helper undoes it, but netui cannot see that.
@@ -809,7 +817,7 @@ async fn saved_defaults_replace_what_was_kept_before_a_restart() {
         assert_eq!(session.dns.mode_in_use(), "opportunistic");
         session.press(KeyCode::Char('n'));
         session.until_action_ends().await;
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
         let is_back = || session.dns.mode_in_use() == mode;
         soon("the kept mode is back", is_back).await;
 
@@ -916,6 +924,7 @@ async fn the_next_helper_is_asked_if_one_is_stopping() {
     assert_eq!(session.helper().calls(), [APPLY, APPLY, APPLY, "Keep"]);
     assert_eq!(session.status(), (KEPT, false));
     let retries: Vec<_> = session
+        .netui
         .app
         .logs()
         .filter(|entry| entry.contains("trying again"))
@@ -995,7 +1004,7 @@ async fn only_a_confirmed_answer_counts_as_kept() {
 
         let shown = format!("Error: {reason}. Connected to home");
         assert_eq!(session.status(), (shown.as_str(), true));
-        for entry in session.app.logs() {
+        for entry in session.netui.app.logs() {
             assert!(!entry.contains("kept on"), "{entry}");
         }
         // It is not sent again, because the next helper knows nothing about it.
@@ -1258,7 +1267,11 @@ async fn a_setting_of_resolvectl_that_does_not_contradict_the_profile_is_no_reas
         assert_eq!(question.doubts, Vec::<String>::new());
         session.press(KeyCode::Char('y'));
         session.until_action_ends().await;
-        assert!(!session.app.status_is_error(), "{:?}", session.status());
+        assert!(
+            !session.netui.app.status_is_error(),
+            "{:?}",
+            session.status()
+        );
         assert_eq!(session.profile_of("home"), Some(settings.profile()));
     }
 }
@@ -1311,12 +1324,13 @@ async fn an_address_that_iwd_would_set_too_is_refused() {
 
         assert!(
             session
+                .netui
                 .app
                 .status_message()
                 .starts_with("Error: Not connected: ")
         );
-        assert!(session.app.status_message().ends_with(reason));
-        assert!(session.app.status_is_error());
+        assert!(session.netui.app.status_message().ends_with(reason));
+        assert!(session.netui.app.status_is_error());
         assert!(session.helper().calls().is_empty());
         assert!(!has_joined_home(&session));
     }
@@ -1325,7 +1339,7 @@ async fn an_address_that_iwd_would_set_too_is_refused() {
     let mut session = Session::with_home(Setup::default(), Script::default(), STRICT).await;
     session.iwd.set_configures_network(Some(true));
     session.connect_and_keep("home").await;
-    assert!(!session.app.status_is_error());
+    assert!(!session.netui.app.status_is_error());
 }
 
 #[tokio::test]
@@ -1378,7 +1392,7 @@ async fn files_for_certain_networks_make_netui_join_first() {
         session.disconnect("home").await;
         session.connect("home").await;
         assert_eq!(session.helper().calls(), [CONNECTED, "Keep"]);
-        assert!(!session.app.status_is_error());
+        assert!(!session.netui.app.status_is_error());
     }
 
     // The profile cannot be applied, so netui does not stay connected.
@@ -1398,8 +1412,14 @@ async fn files_for_certain_networks_make_netui_join_first() {
     let mut session = Session::with_home(setup.clone(), Script::default(), EVERYTHING).await;
     file(&session);
     session.connect("home").await;
-    assert!(session.app.status_message().ends_with("Disconnected again"));
-    assert!(session.app.status_is_error());
+    assert!(
+        session
+            .netui
+            .app
+            .status_message()
+            .ends_with("Disconnected again")
+    );
+    assert!(session.netui.app.status_is_error());
     assert!(!session.is_connected());
     assert!(session.helper().calls().is_empty());
 
