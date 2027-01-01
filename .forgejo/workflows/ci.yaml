@@ -162,12 +162,15 @@ jobs:
           # hooks, the flake source) have no deriver; they are hundreds of
           # tiny paths that each cost a server round trip and that every
           # client already gets from nixpkgs or git. (The image has no awk.)
+          # Downloaded archives (crane names those of crates cargo-src-*) stay out as
+          # well: what was unpacked from them is in the cache, which is enough.
           : > "/tmp/ci-new-paths"
           if [ -s "/tmp/ci-candidates" ]; then
             xargs nix-store --query --deriver < "/tmp/ci-candidates" \
               | paste "/tmp/ci-candidates" - \
               | { grep -v "$(printf '\tunknown-deriver$')" || true; } \
-              | cut -f1 > "/tmp/ci-new-paths"
+              | cut -f1 \
+              | { grep -vE '\.tar\.[gx]z$|-cargo-src-[^/]*$' || true; } > "/tmp/ci-new-paths"
           fi
           echo "$(wc -l < "/tmp/ci-candidates") new store paths, $(wc -l < "/tmp/ci-new-paths") built in this job"
           if [ ! -s "/tmp/ci-new-paths" ]; then
@@ -177,8 +180,10 @@ jobs:
           "$attic" login ci "$ATTIC_URL" "$ATTIC_TOKEN"
           # Attic skips paths the cache or cache.nixos.org already has, so a
           # retry resumes where a dropped connection stopped.
+          # One path at a time: the server keeps its database in SQLite, and with
+          # more at once its requests timed out waiting for a connection.
           for attempt in 1 2 3; do
-            if "$attic" push --stdin "ci:$ATTIC_CACHE" < "/tmp/ci-new-paths"; then
+            if "$attic" push --jobs 1 --stdin "ci:$ATTIC_CACHE" < "/tmp/ci-new-paths"; then
               exit 0
             fi
             echo "attic push attempt $attempt failed" >&2
