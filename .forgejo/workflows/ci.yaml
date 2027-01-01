@@ -36,7 +36,7 @@ env:
   ATTIC_CACHE: netui
   # Public signing key of the `netui` cache, as `attic cache info netui` shows
   # it. The cache is not used while this is empty.
-  ATTIC_PUBLIC_KEY: ""
+  ATTIC_PUBLIC_KEY: "netui:K/WLIeYozrtuCw9UxhvB7iQ4RaGFKnsROvNq+YG/SYQ="
 
 jobs:
   checks:
