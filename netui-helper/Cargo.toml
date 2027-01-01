@@ -1,6 +1,6 @@
 [package]
 name = "netui-helper"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -17,7 +17,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
-zbus = { version = "6.11", default-features = false, features = ["proxy", "service", "tokio"] }
+zbus = { version = "6.12", default-features = false, features = ["proxy", "service", "tokio"] }
 
 [dev-dependencies]
 # For `fnmatch`, which networkd matches names with.
@@ -25,4 +25,4 @@ libc = "0.2"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 regex-syntax = "0.8"
 # For the dbus-broker of the tests.
-zbus = { version = "6.11", default-features = false, features = ["p2p"] }
+zbus = { version = "6.12", default-features = false, features = ["p2p"] }

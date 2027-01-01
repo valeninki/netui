@@ -1,6 +1,6 @@
 [package]
 name = "netui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -23,7 +23,7 @@ signal-hook = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"
-zbus = { version = "6.11", default-features = false, features = ["proxy", "service", "tokio", "unixexec"] }
+zbus = { version = "6.12", default-features = false, features = ["proxy", "service", "tokio", "unixexec"] }
 zeroize = "1.9"
 
 [dev-dependencies]
@@ -33,7 +33,7 @@ regex-syntax = "0.8"
 # For the terminal of a netui in another process, and the time that it has computed.
 rustix = { version = "1", features = ["pty", "termios", "time"] }
 # For the dbus-broker of the tests.
-zbus = { version = "6.11", default-features = false, features = ["p2p"] }
+zbus = { version = "6.12", default-features = false, features = ["p2p"] }
 
 # Less than two thirds of the size, and less memory in use.
 [profile.release]
