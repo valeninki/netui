@@ -172,6 +172,17 @@ can neither connect nor disconnect. For that, netui needs iwd.
   mode. That is a limit of systemd-resolved.
 - Hidden networks cannot be joined for the first time.
 
+## Development
+
+CI (`.forgejo/workflows/ci.yaml`) checks the formatting, runs clippy and `cargo audit`, checks the
+files in `dist/`, and builds both packages, which runs the tests. It does not run the VM test, which
+needs KVM and about 20 minutes. Run that by hand before a release tag, and before merging a change to
+`netui-helper/`, `dist/`, `tests/vm/`, the NixOS module or how netui applies settings:
+
+```sh
+nix build -L .#checks.x86_64-linux.netui-helper-vm
+```
+
 ## License
 
 `netui` is distributed under the [MIT License](LICENSE).

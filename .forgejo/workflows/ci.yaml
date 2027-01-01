@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch replaces the run of the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Runner requirements: a Forgejo runner with a Docker (or Podman) backend whose
+# `ubuntu-latest` label is a container label. The label only selects the runner;
+# the job runs in the official `nixos/nix` image below. Job and container limits
+# are the runner's to set.
+#
+# Secrets: none are required. Set the optional `NIX_GITHUB_TOKEN` repository
+# secret to a GitHub token only if fetching the flake inputs from GitHub hits
+# anonymous rate limits.
+#
+# Binary cache: with the `ATTIC_TOKEN` secret (an Attic token with pull and push
+# access to the private `netui` cache on the cluster's Attic server) and the
+# cache's public key in ATTIC_PUBLIC_KEY below, jobs substitute earlier builds,
+# and on push events upload what they built, so the next run reuses the Cargo
+# dependency derivations instead of compiling them. Without either one (e.g.
+# pull requests from forks) the job builds everything itself. The in-cluster
+# address is used because the public one sits behind Cloudflare, which rejects
+# uploads over 100 MB.
+#
+# The VM test (`checks.x86_64-linux.netui-helper-vm`) needs KVM, which job
+# containers do not have. Run it by hand, see the README.
+
+env:
+  ATTIC_URL: http://attic.attic-k8s.svc.cluster.local/
+  ATTIC_HOST: attic.attic-k8s.svc.cluster.local
+  ATTIC_CACHE: netui
+  # Public signing key of the `netui` cache, as `attic cache info netui` shows
+  # it. The cache is not used while this is empty.
+  ATTIC_PUBLIC_KEY: ""
+
+jobs:
+  checks:
+    # A branch of this repository was already checked when it was pushed.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      # Pinned for reproducibility, and the same image as steam-tui, so the
+      # runner stores it once. The image runs as root with single-user Nix,
+      # build users, and `sandbox = false`.
+      image: nixos/nix:2.35.4
+    steps:
+      # The nixos/nix image ships no Node.js, so JavaScript actions such as
+      # actions/checkout cannot run in it. Check out with the image's git and
+      # the job token instead.
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # The workspace may be owned by another uid; both git and Nix's
+          # flake fetcher refuse such repositories without this.
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "$SERVER_URL/$REPOSITORY.git"
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git config --local http.extraHeader "Authorization: Basic $auth"
+          # Prefer a shallow fetch of the exact commit; fall back to the full
+          # ref if the server does not allow fetching a commit by id.
+          git fetch -q --no-tags --depth=1 origin "$SHA" \
+            || git fetch -q --no-tags origin "+$REF:refs/remotes/origin/ci"
+          git checkout -q --detach "$SHA"
+          git config --local --unset-all http.extraHeader
+          git log -1 --oneline
+      - name: Configure Nix
+        shell: bash
+        env:
+          NIX_GITHUB_TOKEN: ${{ secrets.NIX_GITHUB_TOKEN }}
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/nix"
+          use_cache=
+          if [ -n "${ATTIC_TOKEN:-}" ] && [ -n "$ATTIC_PUBLIC_KEY" ]; then
+            use_cache=1
+            # The cache is private: Nix authenticates with the token as the
+            # netrc password.
+            ( umask 077
+              printf 'machine %s\npassword %s\n' "$ATTIC_HOST" "$ATTIC_TOKEN" \
+                > "$HOME/.config/nix/netrc" )
+          fi
+          {
+            echo "experimental-features = nix-command flakes"
+            # The runner has little memory and disk to spare. Build one
+            # derivation at a time, with one rustc and one test thread.
+            echo "max-jobs = 1"
+            echo "cores = 1"
+            if [ -n "$use_cache" ]; then
+              echo "extra-substituters = ${ATTIC_URL}${ATTIC_CACHE}"
+              echo "extra-trusted-public-keys = $ATTIC_PUBLIC_KEY"
+              echo "netrc-file = $HOME/.config/nix/netrc"
+              # Build locally when the cache cannot serve a path.
+              echo "fallback = true"
+            fi
+            if [ -n "${NIX_GITHUB_TOKEN:-}" ]; then
+              echo "access-tokens = github.com=$NIX_GITHUB_TOKEN"
+            fi
+          } > "$HOME/.config/nix/nix.conf"
+          nix --version
+          # Snapshot the store so the push step uploads only what this job
+          # added.
+          nix path-info --all | grep -v '\.drv$' | sort > "/tmp/ci-store-before"
+      # Building the two packages runs the tests, in the release profile.
+      - name: Format, clippy, tests and dist files
+        shell: bash
+        run: |
+          nix build --print-build-logs --no-link --keep-going \
+            .#checks.x86_64-linux.formatting \
+            .#checks.x86_64-linux.clippy \
+            .#netui \
+            .#netui-helper \
+            .#checks.x86_64-linux.dist-files
+      # Only evaluates, which needs no KVM. Catches a NixOS module or a test
+      # that a new nixpkgs has broken, but runs nothing.
+      - name: VM test still evaluates
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: nix eval --raw .#checks.x86_64-linux.netui-helper-vm.drvPath
+      # Needs the network for the advisory database, so it is no derivation.
+      # cargo-audit calls cargo to look for yanked crates.
+      - name: Cargo audit
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-audit --command cargo-audit audit
+      # Runs even when a check failed, so dependency derivations that did
+      # build are still cached for the next run, but not when a newer push
+      # cancelled this one. A cache problem must not fail a run whose checks
+      # passed, so this step may fail on its own.
+      - name: Push to binary cache
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ATTIC_TOKEN:-}" ] || [ -z "$ATTIC_PUBLIC_KEY" ]; then
+            echo "ATTIC_TOKEN or ATTIC_PUBLIC_KEY is not set; not pushing."
+            exit 0
+          fi
+          nix path-info --all | grep -v '\.drv$' | sort > "/tmp/ci-store-after"
+          comm -13 "/tmp/ci-store-before" "/tmp/ci-store-after" > "/tmp/ci-candidates" || true
+          # Keep only paths a derivation built (or fetched) in this job. Files
+          # copied into the store while evaluating (nixpkgs patches and setup
+          # hooks, the flake source) have no deriver; they are hundreds of
+          # tiny paths that each cost a server round trip and that every
+          # client already gets from nixpkgs or git. (The image has no awk.)
+          : > "/tmp/ci-new-paths"
+          if [ -s "/tmp/ci-candidates" ]; then
+            xargs nix-store --query --deriver < "/tmp/ci-candidates" \
+              | paste "/tmp/ci-candidates" - \
+              | { grep -v "$(printf '\tunknown-deriver$')" || true; } \
+              | cut -f1 > "/tmp/ci-new-paths"
+          fi
+          echo "$(wc -l < "/tmp/ci-candidates") new store paths, $(wc -l < "/tmp/ci-new-paths") built in this job"
+          if [ ! -s "/tmp/ci-new-paths" ]; then
+            exit 0
+          fi
+          attic="$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#attic-client)/bin/attic"
+          "$attic" login ci "$ATTIC_URL" "$ATTIC_TOKEN"
+          # Attic skips paths the cache or cache.nixos.org already has, so a
+          # retry resumes where a dropped connection stopped.
+          for attempt in 1 2 3; do
+            if "$attic" push --stdin "ci:$ATTIC_CACHE" < "/tmp/ci-new-paths"; then
+              exit 0
+            fi
+            echo "attic push attempt $attempt failed" >&2
+            sleep 10
+          done
+          exit 1

@@ -121,7 +121,16 @@
             netui-helper = netui-helper;
           };
 
+          # CI builds these by name, not with `nix flake check`, which would also run the VM test.
+          # The tests run when the two packages are built.
           checks = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            formatting = craneLib.cargoFmt commonArgs;
+            clippy = craneLib.cargoClippy (commonArgs // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+              # Nothing builds on top of it, so keep its target directory out of the cache.
+              doInstallCargoArtifacts = false;
+            });
             dist-files = import ./tests/dist-files.nix { inherit pkgs netui-helper; };
             netui-helper-vm = import ./tests/vm/netui-helper.nix {
               inherit pkgs;
