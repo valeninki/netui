@@ -21,8 +21,8 @@ use std::{
 use netui_helper::{DnsOverTlsMode, Link, Profile, store};
 use tokio::{fs, sync::mpsc, task::AbortHandle, time::sleep};
 
+use super::{Actions, Done};
 use crate::{
-    actions::{Actions, Done},
     backend::{
         BackendError,
         bus::{Bus, Cancel},

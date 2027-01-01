@@ -8,8 +8,8 @@ Terminal network manager in Rust, for systemd-networkd, systemd-resolved and iwd
 - `src/input.rs`: keys. `src/ui.rs`: drawing. `src/terminal.rs`: the terminal.
 - `src/model.rs`: networks, links, editor settings, targets. `src/event.rs`: what is sent to the app,
   and the effects that it returns.
-- `src/actions.rs`: runs the effects, starts and ends every action.
-- `src/connect.rs`: joining a network. `src/apply.rs`: trying, checking and keeping a profile.
+- `src/actions/`: runs the effects, starts and ends every action. `connect.rs` joins and leaves a
+  network, `forget.rs` forgets one, `apply.rs` tries, checks and keeps a profile.
 - `src/backend/`: D-Bus access. `kept.rs` and `unkept.rs` hold what has to be undone.
 - `src/behavior_tests/`: tests against mock services on a private bus (`mock_bus/`).
 - `netui-helper/`: the root D-Bus service that stores profiles. `dist/`: its unit, D-Bus and polkit files.

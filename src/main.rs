@@ -1,10 +1,8 @@
 mod actions;
 mod app;
-mod apply;
 mod backend;
 #[cfg(test)]
 mod behavior_tests;
-mod connect;
 mod event;
 mod input;
 mod model;
@@ -23,10 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actions::Actions;
+use actions::{Actions, start_undoing_leftovers};
 use app::App;
 use backend::{bus::Bus, networkd, spawn_wifi_listener, stored};
-use connect::start_undoing_leftovers;
 use crossterm::event::{self as crossterm_event, Event};
 use event::{BackendEvent, Effect};
 use input::handle_terminal_event;

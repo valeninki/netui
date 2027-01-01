@@ -1,19 +1,26 @@
 //! Does what [`crate::app::App`] has decided. Starts and ends every action.
 
+mod apply;
+mod connect;
+mod forget;
+
 use std::collections::HashMap;
 
 use tokio::{sync::mpsc, task::AbortHandle};
 use zbus::OwnedObjectPath;
 
+use apply::{Status, start_applying};
+pub use connect::start_undoing_leftovers;
+use connect::{Reset, start_connection, start_disconnection};
+use forget::start_forgetting;
+
 use crate::{
-    apply::{Status, start_applying},
     backend::{
         bus::{Bus, Cancel, CancelHandle},
         resolved::ChangedAdapters,
         stored,
         unkept::UnkeptModes,
     },
-    connect::{Reset, start_connection, start_disconnection, start_forgetting},
     event::{BackendEvent, Effect, Ending},
 };
 
