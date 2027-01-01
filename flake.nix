@@ -74,7 +74,11 @@
             overlays = [ rust-overlay.overlays.default ];
           };
           rustToolchain = pkgs.rust-bin.stable.latest.default;
-          craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+          # The same compiler without the documentation, which is over 700 MB that no build reads.
+          buildToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+            extensions = [ "clippy" "rustfmt" ];
+          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain buildToolchain;
           commonArgs = {
             pname = "netui";
             version = "0.2.1";
@@ -84,19 +88,41 @@
           # The tests start a private bus of each kind. dbus-broker is for Linux only.
           testInputs = [ pkgs.dbus ]
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.dbus-broker;
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          # The dependencies of the two packages. Each is built on its own, as below, because Cargo
+          # picks the features of a dependency by what is built together.
+          cargoArtifacts = craneLib.buildDepsOnly (commonArgs // {
+            buildPhaseCargoCommand = ''
+              cargoWithProfile build --locked --package netui
+              cargoWithProfile build --locked --package netui-helper
+            '';
+            doCheck = false;
+          });
+          # Clippy and the tests use the dev profile. The release profile optimizes each test program
+          # as a whole, which takes minutes on the CI runner. Nobody debugs in there, so no debug info.
+          checkArgs = commonArgs // {
+            CARGO_PROFILE = "dev";
+            CARGO_PROFILE_DEV_DEBUG = "0";
+          };
+          checkArtifacts = craneLib.buildDepsOnly (checkArgs // {
+            pname = "netui-check";
+            buildPhaseCargoCommand = ''
+              cargoWithProfile check --locked --workspace --all-targets
+              cargoWithProfile test --locked --workspace --no-run
+            '';
+            doCheck = false;
+          });
           netui = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             # netui only. The helper is of no use without the files of its own package.
             cargoExtraArgs = "--locked --package netui";
-            cargoTestExtraArgs = "--workspace";
-            nativeCheckInputs = testInputs;
+            # `checks.tests` runs the tests of both packages, once.
+            doCheck = false;
           });
           netui-helper = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             pname = "netui-helper";
             cargoExtraArgs = "--locked --package netui-helper";
-            nativeCheckInputs = testInputs;
+            doCheck = false;
             postInstall = ''
               install -D $out/bin/netui-helper $out/libexec/netui-helper
               rm -r $out/bin
@@ -122,13 +148,22 @@
           };
 
           # CI builds these by name, not with `nix flake check`, which would also run the VM test.
-          # The tests run when the two packages are built.
+          # Building the two packages runs no tests, `tests` does.
           checks = nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             formatting = craneLib.cargoFmt commonArgs;
-            clippy = craneLib.cargoClippy (commonArgs // {
-              inherit cargoArtifacts;
+            clippy = craneLib.cargoClippy (checkArgs // {
+              cargoArtifacts = checkArtifacts;
               cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
               # Nothing builds on top of it, so keep its target directory out of the cache.
+              doInstallCargoArtifacts = false;
+            });
+            tests = craneLib.cargoTest (checkArgs // {
+              cargoArtifacts = checkArtifacts;
+              cargoTestExtraArgs = "--workspace";
+              nativeCheckInputs = testInputs;
+              # Most of them wait for timers, so several at once are faster on a single core too.
+              # Without this, crane runs as many as Nix has cores, which is one in CI.
+              RUST_TEST_THREADS = "4";
               doInstallCargoArtifacts = false;
             });
             dist-files = import ./tests/dist-files.nix { inherit pkgs netui-helper; };
@@ -138,7 +173,7 @@
             };
           };
 
-          devShells.default = craneLib.devShell {
+          devShells.default = (craneLib.overrideToolchain rustToolchain).devShell {
             inputsFrom = [ netui ];
             packages = [
               rustToolchain

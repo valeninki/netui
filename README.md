@@ -174,10 +174,11 @@ can neither connect nor disconnect. For that, netui needs iwd.
 
 ## Development
 
-CI (`.forgejo/workflows/ci.yaml`) checks the formatting, runs clippy and `cargo audit`, checks the
-files in `dist/`, and builds both packages, which runs the tests. It does not run the VM test, which
-needs KVM and about 20 minutes. Run that by hand before a release tag, and before merging a change to
-`netui-helper/`, `dist/`, `tests/vm/`, the NixOS module or how netui applies settings:
+CI (`.forgejo/workflows/ci.yaml`) checks the formatting, runs clippy, the tests and `cargo audit`,
+checks the files in `dist/`, and builds both packages. Building a package does not run the tests.
+CI does not run the VM test, which needs KVM and about 20 minutes. Run that by hand before a release
+tag, and before merging a change to `netui-helper/`, `dist/`, `tests/vm/`, the NixOS module or how
+netui applies settings:
 
 ```sh
 nix build -L .#checks.x86_64-linux.netui-helper-vm

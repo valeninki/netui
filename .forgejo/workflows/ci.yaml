@@ -115,13 +115,15 @@ jobs:
           # Snapshot the store so the push step uploads only what this job
           # added.
           nix path-info --all | grep -v '\.drv$' | sort > "/tmp/ci-store-before"
-      # Building the two packages runs the tests, in the release profile.
+      # `tests` runs the tests of both packages once, in the dev profile. The packages
+      # are release builds, which run no tests.
       - name: Format, clippy, tests and dist files
         shell: bash
         run: |
           nix build --print-build-logs --no-link --keep-going \
             .#checks.x86_64-linux.formatting \
             .#checks.x86_64-linux.clippy \
+            .#checks.x86_64-linux.tests \
             .#netui \
             .#netui-helper \
             .#checks.x86_64-linux.dist-files
