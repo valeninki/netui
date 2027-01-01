@@ -45,8 +45,8 @@ pub const OFF: Settings = Settings {
 
 /// The mode of a link that nobody has set.
 pub const GLOBAL: &str = "opportunistic";
-const MARKER: &str = "markers/unkept-dot-wlan3";
-const UNDONE: (&str, bool) = ("Profile undone. Connected to home", false);
+pub const MARKER: &str = "markers/unkept-dot-wlan3";
+pub const UNDONE: (&str, bool) = ("Profile undone. Connected to home", false);
 const CLEANED_UP: (&str, bool) = (
     "DoT mode of wlan3 undone, because nobody had kept it",
     false,
@@ -59,7 +59,7 @@ pub fn unmanaged() -> Setup {
     }
 }
 
-fn control_c() -> Event {
+pub fn control_c() -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
 }
 
@@ -93,7 +93,7 @@ impl Session {
         self.until_action_ends().await;
     }
 
-    fn assert_nothing_is_left(&self) {
+    pub fn assert_nothing_is_left(&self) {
         assert_eq!(self.private.read(MARKER), "");
     }
 }
@@ -263,14 +263,14 @@ fn once(
 const LONG: Duration = Duration::from_secs(8);
 
 /// Nothing is undone or given up only because the time is over.
-const PATIENT: Timeouts = Timeouts {
+pub const PATIENT: Timeouts = Timeouts {
     authorize: Duration::from_secs(60),
     keep: Duration::from_secs(60),
     ..TIMEOUTS
 };
 
 /// Its mode for `home` is Off.
-async fn patient_session(setup: Setup, script: impl Into<Option<Script>>) -> Session {
+pub async fn patient_session(setup: Setup, script: impl Into<Option<Script>>) -> Session {
     let mut session = Session::start(setup, script).await;
     session.restart_with(PATIENT);
     session.save("home", OFF);
@@ -664,7 +664,7 @@ async fn start_asking(session: &Session) -> Child {
 }
 
 /// Like [`soon`], for another process, which takes longer.
-async fn soon_or_later(expected: &str, is_true: impl Fn() -> bool) {
+pub async fn soon_or_later(expected: &str, is_true: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_true() {
         assert!(started.elapsed() < Duration::from_secs(10), "{expected}");

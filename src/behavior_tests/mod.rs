@@ -21,6 +21,7 @@ mod mock_bus;
 mod networkd_backend;
 mod password_question;
 mod profiles;
+mod quitting;
 mod render;
 mod selection;
 mod session;

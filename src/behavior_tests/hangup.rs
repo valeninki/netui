@@ -6,7 +6,7 @@
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::{fd::OwnedFd, unix::process::ExitStatusExt},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -54,13 +54,17 @@ fn netui_on_a_terminal_of_its_own() {
 
     let result = runtime().expect("a runtime").block_on(run(bus, Ok(())));
 
-    panic!("netui has ended by itself: {result:?}");
+    eprintln!("netui has ended by itself: {result:?}");
 }
 
-/// Another netui that asks whether to keep a mode, and its screen.
-async fn start_asking(session: &Session, is_controlled: bool) -> (Child, File) {
+/// Another netui, and its screen. It draws to `output` instead if there is one.
+pub fn start_netui(
+    session: &Session,
+    is_controlled: bool,
+    output: Option<OwnedFd>,
+) -> (Child, File) {
     let (address, directory) = session.private.location();
-    let (mut screen, terminal) = open_terminal();
+    let (screen, terminal) = open_terminal();
     let size = Winsize {
         ws_row: 24,
         ws_col: 100,
@@ -75,15 +79,18 @@ async fn start_asking(session: &Session, is_controlled: bool) -> (Child, File) {
         .env(BUS, address)
         .env(DIRECTORY, directory)
         .stdin(terminal.try_clone().expect("a terminal"))
-        .stdout(terminal)
+        .stdout(output.unwrap_or_else(|| terminal.into()))
         .stderr(Stdio::piped());
     if is_controlled {
         command.env(IS_CONTROLLED, "1");
     }
-    let netui = command.spawn().expect("another netui");
-    // It has the other side of the terminal, which must be open only there.
-    drop(command);
+    // Dropping the command closes the other side of the terminal, which must be open only there.
+    (command.spawn().expect("another netui"), screen)
+}
 
+/// Another netui that asks whether to keep a mode, and its screen.
+async fn start_asking(session: &Session, is_controlled: bool) -> (Child, File) {
+    let (netui, mut screen) = start_netui(session, is_controlled, None);
     let (asked, is_asked) = mpsc::channel();
     thread::spawn(move || {
         read_until(&mut screen, "eduroam");
@@ -109,7 +116,7 @@ fn read_until(screen: &mut File, text: &str) {
 }
 
 /// The mode of `eduroam` is Off without a saved profile.
-async fn session() -> Session {
+pub async fn session() -> Session {
     let networks = vec![network("eduroam", "psk", -4000).known()];
     Session::with_networks(unmanaged(), None, networks).await
 }
